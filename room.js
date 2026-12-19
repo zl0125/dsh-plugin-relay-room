@@ -11,7 +11,7 @@ export function number(value, min, max) {
 }
 const modes=['auto','once','sequence','parallel','discuss','refine','collab']
 export const syncLimits={min:256,max:256000,recent:1000}
-export const defaults = { defaultMode:'auto', notice:'', description:'', subject:'', rounds:0, budget:0, minutes:15, background:false, syncTokens:4000, recent:6, syncMode:'delta',adaptive:true,reserve:8192, privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
+export const defaults = { defaultMode:'auto', notice:'', description:'', subject:'', rounds:0, budget:0, minutes:15, background:false, syncTokens:4000, recent:6, syncMode:'delta',adaptive:true,reserve:8192, hidePrivateSessions:true,privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
 export function createRoom(workspaceId,b) {
   const room={workspaceId,id:uuid(),name:str(b.name,80),rev:0,archived:false,settings:{...defaults},members:[],messages:[],files:[],pins:[],revisions:[],adopted:null,waits:[],outcomes:[],invites:[],run:null,ops:[],audit:[],createdAt:Date.now()}
   check(Array.isArray(b.members) && b.members.length,'至少选择一位成员')
@@ -73,6 +73,9 @@ export function addMember(r,b) {
   if(!old) r.members.push(m)
 }
 function reset(r,m) {
+  if(m.sessionId&&!m.fresh){
+    m.pastSessions=[...(m.pastSessions||[]),{id:m.sessionId,generation:m.generation,endedAt:Date.now(),name:m.name,model:m.model}]
+  }
   m.generation++
   Object.assign(m,{sessionId:`relay-dm-${r.id}-${m.id}-${m.generation}-main`,fresh:true,cursor:0,ledger:[],legacyThrough:0})
 }

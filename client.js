@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     'use strict';
     const React = require('react');
-    const { MarkdownText,FileTypeIcon } = require('@deepseek-ai/dsh-client-ui-primitives/client');
+    const { MarkdownText,FileTypeIcon,StateDot } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const { createElement: h, useState: state, useRef: ref, useEffect: effect, Fragment } = React;
     const panel = 'dsh-plugin-relay-room';
     const css = `
@@ -12,6 +12,12 @@ window.__ModuleLoader__.load({
 @container (max-width:540px){.rr7 .rrDocuments{grid-template-columns:minmax(0,1fr)}}
 .rr7 .rrCard{display:flex;align-items:center;gap:4px;min-width:0;background:var(--tint);border:1px solid var(--line);border-radius:12px;padding-right:10px}
 .rr7 .rrResults button.rrPreview{flex:1;min-width:0;justify-content:flex-start;gap:10px;padding:10px;border:none;border-radius:11px}
+.rr7 .rrReferences{max-width:850px;margin:8px 0}
+.rr7 .rrReference{min-width:0;overflow-wrap:anywhere}
+.rr7 .rrReference button.rrFileLink{width:100%;min-width:0;justify-content:flex-start;gap:10px;padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--tint)}
+.rr7 .rrReference button.rrFileLink:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.rr7 .slab .rrReference button.rrFileLink{border:0;background:transparent;padding:0}
+.rr7 .rrReference .rrDocBody{grid-template-columns:minmax(0,1fr);text-align:left}
 .rr7 .rrDocIcon{display:grid;place-items:center;width:38px;height:38px;flex:none;border-radius:9px;border:1px solid var(--line);background:var(--bg)}
 .rr7 .rrDocBody{min-width:0;display:grid;gap:3px;font-size:13px;font-weight:500}
 .rr7 .rrDocBody small{font-size:11px;font-weight:400;color:var(--dim)}
@@ -145,19 +151,43 @@ window.__ModuleLoader__.load({
         }
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
         const referenceNotice='仅分享工作区位置，不保存副本。可见成员读取的是该位置的最新内容；移动或删除原件后链接会失效。';
-        function ReferenceCard({room:r,file:f}){
+        let desktopFiles;
+        ctx.inject(['remote','remote.desktopFiles'],child=>{
+          desktopFiles=child.remote.desktopFiles;
+          child.effect(()=>()=>{desktopFiles=undefined});
+        });
+        const referencePath=(r,f)=>rpc({action:'referencePath',workspaceId:r.workspaceId,roomId:r.id,id:f.id});
+        const revealReference=async(r,f)=>{
+          const path=await referencePath(r,f);
+          if(!desktopFiles)throw Error('当前宿主不支持打开文件位置');
+          const result=await desktopFiles.open({path,action:'reveal'},new AbortController().signal);
+          if(!result.ok)throw Error('无法打开文件位置，请检查原文件和桌面权限');
+        };
+        let menuRequest=0;
+        const fileMenu=(sessionId,resolvePath)=>async e=>{
+          e.preventDefault();e.stopPropagation();
+          const request=++menuRequest,node=e.currentTarget,point={x:e.clientX,y:e.clientY};
+          if(!point.x&&!point.y){const rect=node.getBoundingClientRect();point.x=rect.left;point.y=rect.bottom}
+          try{
+            if(!sessionId)throw Error('请先将群聊绑定到工作区会话');
+            const path=await resolvePath();
+            if(request===menuRequest&&node.isConnected)ctx.contextMenus.open({kind:'file',value:{sessionId,path}},point);
+          }catch(err){ctx.contextMenus.notify(err.message||'文件不可用')}
+        };
+        function ReferenceCard({room:r,file:f,panel=false}){
           const [error,setError]=state('');
           const preview=async()=>{
             setError('');
             try{
-              const file=await rpc({action:'referencePath',workspaceId:r.workspaceId,roomId:r.id,id:f.id});
+              const file=await referencePath(r,f);
               if(!r.anchorId)throw Error('请先将群聊绑定到工作区会话');
               const path=file.replace(/\\/g,'/').split('/').map(x=>encodeURIComponent(x).replace(/%3A/gi,':')).join('/');
               await ctx.sidebarRight.openResource(`dsh-resource://file/session/${encodeURIComponent(r.anchorId)}/${path}`);
             }catch(e){setError(e.message||'原文件不可用，请重新分享')}
           };
-          return h(Fragment,null,div('rrCard',btn(h(Fragment,null,h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path:f.path,size:20}):icon('files')),
-            h('span',{className:'rrDocBody'},h('span',{className:'cut'},f.name),h('small',{className:'cut'},f.path))),preview,'rrPreview',false,{title:'预览原文件 · '+f.path})),error&&sub(error));
+          const folder=f.path.split(/[\\/]/).slice(0,-1).join('/')||'工作区根目录';
+          return h('div',{className:'rrReference',onContextMenu:panel?undefined:fileMenu(r.anchorId,()=>referencePath(r,f))},btn(h(Fragment,null,h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path:f.path,size:20}):icon('files')),
+            h('span',{className:'rrDocBody'},h('span',{className:'cut'},f.name),h('small',{className:'cut'},folder))),preview,'rrFileLink',false,{title:'预览原文件 · '+f.path,'aria-label':'预览 '+f.path}),error&&sub(error));
         }
         function TurnFiles({message,workspaceId,roomId}){
           const {output,turn,seq}=message,{sessionId,changeSeq,files}=output;
@@ -194,7 +224,7 @@ window.__ModuleLoader__.load({
               const params=coords(f.seq);params.set('index',String(f.index));if(reveal)params.set('action','reveal');
               const res=await fetch('api/present.open?'+params,{method:'POST'});if(!res.ok)throw Error();
             });
-            return h('div',{key:f.path,className:'rrCard'},
+            return h('div',{key:f.path,className:'rrCard',onContextMenu:fileMenu(sessionId,async()=>{await verify(i);return f.path})},
               btn(h(Fragment,null,glyph(f.path),body(name,f.description||name.split('.').pop().toUpperCase())),act(i,()=>ctx.sidebarRight.openResource(`dsh-resource://file/session/${sid}/${path}`)),'rrPreview',busy,{title:f.path,'aria-label':lang('预览 ','Preview ')+name}),
               ib('files',lang('打开所在目录','Show in folder'),open(true),'rrOpen',busy),
               btn('↗',open(false),'rrOpen',busy,{title:lang('用默认应用打开','Open with default application'),'aria-label':lang('打开 ','Open ')+name}));
@@ -368,6 +398,25 @@ window.__ModuleLoader__.load({
           resolve:({workspaceId,sessionId})=>[{id:'relay-room',label:target==='workspace'?label()+' · 开启与管理':label()+' · 从当前会话进入',run:()=>go({workspaceId,sessionId})}]
         }));
         const register=(slot,opts,view)=>ctx.slots.inject(slot,()=>ctx.slots.register({name:slot,...opts},view));
+        // One lightweight activity request for all mounted room rows, including background rooms.
+        const watchers=new Map();let activityTimer,activityEpoch=0;
+        async function pollActivity(epoch){
+          let active;
+          try{active=new Set(await rpc({action:'activeRooms'}))}catch{active=new Set()}
+          if(epoch!==activityEpoch)return;
+          for(const [notify,id] of watchers)notify(active.has(id));
+          if(watchers.size)activityTimer=setTimeout(()=>pollActivity(epoch),active.size?900:2000);
+        }
+        function RoomActivity({sessionId}){
+          const [working,setWorking]=state(false);
+          effect(()=>{
+            watchers.set(setWorking,sessionId);
+            if(watchers.size===1)pollActivity(++activityEpoch);
+            return ()=>{watchers.delete(setWorking);if(!watchers.size){activityEpoch++;clearTimeout(activityTimer)}};
+          },[sessionId]);
+          return working&&StateDot?h('span',{role:'status',title:'群成员正在工作','aria-label':'群成员正在工作',style:{display:'inline-flex'}},h(StateDot,{state:'ongoing'})):null;
+        }
+        register('sidebar.session.row.leading',{id:panel+'.activity',order:-100},({sessionId})=>isRoom(sessionId)?h(RoomActivity,{sessionId,key:sessionId}):null);
         // Project only the visible request through DSH's own message renderer.
         // The underlying source stays non-human, including on replay.
         ctx.inject(['uiConversation'],scope=>scope.effect(()=>scope.uiConversation.events.register({
@@ -412,12 +461,31 @@ window.__ModuleLoader__.load({
           buildViewNode(c){return c.state?.images.length?{key:c.key,kind:imageKind,id:c.id,target:'chat',anchorSeq:c.state.seq+0.01,
             location:c.start.location,visibility:'visible',groupTree:'turn',data:c.state}:null}
         })));
-        // Hide only the workspace projection. Keep native root sessions available
-        // to the conversation, model picker, rewind and private-chat navigation.
+        // Filter rows only. Never open, archive or mark a Session read to change visibility.
+        const visibility=new Map();
+        const dmStyle=document.createElement('style');
+        function syncVisibility(rooms){
+          let dirty=false;
+          for(const r of rooms){
+            if(!/^[a-f0-9-]{36}$/.test(r.id))continue;
+            const old=visibility.get(r.id),rev=r.rev??0;
+            if(old&&old.rev>=rev)continue;
+            const show=(r.settings??r).hidePrivateSessions===false;
+            visibility.set(r.id,{rev,show});
+            if(show!==!!old?.show)dirty=true;
+          }
+          if(!dirty&&dmStyle.textContent)return;
+          const exceptions=[...visibility].filter(([,v])=>v.show).map(([id])=>`[data-row-key^="session:relay-dm-${id}-"]`);
+          dmStyle.textContent=`[role="treeitem"][data-row-key^="session:relay-dm-"]${exceptions.length?`:not(${exceptions.join(',')})`:''}{display:none!important}`;
+        }
+        ctx.effect(()=>{
+          syncVisibility([]);document.head.appendChild(dmStyle);
+          rpc({action:'catalog'}).then(data=>syncVisibility(data.workspaces.flatMap(w=>w.rooms))).catch(()=>{});
+          return ()=>dmStyle.remove();
+        },'relay-room: private session visibility');
         ctx.effect(()=>{
           const style=document.createElement('style');
           style.textContent=`
-            [role="treeitem"][data-row-key^="session:relay-dm-"]{display:none!important}
             .rrChannel{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none;font:inherit;font-size:12px;line-height:20px;padding:1px 6px;border-radius:6px;background:color-mix(in srgb,currentColor 6%,transparent);-webkit-app-region:no-drag}
             .rrChannel button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0 2px;border-radius:3px}
             .rrChannel button:hover,.rrChannel button:focus-visible{text-decoration:underline;background:color-mix(in srgb,currentColor 9%,transparent)}
@@ -425,7 +493,7 @@ window.__ModuleLoader__.load({
           `;
           document.head.appendChild(style);
           return ()=>style.remove();
-        },'relay-room: workspace visibility and channel navigation');
+        },'relay-room: channel navigation');
         register('conversation.session.header.actions',{id:panel+'.channel',order:-100},({sessionId})=>{
           const roomId=sessionId?.match(/^relay-dm-([a-f0-9-]{36})-[a-f0-9-]{36}-\d+-(?:main|side2?)$/i)?.[1];
           if(!roomId&&!isRoom(sessionId))return null;
@@ -446,7 +514,7 @@ window.__ModuleLoader__.load({
             let disposed=false,timer,since;
             async function tick(){
               try{
-                const result=await rpc({action:'memberHistory',sessionId,since});
+                const result=await rpc({action:'memberHistory',sessionId,since,includeStatus:true});
                 if(disposed)return;
                 if(result){since=result.etag;set(result);fail('');prepend([])}
                 if(result?.legacy||!result)timer=setTimeout(tick,15000);
@@ -455,6 +523,7 @@ window.__ModuleLoader__.load({
             tick();return ()=>{disposed=true;clearTimeout(timer)}
           },[sessionId]);
           React.useLayoutEffect(()=>{if(scroll.current&&follow.current)scroll.current.scrollTop=scroll.current.scrollHeight},[data,expanded]);
+          if(data?.historical)return sub(`历史会话 · 第 ${data.generation} 代。当前成员使用第 ${data.current} 代，此处对话不会转发到群内。`);
           if(error)return sub('群内记录不可用：'+error);
           if(!data||!data.rows.length&&data.live==null)return null;
           const rows=[...older.flatMap(page=>page.rows),...data.rows];
@@ -532,13 +601,15 @@ window.__ModuleLoader__.load({
           }
           function publish(r){
             if(!r||r.rev<current.current?.rev)return;
+            syncVisibility([r]);
+            if(r.anchorId&&r.live)for(const [notify,id] of watchers)if(id===r.anchorId)notify(r.live.length>0);
             current.current=r;setRoom(r);
           }
           async function refresh(open){
             const ticket=++loadId.current,start=seq.current;
             try{
               const data=await rpc({action:'list'});if(ticket!==loadId.current)return;
-              setCatalog(data);
+              syncVisibility(data.workspaces.flatMap(w=>w.rooms));setCatalog(data);
               if(!open||start!==seq.current)return;
               const sessions=ctx.workspaces.list.getSnapshot().items;
               const id=open.workspaceId||sessions.find(x=>x.sessionIds?.includes(open.sessionId))?.workspaceId;
@@ -614,7 +685,7 @@ window.__ModuleLoader__.load({
               }
               const current=room.members.filter(m=>!m.removed);
               const detail=rebuild?`先为 ${current.map(m=>m.name).join('、')} 创建普通独立会话，保留成员配置和群设置。新会话会列在工作区，不迁移旧聊天。随后`:'将';
-              if(!await confirm(`${rebuild?'重建':'解散'}「${room.name}」？`,`${detail}删除旧群成员会话、原生私聊和群聊入口，共 ${ids.length} 个 DSH 会话（含已移出成员）。无法撤销。不会删除项目文件，公开群记录与群文件保留在加密存储中，不再列出。`))return;
+              if(!await confirm(`${rebuild?'重建':'解散'}「${room.name}」？`,`${detail}删除旧群成员会话、原生私聊和群聊入口，共 ${ids.length} 个 DSH 会话（含已移出成员及重置前的历史会话）。无法撤销。不会删除项目文件，公开群记录与群文件保留在加密存储中，不再列出。`))return;
               let replacement;
               if(rebuild){
                 if(room.rev!==rev||!current.length)throw Error('旧群已变化或没有有效成员');
@@ -843,14 +914,18 @@ window.__ModuleLoader__.load({
           };
           const message=m=>{
             const mine=m.author==='user',system=m.author==='system',who=by(m.author);
+            const attached=(m.fileIds||[]).map(id=>r.files.find(f=>f.id===id));
+            const refs=attached.filter(f=>f?.kind==='reference');
+            const autoShare=refs.length>0&&refs.length===attached.length&&refs.every(f=>f.seq===m.seq)&&m.text==='共享文件：'+refs.map(f=>f.name).join('、');
             return h('article',{key:m.seq,'data-seq':m.seq,className:'msg'+(mine?' mine':'')+(flash===m.seq?' flash':'')},
               who&&(who.removed?avatar(m.name):face(r,who,fail)),
               div('grow',row(h('strong',null,mine?'你':m.name),who?.removed&&sub('已退出'),sub(time(m.at)+' · #'+m.seq),r.pins.includes(m.seq)&&icon('pin',13)),
                 m.replyTo&&btn('回复 #'+m.replyTo,()=>find(m.replyTo),'bare accent'),
-                system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq}):markdown(m.text),m.mention&&sub(`定向给 @${m.mention}`),
-                ...(m.fileIds||[]).map(k=>{
-                   const file=r.files.find(f=>f.id===k),filename=file?.name;
-                   if(file?.kind==='reference')return h(ReferenceCard,{key:k,room:r,file});
+                !autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq}):markdown(m.text)),m.mention&&sub(`定向给 @${m.mention}`),
+                refs.length>0&&div('rrResults rrReferences',div('rrDocuments',...refs.map(file=>h(ReferenceCard,{key:file.id,room:r,file})))),
+                ...attached.map((file,i)=>{
+                  if(file?.kind==='reference')return null;
+                  const k=m.fileIds[i],filename=file?.name;
                   return /\.(png|jpe?g|gif|webp)$/i.test(filename||'')?h(ChatImage,{key:k,id:k,workspaceId:ws.id,roomId:r.id,alt:filename}):btn('附件 · '+(filename||'不可用'),upload,'bare accent',false,{key:k});
                 }),
                 m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
@@ -1006,6 +1081,39 @@ window.__ModuleLoader__.load({
             h('details',null,h('summary',null,'本版目标期间的交接记录'),sub('含普通讨论，不代表目标验收。'),...r.invites.filter(i=>i.goalRevision===revision&&i.work).reverse().map(i=>h('div',{key:i.id,className:'slab'},sub(`${name(i.from)} → ${name(i.to)} · ${i.stale?'原版本需重新核对':workLabels[i.work]}`),i.question,row(...[i.seq,i.resultSeq,i.reviewSeq].filter(Boolean).map(seq=>btn('#'+seq,()=>find(seq),'bare accent',false,{key:seq})))))),
             title('成员报告 · 不代表验收通过'),!g.reports.length&&sub('暂无进展记录'),...g.reports.slice().reverse().map(x=>h('div',{key:x.seq,className:'slab'},btn(`${name(x.author)} · #${x.seq}`,()=>find(x.seq),'bare accent'),r.messages[x.seq-1]?.text||x.text,btn('关联执行 #'+x.sourceSeq,()=>find(x.sourceSeq),'bare'))),history);
         }
+        function SessionHistory({room:r,member:m}){
+          const [rows,setRows]=state(null),[error,setError]=state(''),[reload,refresh]=state(0);
+          const request={action:'pastSessions',workspaceId:r.workspaceId,roomId:r.id,id:m.id};
+          effect(()=>{
+            let closed=false;setError('');setRows(null);
+            rpc(request).then(items=>{if(!closed)setRows(items)},e=>{if(!closed)setError(e.message)});
+            return ()=>{closed=true};
+          },[r.id,m.id,m.generation,reload]);
+          const openOld=async item=>{
+            const ticket=++navigation,start=mount.getSnapshot();
+            try{
+              await ctx.sessions.refresh();
+              const current=(await rpc(request)).find(x=>x.id===item.id);
+              if(!current||current.status!=='available')throw Error('历史会话已变化，请刷新列表');
+              if(ticket===navigation&&start===mount.getSnapshot())await ctx.uiWorkspace.openSession(item.id);
+            }catch(e){setError(e.message)}
+          };
+          const menu=(e,item)=>{
+            e.preventDefault();e.stopPropagation();
+            const rect=e.currentTarget.getBoundingClientRect();
+            ctx.contextMenus.open({kind:'session',value:{sessionId:item.id,displayTitle:ctx.sessions.list.getSnapshot().byId[item.id]?.title||`私聊 · ${item.name||m.name} · 第 ${item.generation} 代`}},e.type==='click'?{x:rect.left,y:rect.bottom}:{x:e.clientX,y:e.clientY});
+          };
+          return div('slab',row(title('历史会话'+(rows?` · ${rows.length}`:'')),grow(),btn('刷新',()=>refresh(n=>n+1),'bare')),
+            sub('打开旧对话不会更换当前绑定，也不会恢复群聊权限。解散群聊时，历史会话仍属于关联删除范围。'),
+            error&&h('small',{role:'alert',className:'danger'},error),!rows&&!error&&sub('正在查找原生会话…'),rows?.length===0&&sub('暂无已保存的历史会话。'),
+            ...(rows||[]).map(item=>h('div',{className:'stack',key:item.id,onContextMenu:['available','archived'].includes(item.status)?e=>menu(e,item):undefined},
+              row(h('strong',null,`第 ${item.generation} 代`),sub(item.name||m.name),sub(item.id.endsWith('-main')?'原生会话':'旧版私聊'),grow(),
+                item.status==='available'?btn('打开对话',()=>openOld(item),'bare accent'):
+                  sub(({archived:'已归档',detached:'未关联到当前工作区',missing:'未找到原会话'})[item.status]),
+                ['available','archived'].includes(item.status)&&btn('管理',e=>menu(e,item),'bare')),
+              sub([item.endedAt&&'替换于 '+new Date(item.endedAt).toLocaleString(),item.model,ctx.sessions.list.getSnapshot().byId[item.id]?.title].filter(Boolean).join(' · ')),
+              h('details',null,h('summary',null,'会话编号'),h('small',{style:{overflowWrap:'anywhere',userSelect:'text'}},item.id)))));
+        }
          function Member(p){
             const {room:r,person,models,busy,act,open,view,live,confirm,talk,source,tab}=p;
           const old=tab==='member'?person:null,adding=!old||old.removed;
@@ -1027,8 +1135,9 @@ window.__ModuleLoader__.load({
             const rights=field('授权公开消息编号',input(ranges,range,'例如 20-38,42'));
           return stack(old&&div('line',avatar(old.name),title('@'+old.handle),sub(old.removed?'已退出':old.muted?'已静音':'在群中')),
             !adding&&h(Fragment,null,
-               sub('点击头像打开成员唯一的原生会话，可在那里切换模型和推理强度。历史授权与自动参与集中在「群设置与成员权限」。'),
+               row(sub(`当前会话 · 第 ${old.generation} 代${old.fresh?' · 尚未启用':''}`),btn('打开当前会话',()=>privateChat(r,old,p.fail),'bare accent',disabled)),
                div('slab',title('会话与上下文'),sub(`加入边界 #${old.joined} · 扫描至 #${old.cursor}`),sub('加入前历史授权：'+(old.grants.map(a=>a.join('–')).join(', ')||'无')),sub(`输入 ${old.usage?.inputTokens||0} · 输出 ${old.usage?.outputTokens||0} Token`))),
+            old&&h(SessionHistory,{room:r,member:old}),
             adding&&r.goal&&check('共享当前目标正文（后续新版全群共享）',shareGoal,share),
             adding&&shareGoal&&r.goalHistory?.length>0&&check('允许查询历史范围内的旧版目标',shareGoalHistory,shareHistory),
             adding&&old&&check('恢复原有会话',reuse,keep),reuse&&div('hint','原会话可能保留旧记忆。更改历史范围无法撤回已经接收的内容。'),
@@ -1037,7 +1146,12 @@ window.__ModuleLoader__.load({
             adding&&h(Fragment,null,field('历史范围',select(history,[['none','仅加入后'],['recent','最近消息'],['selected','指定消息及附件'],['summary','仅以下摘要'],['all','全部公开历史']],scope,'加入前历史')),
               history==='selected'&&rights,history==='summary'&&area(summary,summarize,'输入允许成员查看的背景'),history==='recent'&&input(count,amount,'条数',{type:'number',min:1,max:10000}),sub('群公告与当前讨论对象对所有有效成员可见。')),
             btn(adding?old?'重新加入':'添加成员':'保存设置',save,'solid',disabled||!m.name.trim()||(!adding&&live)||!m.model),
-            !adding&&h(Fragment,null,btn('重建原生会话',async()=>{if(await confirm('重建 '+old.name+' 的会话？',`沿用 ${modelLabel(old)}。旧会话不删除。新会话通过授权资料恢复背景，不继承旧记忆。相关等待会被取消。`))patch({reset:true,provider:old.provider,model:old.model,effort:old.effort||''})},'bare',disabled||live),
+            !adding&&h(Fragment,null,h('details',{className:'groupBlock'},h('summary',null,'高级设置与故障恢复'),stack(
+              sub('仅在会话异常或需要全新上下文时使用。不是刷新或重新连接。'),
+              btn('重置成员会话（保留群聊记录）',async()=>{
+                if(await confirm(`重置 ${old.name} 的第 ${old.generation} 代会话？`,`保留群聊记录和已保存的旧会话，可从「历史会话」打开。新会话沿用 ${modelLabel(old)}，仅按授权获取群资料，不继承旧私聊记忆。相关等待和未处理邀请会取消。`))
+                  await act('member',{id:old.id,patch:{reset:true,provider:old.provider,model:old.model,effort:old.effort||''}},'已重置，旧对话可在历史会话中查看');
+              },'bare danger',disabled||live||Object.keys(edits).length>0),Object.keys(edits).length>0&&sub('请先保存成员设置。'))),
               btn('移出群聊',async()=>{if(await confirm('移出 '+old.name+'？','保留历史发言、已分享的文件和原生会话，解除相关等待。'))patch({removed:true})},'bare danger',disabled)));
         }
           function Settings({room:r,members,act,busy,open,view,confirm,live,fail}){
@@ -1104,6 +1218,8 @@ window.__ModuleLoader__.load({
                 h('details',null,h('summary',null,'各成员上次同步情况'),...members.map(m=>{const last=m.ledger?.at(-1),s=last?.stats;return h('div',{className:'slab',key:m.id},m.name+' · '+(last?`送达 ${last.delivered.length} 条（含请求）`:'暂无记录'),s&&sub(`历史约 ${s.used} / ${s.limit} Token · ${s.adaptive?'已按容量估算':'手动上限'}${s.recovering?' · 已回补背景':''}`),s&&sub(`去重 ${s.duplicates} · 未完整同步 ${s.skipped} · 附节选 ${s.excerpts}`))})),
                 field('当前讨论对象 · 全群可见',area(val('subject'),update('subject'))))],
               profile:['资料',stack(
+                check('在工作区隐藏成员私聊',val('hidePrivateSessions')!==false,update('hidePrivateSessions')),
+                sub('默认隐藏。取消勾选并保存后，本群私聊会显示在工作区会话列表。隐藏不影响头像入口、记录或未读状态。'),
                 field('群名称',input(val('name'),update('name'))),field('群公告',area(val('notice'),update('notice'))),
                 field('群描述',area(val('description'),update('description'))),
                 field('默认对话对象',select(val('sticky'),[['selected','跟随用户选择'],['last','跟随最后回复成员']],update('sticky'),'默认对象')))]
@@ -1144,9 +1260,12 @@ window.__ModuleLoader__.load({
           }
           return stack(input(q,set,'查找文件名',{type:'search'}),pub&&div('slab',title('分享至群聊'),sub(referenceNotice),h('input',{type:'file','aria-label':'选择工作区文件',disabled,onChange:e=>{const f=e.target.files?.[0];e.target.value='';upload(f)}}),
             input(path,bind,'工作区相对路径，如 results/报告.pdf'),btn('分享文件位置',async()=>{if(await confirm('公开分享文件位置？',path+'\n'+referenceNotice)&&await act('shareReference',{path},'已分享文件位置'))bind('')},'',disabled||!path.trim())),
-            ...r.files.filter(f=>f.name.toLowerCase().includes(q.toLowerCase())).reverse().map(f=>h('div',{className:'slab',key:f.id},f.kind==='reference'?h(ReferenceCard,{room:r,file:f}):h('strong',null,f.name),sub(`#${f.seq} · `+(f.kind==='reference'?'工作区原件':`旧附件 · ${f.bytes.toLocaleString()} 字节`)),
-              image?.id===f.id&&h('img',{src:image.src,alt:f.name}),row(pub&&btn(files.includes(f.id)?'移出草稿':'引用',()=>attach(toggle(files,f.id)),'',disabled||live),f.kind!=='reference'&&btn('下载',()=>download(f),'bare',busy),
-                f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn('定位',()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));
+            ...r.files.filter(f=>f.name.toLowerCase().includes(q.toLowerCase())).reverse().map(f=>h('div',{className:'slab',key:f.id,onContextMenu:f.kind==='reference'?fileMenu(r.anchorId,()=>referencePath(r,f)):undefined},
+              f.kind==='reference'?h(ReferenceCard,{room:r,file:f,panel:true}):h('strong',null,f.name),
+              f.kind!=='reference'&&sub(`旧附件 · ${f.bytes.toLocaleString()} 字节`),
+              image?.id===f.id&&h('img',{src:image.src,alt:f.name}),row(pub&&btn(files.includes(f.id)?'移出草稿':'引用',()=>attach(toggle(files,f.id)),'',disabled||live),
+                f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
+                f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));
         }
         function Discussion({room:r,live,pending,ctl,act,busy,members,name}){
           const [selected,waiter]=state(''),[requested,who]=state(''),[label,desc]=state(''),[repeat,again]=state(false);

@@ -314,9 +314,10 @@ export function createNative(ctx) {
           if(owner!==agent||decision.kind!=='enter'||closed||!record.active||active.has(agent.id)||opening.has(agent.id)||!privateRelayHandler)return decision
           let roster
           try{roster=privateRelayHandler({sessionId:agent.id,action:'rosterContext'})}
-          catch{roster='当前群成员目录不可用，不要根据旧名单判断成员或转达消息。'}
+          catch{roster=null}
           if(lastTurn===turn&&lastRoster===roster)return decision
           lastTurn=turn;lastRoster=roster
+          if(roster===null)return withRoster(decision,'当前群成员目录不可用。不要根据旧名单操作群聊或使用 relay_room_private 转达。')
           return withRoster(decision,roster+' 当前是私聊。relay_room_private：查名单用 members，定向传话用 tell_member，发文件到本群用 publish_files，不需要指定接收成员。仅按本轮用户明确要求公开。')
         })
         return ()=>{preStep();stopping();claimed();unguard();unregister()}
@@ -509,6 +510,21 @@ export function createNative(ctx) {
     }
     return ids.sort((a,b)=>Number(a===anchor)-Number(b===anchor)||a.localeCompare(b))
   }
+  // Discover pre-upgrade generations too. Listing must never resume or create an Agent.
+  async function pastSessions({workspaceId,cwd,roomId,memberId,generation}){
+    const ws=ctx.workspaceRegistry.get(workspaceId),anchor='relay-room-nav-'+roomId
+    if(!ws||ws.path!==cwd||!ws.sessionIds.includes(anchor))throw Error('群聊工作区已变化')
+    const prefix=`relay-dm-${roomId}-${memberId}-`,rows=[]
+    const archived=new Set(ctx.workspaceRegistry.archivedSessionIds)
+    for(const {header:h} of await ctx.sessionPersistence.list()){
+      if(!h.id.startsWith(prefix)||h.cwd!==cwd||!memberHeader(h.id,h,anchor))continue
+      const match=/^([1-9]\d*)-(main|side2?)$/.exec(h.id.slice(prefix.length))
+      if(!match||Number(match[1])>=generation)continue
+      const status=archived.has(h.id)?'archived':ws.sessionIds.includes(h.id)?'available':'detached'
+      rows.push({id:h.id,generation:Number(match[1]),status})
+    }
+    return rows.sort((a,b)=>b.generation-a.generation)
+  }
   async function verifyOutput(output,turn,index){
     const reader=await ctx.sessionPersistence.open(output.sessionId,'read')
     try{
@@ -541,5 +557,5 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id)
     return agent?.status==='running'&&!hasPending(agent)?agent.whenIdle():null
   }
-  return { models, run, busy, idleSignal, privateSession, memberReply, verifyOutput, ownedSessions, setPrivateRelayHandler(fn){privateRelayHandler=fn}, dispose }
+  return { models, run, busy, idleSignal, privateSession, pastSessions, memberReply, verifyOutput, ownedSessions, setPrivateRelayHandler(fn){privateRelayHandler=fn}, dispose }
 }

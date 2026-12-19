@@ -238,6 +238,7 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       const payload = textBytes(JSON.stringify({ ...room, rev: next }), 128 * MiB)
       const label = JSON.stringify({ id: rid, name: room.name, archived: !!room.archived, dissolved:!!room.dissolved,
         anchorId: room.anchorId, pinned: !!room.settings?.pinned, muted: !!room.settings?.muted,
+        hidePrivateSessions: room.settings?.hidePrivateSessions!==false, rev:next,
         lastSeq: room.messages?.findLast(x=>x.channel==='public')?.seq || 0 })
       // Only a fully flushed snapshot can become the trusted committed head.
       create(path.join(dir, token + '.room'), seal(b.secret, `room:${rid}:${token}`, payload))

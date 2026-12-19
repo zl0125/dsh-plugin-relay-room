@@ -364,7 +364,7 @@ export function createEngine(store,native,ensure){
     const r=s.r, generation=m.generation, epoch=m.epoch, base=m.sessionId
     s.opening=(s.opening||0)+1
     try{
-      const id=await native.privateSession?.({sessionId:base,parentSession:r.anchorId,workspaceId:r.workspaceId,cwd:store.cwd(r.workspaceId),member:{...m},title:`私聊 · ${m.name} ｜ ${r.name}`})||base
+      const id=await native.privateSession?.({sessionId:base,parentSession:r.anchorId,workspaceId:r.workspaceId,cwd:store.cwd(r.workspaceId),member:{...m},title:`私聊 · ${m.name} ｜ ${r.name}${generation>1?' · 第 '+generation+' 代':''}`})||base
       check(!closed&&rooms.get(r.id)===s&&!r.archived&&!m.removed&&m.epoch===epoch&&m.generation===generation,'成员或会话状态已变化')
       check(id===base||base.endsWith('-side')&&id===base+'2','成员会话归属异常')
       if(m.fresh||m.sessionId!==id){m.sessionId=id;m.fresh=false;if(!s.live.has(m.id))save(s)}
@@ -799,6 +799,10 @@ export function createEngine(store,native,ensure){
       case 'add':addMember(r,b);break
       case 'member':{
         if(pending(r))check(b.patch.removed||Object.keys(b.patch).every(k=>k==='muted'),'请先停止讨论再修改成员')
+        if(b.patch.reset){
+          const m=member(r,b.id)
+          check(!s.opening&&!s.live.has(m.id)&&!native.busy?.(m.sessionId),'成员会话正在打开、运行或排队，请结束后再重置')
+        }
         updateMember(r,b)
         if(pending(r)&&(b.patch.removed||b.patch.muted)){
           r.run.readyBy=[]
@@ -914,6 +918,7 @@ export function createEngine(store,native,ensure){
   async function rpc(b){
     check(!closed,'插件已停用')
     const ws=b.workspaceId
+    if(b.action==='activeRooms')return [...rooms.values()].filter(s=>s.live.size&&s.r.anchorId&&!s.r.dissolved).map(s=>s.r.anchorId)
     if(b.action==='chatWidth')return store.chatWidth(b.width)
     if(b.action==='catalog')return {workspaces:store.list()}
     if(b.action==='list')return {workspaces:store.list(),models:await native.models()}
@@ -931,7 +936,10 @@ export function createEngine(store,native,ensure){
       check(match,'无效私聊')
       const w=store.list().find(w=>w.enabled&&w.rooms.some(x=>x.id===match[1]&&x.anchorId==='relay-room-nav-'+match[1]))
       check(w,'群聊未开启或已解散')
-      const s=open(w.id,match[1]),r=s.r,m=member(r,match[2])
+      const s=open(w.id,match[1]),r=s.r,m=member(r,match[2],true)
+      if(b.action==='memberHistory'&&b.includeStatus===true&&!r.dissolved&&!r.dissolving&&Number(match[3])<m.generation)
+        return {historical:true,generation:Number(match[3]),current:m.generation,rows:[],legacy:false}
+      check(!m.removed,'成员已退出')
       check(!r.dissolved&&!r.dissolving&&m.generation===Number(match[3]),'该私聊已不再绑定当前成员')
       if(b.action==='memberImage'){
         check(m.sessionId===b.sessionId,'成员会话不匹配')
@@ -982,6 +990,15 @@ export function createEngine(store,native,ensure){
       check(b.rev===r.rev,'群聊已更新，请刷新后重试')
       const {mode,ids,access,carry}=plan(r,{...b,action:'send',channel:'public',previewOnly:true})
       return {mode,ids,access,carry}
+    }
+    if(b.action==='pastSessions'){
+      const m=member(r,b.id,true),generation=m.generation
+      if(generation<=1)return []
+      const rows=await native.pastSessions({workspaceId:ws,cwd:store.cwd(ws),roomId:r.id,memberId:m.id,generation})
+      check(!closed&&rooms.get(r.id)===s&&!r.dissolving&&!r.dissolved&&generation===m.generation,'群聊或成员会话已变化，请刷新')
+      const byId=new Map((m.pastSessions||[]).map(x=>[x.id,{...x,status:'missing'}]))
+      for(const row of rows)byId.set(row.id,{...byId.get(row.id),...row})
+      return [...byId.values()].sort((a,b)=>b.generation-a.generation)
     }
     if(b.action==='privateSession'){
       const m=member(r,b.id)

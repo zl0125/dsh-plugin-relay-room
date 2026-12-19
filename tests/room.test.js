@@ -541,6 +541,27 @@ test('native private chat is stable per member and never publishes or invokes a 
   await api.rpc({...address,action:'member',id:r.members[0].id,patch:{removed:true},opId:'remove',rev:r.rev})
   await assert.rejects(api.rpc({...address,id:r.members[0].id}));assert.equal(opened.length,3)
 })
+test('room activity follows live turns; reset preserves the previous Session without restoring its rights',async t=>{
+  let room,blocked=false,release,started
+  const running=new Promise(resolve=>{started=resolve}),finish=new Promise(resolve=>{release=resolve})
+  const store={save(ws,r){room=r;r.rev++},cwd:()=> 'work',list:()=>[{id:'w',enabled:true,rooms:[room]}],dispose(){}}
+  const api=createEngine(store,{busy:()=>blocked,run:async()=>{started();await finish;return {text:'answer'}},pastSessions:async()=>[{id:first,generation:1,status:'available'}],dispose(){}},async r=>'relay-room-nav-'+r.id)
+  t.after(()=>{release();return api.dispose()})
+  await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const {id,sessionId:first}=room.members[0],req=(action,p={})=>api.rpc({workspaceId:'w',roomId:room.id,id,action,rev:room.rev,opId:action+room.rev,...p})
+  assert.deepEqual(await req('activeRooms'),[])
+  await req('send',{text:'@A test'});await running
+  assert.deepEqual(await req('activeRooms'),[room.anchorId]);release();await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(await req('activeRooms'),[])
+  const reset=()=>req('member',{patch:{reset:true}})
+  blocked=true;await assert.rejects(reset(),/排队/);blocked=false
+  await reset();const next=room.members[0].sessionId
+  assert.notEqual(next,first);assert.equal(room.messages.at(-1).text,'answer')
+  const [old]=await req('pastSessions');assert.equal(old.id,first);assert.ok(old.endedAt);assert.equal(old.status,'available')
+  assert.equal((await req('memberHistory',{sessionId:first,includeStatus:true})).historical,true)
+  assert.throws(()=>api.privateTool({sessionId:first,action:'members'}),/不再绑定/)
+  assert.equal(room.members[0].sessionId,next)
+})
 test('attachments are linked to the sent public message, not separate posts',async t=>{
   let prompt
   const api=createEngine({save(ws,r){r.rev++},cwd(){return 'workspace'},references(ws,paths){assert.deepEqual(paths,['docs/check.txt']);return [{id:'file1',name:'check.txt',path:paths[0],kind:'reference'}]},dispose(){}},{run(o){prompt=o.prompt;return {text:'ok'}},dispose(){}})
@@ -686,9 +707,10 @@ test('native adapter reuses an idle avatar, follows native selection and release
   const hostEvents=new Map(),saved=new Map();let pluginCleanup
   const api=createNative({on(k,f){hostEvents.set(k,f);return ()=>hostEvents.delete(k)},effect(fn){pluginCleanup=fn();return ()=>pluginCleanup?.()},
     workspaceRegistry:{archivedSessionIds:[],get:()=>({path:cwd,sessionIds:[parentSession,sessionId]})},agents:{get:()=>agent,list:()=>[agent]},
-    agentPresets:{presetForSession:()=>header.agentPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header}),open:async()=>({read:async seq=>({events:[saved.get(seq)]}),close(){}})},
+    agentPresets:{presetForSession:()=>header.agentPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header}),list:async()=>[sessionId,sessionId.replace('1-side','2-side'),sessionId.replace(memberId,roomId)].map(id=>({header:{...header,id}})),open:async()=>({read:async seq=>({events:[saved.get(seq)]}),close(){}})},
     modelController:{catalog:async()=>({default:{},groups:[{id:'p',models:[{id:'chosen'}]}]})},attachments:{admitPromptContent:async x=>x}})
   const input={sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'group',requestId:'one'}
+  assert.deepEqual(await api.pastSessions({workspaceId:'w',roomId,memberId,cwd,generation:2}),[{id:sessionId,generation:1,status:'available'}])
   let steps=0,acquired=0
   const paths=[],activity=[]
   const result=await api.run({...input,acquireTools:()=>++acquired,supplements:after=>steps>1&&!after?[{seq:2,text:'用户补充：检查窄屏'}]:[],onFile:f=>paths.push(f),onActivity:a=>activity.push(a),display:{text:'画猫'},nativeTools:()=>enabled,roster:'A',currentRoster:()=>++steps===1?'A':'A、B'});assert.equal(result.text,'public');assert.equal(result.model,'chosen')
