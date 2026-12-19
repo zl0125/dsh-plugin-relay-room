@@ -48,7 +48,7 @@ export function lookup(r,m,can,store,action,a,data){
     files:(x.fileIds||[]).filter(id=>ids.has(id)),pinned:r.pins.includes(x.seq)})
   if(action==='file'){
     const f=attachments.find(f=>f.id===a.id);check(f,'文件不可用')
-    check(!/\.(png|jpe?g|webp|gif)$/i.test(f.name),'图片请直接附加')
+    check(!/\.(png|jpe?g|webp|gif)$/i.test(f.name),f.kind==='reference'?'请使用获授权的原生读图工具打开工作区图片：'+f.path:'图片请直接附加')
     const text=store.getFile(r.workspaceId,r.id,f).toString('utf8');check(!text.includes('\0'),'请使用文本文件')
     const p=page(text,a,16000);audit([f]);return {...p,sha256:f.sha256,seq:f.seq}
   }
@@ -89,7 +89,7 @@ export function lookup(r,m,can,store,action,a,data){
   if(action==='files'){
     const rows=attachments.filter(f=>by(at(f.seq))&&lower(f.name).includes(query)&&(!a.type||lower(f.name).endsWith('.'+lower(str(a.type,32).replace(/^\./,''))))).reverse()
     const offset=number(a.offset??0,0,Number.MAX_SAFE_INTEGER)
-    const items=rows.slice(offset,offset+20).map(({id,name,bytes,seq,sha256})=>({id,name,bytes,seq,sha256,by:at(seq).name,at:at(seq).at}))
+    const items=rows.slice(offset,offset+20).map(({id,name,bytes,seq,sha256,kind,path})=>({id,name,bytes,seq,sha256,...(kind==='reference'?{kind,path}:{}),by:at(seq).name,at:at(seq).at}))
     audit(items);return {items,nextOffset:offset+items.length<rows.length?offset+items.length:null}
   }
   const preview=(x,n=480)=>({...meta(x),text:x.text.slice(0,n),truncated:x.text.length>n})

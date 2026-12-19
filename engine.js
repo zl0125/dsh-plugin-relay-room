@@ -55,6 +55,18 @@ function continuation(r,b){
 }
 const estimate = s=>Math.ceil(s.replace(/[^\x00-\x7F]/g,'xxx').length/3)
 const message = (r,seq)=>r.messages[number(seq,1,r.messages.length)-1]
+// Never let the model choose a path or add a public caption on the user's behalf.
+function namedAttachments(text){
+  const hint='请用户确认：把 文件名.docx、文件名.pdf 发到群里（同名请写工作区相对路径）'
+  const input=String(text??'').trim()
+  check(input.length<=4096&&!/[\r\n？?]|不要|别发|禁止|不许|暂不|请勿|如果|能否|是否|可以|仅供|不要公开|不发|不能|不用|不要转/.test(input),hint)
+  const match=input.match(/^(?:请|麻烦)?(?:你)?(?:帮我)?(?:把|将)?\s*(.+?)\s*(?:转发|发送|发|分享|发布|上传)(?:到|至|给|进)?(?:当前|本|这个)?群(?:聊)?(?:里|中)?[。！!]?$/u)
+    ||input.match(/^(?:请)?(?:发送|发|分享|发布|上传)(?:到|至)?(?:当前|本)?群(?:聊)?(?:里|中)?[：:\s]+(.+?)[。！!]?$/u)
+  check(match,hint)
+  const paths=match[1].split(/[、,，]|\s+和\s+|(?<=\.[a-z0-9]{1,10})和/iu).map(x=>x.trim().replace(/^(?:`(.+)`|"(.+)"|“(.+)”)$/u,'$1$2$3'))
+  check(paths.length<=8&&paths.every(p=>/^[\p{L}\p{N}_()（）. /\\-]+\.[a-z0-9]{1,12}$/iu.test(p)),hint)
+  return [...new Set(paths)]
+}
 function explicitRelayIntent(text,handle){
   const value=String(text||'').toLocaleLowerCase(),name=String(handle||'').toLocaleLowerCase()
   const denied=/(?:不要|别|禁止|不得|不许|不能|不可以|请勿|不必|无需|don't|do not|never)[^，,。；;\n]{0,24}(?:让|告诉|转告|通知|传达|转达|联系|发给|说给|tell|inform|message|send|ask|ping|relay)/iu.test(value)
@@ -422,6 +434,7 @@ export function createEngine(store,native,ensure){
       const liveCan=readable(r,m,q)
       const images=[]
       for(const f of data.files.filter(f=>r.messages[q.seq-1].fileIds?.includes(f.id))){
+        if(f.kind==='reference')continue // Do not copy referenced images into every native Session.
         const ext=f.name.split('.').pop().toLowerCase()
         if(['png','jpg','jpeg','webp','gif'].includes(ext))images.push({name:f.name,mediaType:'image/'+(ext==='jpg'?'jpeg':ext),base64:store.getFile(ws,r.id,f).toString('base64')})
       }
@@ -482,8 +495,9 @@ export function createEngine(store,native,ensure){
       const versions=q.access==='project'?[...changed].map(path=>({path,sha256:version(ws,path)})).filter(f=>f.sha256):[]
       for(const f of versions)tools.push(`写入后版本 · ${f.path} · ${f.sha256}`)
       const text=result.text?.trim()||'[PASS]'
-      const pass=/^\[PASS\]$/i.test(text)&&!requests.length&&!tools.length
-      const msg=pass?null:broadcast(r,text==='[PASS]'&&tools.length?'本轮有工具记录，未声明完成。':text,{...channelOf(q),topicId:q.topicId,author:id,name:m.name,tools,versions,lookups:data.lookups,turn:result.turn,usage})
+      const output=q.channel==='public'&&result.output?{...result.output,sessionId}:undefined
+      const pass=/^\[PASS\]$/i.test(text)&&!requests.length&&!tools.length&&!output
+      const msg=pass?null:broadcast(r,text==='[PASS]'&&(tools.length||output)?'本轮有工具记录，未声明完成。':text,{...channelOf(q),topicId:q.topicId,author:id,name:m.name,tools,versions,lookups:data.lookups,turn:result.turn,usage,output})
       if(q.channel==='public')recordSync(m,data,result.turn,msg?.seq)
       q.notes=q.notes.filter(n=>n.id!==id||n.seq>cut)
       const normalized=text.toLowerCase().replace(/[\s\p{P}]+/gu,'')
@@ -800,8 +814,7 @@ export function createEngine(store,native,ensure){
         check(Array.isArray(items)&&items.length<=8,'一次最多发送 8 个附件')
         if(!items.length){begin(r,b);break}
         check((b.channel??'public')==='public'&&!pending(r),'附件仅支持公开群消息')
-        check(items.reduce((n,x)=>n+x.base64.length,0)<=32*1024*1024+24,'附件总量超过限制')
-        const added=items.map(item=>store.putFile(ws,r.id,item))
+        const added=store.references(ws,items.map(item=>item.path))
         for(const f of added){f.seq=r.messages.length+1;r.files.push(f)}
         begin(r,{...b,fileIds:[...(b.fileIds||[]),...added.map(f=>f.id)]},new Set(added.map(f=>f.id)))
         break
@@ -809,11 +822,10 @@ export function createEngine(store,native,ensure){
       case 'control':control(s,b);break
       case 'pin':shared(r,b.seq);r.pins=r.pins.includes(b.seq)?r.pins.filter(n=>n!==b.seq):[...r.pins,b.seq];break
       case 'share':{const x=message(r,b.seq);check(x.channel!=='public','已经公开');broadcast(r,x.text,{author:'user',name:'你'});break}
-      case 'upload':{
-        const source=b.path?{name:b.path.split(/[\\/]/).pop(),base64:Buffer.from(store.readProject(ws,b.path).text).toString('base64')}:b
-        const f=store.putFile(ws,r.id,source)
+      case 'shareReference':{
+        const [f]=store.references(ws,[b.path])
         f.seq=broadcast(r,`共享文件：${f.name}`,{name:'你',author:'user',fileIds:[f.id]}).seq
-        if(b.path)f.path=b.path;r.files.push(f);break
+        r.files.push(f);break
       }
       case 'adopt':{const v=r.revisions.find(v=>v.id===b.id);check(v,'版本不存在');r.adopted=v.id;broadcast(r,`已采纳 #${v.seq} 的候选方案`);break}
       case 'wait':{
@@ -852,6 +864,24 @@ export function createEngine(store,native,ensure){
     if(action==='members'){
       check(Object.keys(args).length===0,'members 不接受参数')
       return directory(r)
+    }
+    if(action==='publish_files'){
+      check(!Object.keys(args).length,'发布附件不接受模型提供的路径或正文')
+      const paths=namedAttachments(humanText)
+      const op=`dm-files:${from.id}:${from.generation}:${number(humanTurn,1,Number.MAX_SAFE_INTEGER)}`
+      str(callId,128)
+      const prior=r.messages.find(x=>x.relayOpId===op)
+      if(prior)return {status:'已发布，不会重复发送',seq:prior.seq}
+      check(!pending(r)&&!s.live.size&&!s.driving&&!s.opening,'请在群讨论结束后重新确认分享')
+      const files=store.references(ws.id,paths,true)
+      const before=structuredClone(r)
+      try{
+        const names=files.map(f=>f.name)
+        const {seq}=broadcast(r,'共享文件：'+names.join('、'),{author:from.id,name:from.name,fileIds:files.map(f=>f.id),relayOpId:op})
+        for(const f of files)r.files.push({...f,seq})
+        save(s)
+        return {status:'已发布到当前群，未召集成员',seq,names}
+      }catch(err){Object.assign(r,before);throw err}
     }
     check(action==='tell_member','未知的私聊协作操作')
     check(r.settings.auto!=='manual','群组设置为仅限人类召集，不能从私聊自动邀请')
@@ -960,10 +990,23 @@ export function createEngine(store,native,ensure){
     }
     if(b.action==='link'){await link(s);return view(s)}
     if(b.action==='heartbeat'){s.beat=Date.now();return true}
+    if(b.action==='verifyOutput'){
+      const row=shared(r,b.seq)
+      check(row.output&&(b.index==null||Number.isSafeInteger(b.index))&&await native.verifyOutput(row.output,row.turn,b.index),'原生记录已变化或不可用，请回到成员会话核对')
+      return true
+    }
     if(b.action==='generatedImage'){
       const row=shared(r,b.seq)
       check(r.members.some(m=>m.id===row.author)&&row.turn!=null,'仅预览成员已发布的图片')
       return store.generatedImage(row.text,b.offset)
+    }
+    if(b.action==='resolveReferences'){
+      check(Array.isArray(b.items)&&b.items.length<=8,'一次最多选择 8 个文件')
+      return store.references(ws,b.items.map(x=>x.name),true,b.items).map(f=>f.path)
+    }
+    if(b.action==='referencePath'){
+      const f=r.files.find(x=>x.id===b.id&&x.kind==='reference');check(f,'文件引用不可用')
+      const [current]=store.references(ws,[f.path]);return path.join(store.cwd(ws),current.path)
     }
     if(b.action==='download'){const f=r.files.find(x=>x.id===b.id);check(f,'文件不存在');return {name:f.name,base64:store.getFile(ws,r.id,f).toString('base64')}}
     if(b.action==='export'){

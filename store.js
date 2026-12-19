@@ -250,27 +250,52 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     }
     return room
   }
-  function putFile(wid, rid, { name, base64 }) {
-    return use(wid, b => {
-      current(b, rid)
-      component(name)
-      check(typeof base64 === 'string' && base64.length <= Math.ceil(32 * MiB / 3) * 4, '附件上限 32 MiB')
-      const bytes = Buffer.from(base64, 'base64')
-      check(bytes.length <= 32 * MiB && bytes.toString('base64') === base64, '无效的附件编码或大小')
-      const id = randomUUID()
-      const dir = directory(roomDir(b, rid), 'assets', true)
-      create(path.join(dir, id), seal(b.secret, `asset:${rid}:${id}`, bytes))
-      return { id, name, bytes: bytes.length, sha256: hash(bytes) }
-    }, true)
+  function original(root,relative) {
+    const file=projectPath(root,relative)
+    check(stat(file),'原文件已移动或删除，请重新分享')
+    validateFile(file,Infinity)
+    return file
   }
   function getFile(wid, rid, file) {
     return use(wid, b => {
       current(b, rid)
+      // Legacy encrypted snapshots may also have a path. Never reinterpret those as live files.
+      if(file.kind==='reference')return read(original(b.root,file.path),32*MiB)
       const dir = directory(roomDir(b, rid), 'assets')
       const data = read(path.join(dir, component(file.id)), 32 * MiB + 28)
       const bytes = open(b.secret, `asset:${rid}:${file.id}`, data)
       check(hash(bytes) === file.sha256 && bytes.length === file.bytes, '群文件校验失败')
       return bytes
+    })
+  }
+  function references(wid, paths, search=false, selected) {
+    check(Array.isArray(paths)&&paths.length>0&&paths.length<=8&&paths.every(p=>typeof p==='string'&&p.length>0),'请提供 1–8 个工作区文件路径，不支持上传副本')
+    return use(wid, b => {
+      const matches=new Map(search?paths.filter(p=>!/[\\/]/.test(p)).map(p=>[p,[]]):[])
+      // Bare names must be unique. Never choose the first match in an incomplete scan.
+      if(matches.size){
+        const dirs=[b.root]
+        let remaining=12000
+        for(const dir of dirs){
+          const entries=fs.readdirSync(dir,{withFileTypes:true})
+          remaining-=entries.length
+          check(remaining>=0&&dirs.length<=512,'工作区较大，请用明确的相对路径发群（根目录用 ./文件名）')
+          for(const entry of entries){
+            if(entry.isFile())matches.get(entry.name)?.push(path.relative(b.root,path.join(dir,entry.name)))
+            if(entry.isDirectory()&&!entry.name.startsWith('.')&&entry.name!=='node_modules')dirs.push(directory(dir,entry.name))
+          }
+        }
+      }
+      return paths.map((p,i)=>{
+        const found=matches.get(p)
+        check(!found||found.length===1,'文件未找到或存在同名文件，请用户指定工作区相对路径（根目录用 ./文件名）')
+        const file=original(b.root,found?found[0]:p.replace(/^\.[\\/]/,''))
+        if(selected){
+          const info=stat(file),item=selected[i]
+          check(info?.size===item.size&&Math.abs(info.mtimeMs-item.lastModified)<2,'无法确认所选文件，请在群文件中填写工作区相对路径')
+        }
+        return {id:randomUUID(),kind:'reference',name:path.basename(file),path:path.relative(b.root,file).split(path.sep).join('/')}
+      })
     })
   }
   function readProject(wid, relative) {
@@ -325,5 +350,5 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return conn.prepare('SELECT width FROM room_layout WHERE id=1').get()?.width??820
   }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd: workspace, putFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, dispose }
+  return { list, enable, load, save, cwd: workspace, references, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, dispose }
 }

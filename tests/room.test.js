@@ -381,6 +381,23 @@ test('private relay enforces sender, recipient and room invitation policy',async
     assert.equal(r.run.status,'done')
   }
 })
+test('avatar DM publishes only human-named attachments once, without inviting members',async t=>{
+  let room
+  const store={save(ws,r){room=r;r.rev++},cwd(){return 'workspace'},dispose(){},
+    references(ws,paths,search){assert.equal(search,true);assert.deepEqual(paths,['稿件.docx','稿件.pdf']);return paths.map(name=>({id:name,name,path:name,kind:'reference'}))}}
+  const api=createEngine(store,{dispose(){}},async r=>'relay-room-nav-'+r.id)
+  t.after(()=>api.dispose())
+  await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const a=room.members[0];a.canInvite=false
+  const send=(humanText,args={})=>api.privateTool({sessionId:a.sessionId,callId:'files',humanTurn:5,action:'publish_files',humanText,args})
+  const msg='把 稿件.docx、稿件.pdf 发到群里。'
+  for(const input of ['把文件发群里','不要'+msg,'稿件.docx 发到群里可以吗？','分析稿件.pdf'])assert.throws(()=>send(input),/确认/)
+  assert.throws(()=>send(msg,{paths:['other.pdf']}),/不接受/)
+  const {seq}=send(msg);assert.equal(send(msg).seq,seq)
+  assert.equal(room.messages.length,1);assert.equal(room.messages[0].author,a.id)
+  assert.deepEqual(room.messages[0].fileIds,['稿件.docx','稿件.pdf'])
+  assert.equal(room.files.length,2);assert.ok(room.files.every(f=>f.seq===seq));assert.ok(!room.run)
+})
 test('the native member Session can privately authorize a one-member public relay without disclosing its DM',async t=>{
   let room;const runs=[]
   const store={save(ws,r){room=r;r.rev++},cwd(){return 'workspace'},list(){return [{id:'w',enabled:true,rooms:room?[{id:room.id,anchorId:room.anchorId}]:[]}]},dispose(){}}
@@ -526,14 +543,14 @@ test('native private chat is stable per member and never publishes or invokes a 
 })
 test('attachments are linked to the sent public message, not separate posts',async t=>{
   let prompt
-  const api=createEngine({save(ws,r){r.rev++},cwd(){return 'workspace'},putFile(ws,r,f){return {id:'file1',name:f.name}},dispose(){}},{run(o){prompt=o.prompt;return {text:'ok'}},dispose(){}})
+  const api=createEngine({save(ws,r){r.rev++},cwd(){return 'workspace'},references(ws,paths){assert.deepEqual(paths,['docs/check.txt']);return [{id:'file1',name:'check.txt',path:paths[0],kind:'reference'}]},dispose(){}},{run(o){prompt=o.prompt;return {text:'ok'}},dispose(){}})
   t.after(()=>api.dispose())
   const r=await api.rpc({...initial,workspaceId:'w',action:'create'})
-  const send={workspaceId:'w',roomId:r.id,action:'send',rev:r.rev,text:'@A analyze',opId:'attach',attachments:[{name:'check.txt',base64:'YQ=='}]}
+  const send={workspaceId:'w',roomId:r.id,action:'send',rev:r.rev,text:'@A analyze',opId:'attach',attachments:[{path:'docs/check.txt'}]}
   await assert.rejects(api.rpc({...send,channel:'private'}))
   const result=await api.rpc(send)
   await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(result.files[0].seq,1);assert.deepEqual(result.messages[0].fileIds,['file1']);assert.match(prompt,/check.txt/)
+  assert.equal(result.files[0].seq,1);assert.deepEqual(result.messages[0].fileIds,['file1']);assert.match(prompt,/docs\/check\.txt/)
 })
 test('automatic routing, explicit overrides, no default round cap and no-progress stop',async t=>{
   const {r,req,runs,end}=await setup(t,(_,i)=>i>14?'[PASS]':'answer'+i)
@@ -638,8 +655,12 @@ test('native adapter reuses an idle avatar, follows native selection and release
        toolActions.push(tools[0].parameters.properties.action.enum)
        const step=await events.get('agent/pre-step')({messages,turn,modelSelection:route},async()=>({kind:'enter',messages}))
       assert.equal(step.kind,'enter');assert.equal(guards,turn===1?1:2)
-      const emit=(type,data)=>events.get('session/event')(session,{type,data})
+      const emit=(type,data,seq=data.id===this.msg.id?1:6)=>{const event={type,data,seq};saved.set(seq,event);events.get('session/event')(session,event)}
       emit('user/message',this.msg)
+      emit('deliverables/presented',{turn:turn+1,files:[{path:'wrong-turn.pdf'}]},2)
+      emit('deliverables/presented',{turn,files:[{path:'report.docx'},{path:'report.pdf'}]},3)
+      emit('deliverables/presented',{turn,files:[{path:'report.docx',description:'最终版'}]},4)
+      emit('workspace/changes',{turn},5)
       if(turn===1){
         assert.equal(this.msg.source.kind,'relay-room');assert.equal(this.msg.source.display.text,'画猫')
         for(const name of ['codex_image_generate','pwsh','web_search'])assert.equal(policy({agent,name}),undefined)
@@ -662,10 +683,10 @@ test('native adapter reuses an idle avatar, follows native selection and release
        if(turn===3)emit('user/message',{source:{kind:'user'}})
       emit('assistant/message',{turn,message:{source:route,content:[{type:'text',text:'public'}]}});emit('turn/end',{turn,reason:{kind:'completed'}})
     }}
-  const hostEvents=new Map();let pluginCleanup
+  const hostEvents=new Map(),saved=new Map();let pluginCleanup
   const api=createNative({on(k,f){hostEvents.set(k,f);return ()=>hostEvents.delete(k)},effect(fn){pluginCleanup=fn();return ()=>pluginCleanup?.()},
     workspaceRegistry:{archivedSessionIds:[],get:()=>({path:cwd,sessionIds:[parentSession,sessionId]})},agents:{get:()=>agent,list:()=>[agent]},
-    agentPresets:{presetForSession:()=>header.agentPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header})},
+    agentPresets:{presetForSession:()=>header.agentPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header}),open:async()=>({read:async seq=>({events:[saved.get(seq)]}),close(){}})},
     modelController:{catalog:async()=>({default:{},groups:[{id:'p',models:[{id:'chosen'}]}]})},attachments:{admitPromptContent:async x=>x}})
   const input={sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'group',requestId:'one'}
   let steps=0,acquired=0
@@ -675,7 +696,13 @@ test('native adapter reuses an idle avatar, follows native selection and release
   assert.deepEqual(result.evidence,['apply_patch · 已返回 × 1','pwsh · 工具报错 × 1'])
   assert.ok(!toolActions[0].includes('tell_member'))
   assert.deepEqual(tools.map(x=>x.name),['relay_room_private']);assert.equal(guards,1);assert.equal(events.size,3)
-  await api.run({...input,requestId:'private',channel:'private'})
+  assert.deepEqual(result.output.files.map(f=>[f.path,f.seq,f.index]),[['report.docx',4,0],['report.pdf',3,1]])
+  assert.equal(result.output.changeSeq,5)
+  assert.equal(await api.verifyOutput({...result.output,sessionId},1,1),true)
+  assert.equal(await api.verifyOutput({...result.output,sessionId},1),true)
+  const dm=await api.run({...input,requestId:'private',channel:'private'})
+  assert.equal(dm.output,undefined)
+  assert.equal(await api.verifyOutput({...result.output,sessionId},1,1),false)
   assert.ok(toolActions[1].includes('members')&&toolActions[1].includes('tell_member'))
   agent.status='running';await assert.rejects(api.run({...input,requestId:'two'}),/占用/);assert.equal(turns,2)
   agent.status='idle';await assert.rejects(api.run({...input,requestId:'three'}),/外部输入/)

@@ -2,6 +2,7 @@
 import {memberFiles} from './member-files.js'
 import {lookupActions} from './lookup.js'
 const privateActions=['members','goal','tell_member',...Object.keys(lookupActions)]
+const avatarActions=[...privateActions,'publish_files']
 const PRESET = 'relay-room'
 function memberHeader(id,h,anchor){
   if(!h||h.isSeeded||h.agentPreset===PRESET||h.delegationDepth>0)return false
@@ -162,17 +163,28 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     }
     return decision
   })
-  on('session/event', (session, { type, data }) => {
+  on('session/event', (session, { type, data, seq }) => {
     if (session !== agent.session || !state.started || state.invalid) return
     if (type === 'user/message') {
       if (contextOnly(data)||data.source?.kind==='relay-room-roster'&&data.id===state.rosterId) return
       if (!ours(data)) state.invalid = true
-      else if (data.id === state.id) state.committed = true
+      else if (data.id === state.id) {state.committed = true;state.inputSeq=seq}
       return
     }
     if (data?.turn !== state.turn) return
     if (type === 'turn/end') state.reason = data.reason
     if (!state.committed || state.reason) return
+    // DSH announces accepted deliverables and the change summary separately.
+    // Keep event coordinates, not model-supplied tool arguments or file bytes.
+    if(channel==='public'&&Number.isSafeInteger(seq)&&seq>=0){
+      if(type==='workspace/changes')state.changeSeq=seq
+      if(type==='deliverables/presented'&&Array.isArray(data.files)){
+        data.files.forEach((file,index)=>{
+          if(typeof file?.path!=='string'||!file.path.trim()||file.path.length>4096)return
+          state.presented.set(file.path,{seq,index,path:file.path,description:typeof file.description==='string'?file.description.slice(0,500):''})
+        })
+      }
+    }
     if (type === 'assistant/attempt' || type === 'assistant/message') addUsage(state, data.usage)
     if (type === 'assistant/message') {
       state.final = data.message
@@ -268,16 +280,16 @@ export function createNative(ctx) {
     let record
     const tool=Object.freeze({
       name:'relay_room_private',host:'independent',
-      description:'成员私聊：只读查询获授权的公共资料，不发群消息。history_updates 默认从上次群聊同步位置起。仅 tell_member 会转达，须用户本轮明确要求。参数放 args：'+privateActions.map(k=>k+' '+actions[k]).join('；'),
+      description:'成员私聊：可只读查询获授权资料。公开操作须本轮用户明确要求。publish_files {} 从用户指令提取文件名，仅公开工作区文件路径引用，跟随原件变化，不保存副本，不召集成员。未点名或不明确时列出候选，请用户回复“把 文件名1、文件名2 发到群里”。其他参数放 args：'+privateActions.map(k=>k+' '+actions[k]).join('；'),
       parameters:{type:'object',additionalProperties:false,required:['action','args'],properties:{
-        action:{type:'string',enum:privateActions},
+        action:{type:'string',enum:avatarActions},
         args:{type:'object',additionalProperties:true},
       }},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec){
         const authorized=record?.active&&exec.agent===agent&&exec.name==='relay_room_private'&&exec.definition===tool&&!exec.parent
         if(!authorized)throw Error('Relay Room 私聊工具授权已失效')
-        if(!isObject(input)||!privateActions.includes(input.action)||!isObject(input.args))throw Error('请提供有效的 action 与 args 对象')
+        if(!isObject(input)||!avatarActions.includes(input.action)||!isObject(input.args))throw Error('请提供有效的 action 与 args 对象')
         exec.signal.throwIfAborted()
         if(typeof privateRelayHandler!=='function')throw Error('Relay Room 群聊服务暂不可用')
         const result=await privateRelayHandler({sessionId:agent.id,callId:exec.callId,humanText:record.humanRequest,humanTurn:record.humanTurn,action:input.action,args:input.args})
@@ -305,7 +317,7 @@ export function createNative(ctx) {
           catch{roster='当前群成员目录不可用，不要根据旧名单判断成员或转达消息。'}
           if(lastTurn===turn&&lastRoster===roster)return decision
           lastTurn=turn;lastRoster=roster
-          return withRoster(decision,roster+' 当前是私聊。查名单用 relay_room_private 的 members；用户明确要求去群里转达时用 tell_member，仅提交要公开的内容。')
+          return withRoster(decision,roster+' 当前是私聊。relay_room_private：查名单用 members，定向传话用 tell_member，发文件到本群用 publish_files，不需要指定接收成员。仅按本轮用户明确要求公开。')
         })
         return ()=>{preStep();stopping();claimed();unguard();unregister()}
       },'relay-room: member private relay tool')
@@ -396,7 +408,7 @@ export function createNative(ctx) {
       throw new Error('不允许接管其他会话，或群成员的原生会话已失效')
     }
     const catalog = await ctx.modelController.catalog()
-    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), calls: new Set(), nativeCalls:new Map(),evidence:new Map(),steps: 0, usage: null, cleanup:[] }
+    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), calls: new Set(), nativeCalls:new Map(),evidence:new Map(),presented:new Map(),steps: 0, usage: null, cleanup:[] }
     function input(id, content) {
       state.sent.add(id)
       return { id, role: 'user', content, source: { kind: PRESET, requestId, ownerId, form: 'relay', ...(id===state.id&&options.display?{display:options.display}:{}) } }
@@ -450,7 +462,10 @@ export function createNative(ctx) {
       if (!state.committed || !message || message.source.provider !== provider || message.source.model !== model ||
           message.content.some(b => b.type === 'tool-call') || !textOf(message).trim()) throw new Error('没有可发布的原生最终回答')
       const evidence=Array.from(state.evidence,([key,count])=>`${key} × ${count}`)
-      return { text: textOf(message), turn: state.turn, usage: state.usage, provider, model, effort,evidence }
+      const output=Number.isSafeInteger(state.inputSeq)&&(state.presented.size||state.changeSeq!=null)?{
+        inputSeq:state.inputSeq,inputId:state.id,changeSeq:state.changeSeq,files:[...state.presented.values()]
+      }:undefined
+      return { text: textOf(message), turn: state.turn, usage: state.usage, provider, model, effort,evidence,output }
     } finally {
       state.started = false
       state.invalid = true
@@ -494,6 +509,21 @@ export function createNative(ctx) {
     }
     return ids.sort((a,b)=>Number(a===anchor)-Number(b===anchor)||a.localeCompare(b))
   }
+  async function verifyOutput(output,turn,index){
+    const reader=await ctx.sessionPersistence.open(output.sessionId,'read')
+    try{
+      const get=async seq=>(await reader.read(seq,1)).events[0]
+      const input=await get(output.inputSeq)
+      if(input?.seq!==output.inputSeq||input.type!=='user/message'||input.data.id!==output.inputId||input.data.source?.kind!==PRESET)return false
+      const file=index==null?null:output.files[index]
+      if(index!=null&&!file)return false
+      const seq=file?file.seq:output.changeSeq
+      if(!Number.isSafeInteger(seq)||seq<=output.inputSeq)return false
+      const e=await get(seq)
+      if(e?.seq!==seq||e.data.turn!==turn)return false
+      return file?e.type==='deliverables/presented'&&e.data.files?.[file.index]?.path===file.path:e.type==='workspace/changes'
+    }finally{await reader.close()}
+  }
   async function memberReply(sessionId,seq){
     const reader=await ctx.sessionPersistence.open(sessionId,'read')
     try{
@@ -511,5 +541,5 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id)
     return agent?.status==='running'&&!hasPending(agent)?agent.whenIdle():null
   }
-  return { models, run, busy, idleSignal, privateSession, memberReply, ownedSessions, setPrivateRelayHandler(fn){privateRelayHandler=fn}, dispose }
+  return { models, run, busy, idleSignal, privateSession, memberReply, verifyOutput, ownedSessions, setPrivateRelayHandler(fn){privateRelayHandler=fn}, dispose }
 }
