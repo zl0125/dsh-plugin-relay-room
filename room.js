@@ -297,7 +297,8 @@ export function sharedMemory(r,can){
 }
 export function context(r,m,run,cut,estimate) {
   const user=r.messages[run.seq-1],pub=run.channel==='public',blind=run.mode==='blind'
-  const can=x=>pub && visible(m,x,cut) && (!blind || x.seq===run.seq || x.seq===user.replyTo)
+  const isolated=blind||run.mode==='parallel'||run.mode==='once'&&!run.legacyFiles
+  const can=x=>pub&&visible(m,x,cut)&&(!isolated||x.seq<=run.seq&&(!blind||x.seq===run.seq||x.seq===user.replyTo)||x.author==='user'&&x.runId===run.id&&!!x.intent)
   const row=x=>({seq:x.seq,from:x.name,text:x.text,files:x.fileIds||[],execution:x.tools?.length?x.tools.slice(-8):undefined})
   const files=r.files.filter(f=>pub && visible(m,r.messages[f.seq-1],cut) && (!blind || user.fileIds?.includes(f.id)))
   const adopted=r.revisions.find(v=>v.id===r.adopted && can(r.messages[v.seq-1]))

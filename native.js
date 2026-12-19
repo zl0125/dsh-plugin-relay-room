@@ -107,6 +107,11 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   // Keep the preset's registry intact on ordinary turns. Relay's call-id
   // checks apply only to relay, never to DSH's own tools or nested calls.
   const nativeAllowed=()=>options.nativeTools?.()===true
+  if(options.acquireTools)on('tools/pre-execute',async(exec,next)=>{
+    if(exec.agent!==agent||exec.name==='relay'||['read','glob','grep','read_image'].includes(exec.name))return next()
+    if(!await options.acquireTools(exec.signal)||!nativeAllowed()||signal.aborted||exec.signal.aborted)return {kind:'deny',reason:'群聊工具已取消、暂停或授权已变更'}
+    return next()
+  })
   keep(scoped.tools.guard(exec => {
     if(exec.name==='relay')return permitted(exec)?undefined:'群工具授权已失效'
     if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed())return '当前轮次已结束、暂停或限制了原生工具'
@@ -122,7 +127,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   on('agent/inbox/inserted', ({ message }) => {
     if (!ours(message)&&!contextOnly(message)) state.invalid = true
   })
-  let lastRoster=options.roster
+  let lastRoster=options.roster,lastSupplement=0
   on('agent/pre-step', async (event, next) => {
     const { messages, turn, modelSelection } = event
     if (!state.started || state.invalid || !valid() || !messages.every(m=>ours(m)||contextOnly(m)) ||
@@ -144,8 +149,10 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     }
     if(decision.kind==='enter'&&options.currentRoster){
       const roster=options.currentRoster()
-      if(roster!==lastRoster){
-        const updated=withRoster(decision,roster)
+      const notes=options.supplements?.(lastSupplement)||[]
+      if(roster!==lastRoster||notes.length){
+        const updated=withRoster(decision,[roster!==lastRoster?roster:'',...notes.map(n=>n.text)].filter(Boolean).join('\n'))
+        if(notes.length)lastSupplement=notes.at(-1).seq
         state.rosterId=updated.messages.at(-1).id
         lastRoster=roster
         return updated

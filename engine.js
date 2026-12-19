@@ -6,6 +6,35 @@ const pending = r=>['running','paused','stopping'].includes(r.run?.status)
 const fixed = q=>['once','sequence','parallel'].includes(q.mode)&&!['read','write'].includes(q.access)
 const frozen = q=>['parallel','blind'].includes(q.mode)||q.mode==='once'&&!q.legacyFiles
 const multi = mode=>['discuss','refine','collab'].includes(mode)
+const concurrent=q=>q.channel==='public'&&!q.legacyFiles&&['parallel','blind','once','auto','discuss'].includes(q.mode)
+// Inference is independent. A turn retains its exclusive mutating-tool slot
+// through verification, including when multiple calls arrive in the same step.
+function toolLane(){
+  let owner
+  const waiters=[]
+  function release(id){
+    if(owner!==id)return
+    owner=undefined
+    while(waiters.length&&!owner)waiters.shift()()
+  }
+  function acquire(id,signal,turnSignal){
+    if(signal?.aborted||turnSignal.aborted)return false
+    if(!owner||owner===id){owner=id;return true}
+    return new Promise(resolve=>{
+      function finish(){
+        signal?.removeEventListener('abort',finish);turnSignal.removeEventListener('abort',finish)
+        const index=waiters.indexOf(finish);if(index>=0)waiters.splice(index,1)
+        if(signal?.aborted||turnSignal.aborted){resolve(false);return}
+        const first=!owner
+        owner=id;resolve(true)
+        if(first)for(const next of [...waiters])if(next.member===id)next()
+      }
+      finish.member=id;waiters.push(finish)
+      signal?.addEventListener('abort',finish,{once:true});turnSignal.addEventListener('abort',finish,{once:true})
+    })
+  }
+  return {acquire,release}
+}
 function continuation(r,b){
   const topic=r.topic
   check(topic&&topic.id===b.topicId&&topic.status==='done','主题已改变或已停止，请重新选择')
@@ -385,7 +414,7 @@ export function createEngine(store,native,ensure){
     const {ops,outcomes,...rest}=r
     return {...rest,etag,live:[...s.live.values()].map(({id,text,channel,activity})=>({id,text,channel,activity}))}
   }
-  async function turn(s,q,id,cut){
+  async function turn(s,q,id,cut,lane){
     const r=s.r, m=member(r,id), epoch=m.epoch, ws=r.workspaceId
     const controller=new AbortController(), tools=[],requests=[]
     const handle={id,text:'',channel:q.channel,controller};s.live.set(id,handle);s.version++
@@ -407,12 +436,22 @@ export function createEngine(store,native,ensure){
         if(relative&&!relative.startsWith('..')&&!path.isAbsolute(relative)&&relative.length<=512)changed.add(relative)
       }
       const action=scopedActions(r,q,m,data,store,line=>{tools.push(line);r.audit.push({runId:q.id,id,line,at:Date.now()});save(s)},requests,onFile)
+      const acquireTools=lane?async signal=>{
+        if(!valid()||q.status!=='running')return false
+        const slot=lane.acquire(id,signal,controller.signal)
+        if(slot===true)return true
+        handle.activity='等待工作区工具';s.version++
+        const ok=await slot
+        handle.activity='';s.version++
+        return ok&&valid()&&q.status==='running'
+      }:undefined
       const result=await native.run({sessionId,parentSession:r.anchorId,ownerId:`${r.id}:${m.id}`,cwd:store.cwd(ws),workspaceId:ws,requestId:uuid(),prompt:data.prompt,images,mode:q.access,channel:q.channel,signal:controller.signal,
-        roster:data.roster,currentRoster:()=>rosterPrompt(r,m),onFile,
+        roster:data.roster,currentRoster:()=>rosterPrompt(r,m),onFile,acquireTools,
         onActivity(names){if(valid()){handle.activity=[...new Set(names)].slice(0,5).join('、');s.version++}},
         display:{from:r.messages[q.seq-1].name,text:r.messages[q.seq-1].text,channel:q.channel},
         nativeTools:()=>valid()&&q.status==='running'&&q.nativeTools===true&&(q.channel==='public'?roomLimit(r):fileMode(r.settings.notice))==='project',
-        onDelta(text){if(valid()){handle.text=text;s.version++}},onReady(api){handle.api=api},
+        onDelta(text){if(valid()){handle.text=text;s.version++}},
+        supplements:after=>valid()?q.notes.filter(n=>n.id===id&&n.seq>Math.max(cut,after)&&n.supplement&&visible(m,r.messages[n.seq-1])):[],
         onTool(name,args,signal,files){
           const validate=()=>{
             check(valid()&&!signal?.aborted&&q.status==='running','已暂停或取消')
@@ -421,7 +460,9 @@ export function createEngine(store,native,ensure){
             if(name==='move')check(/移动|重命名|改名|迁移|move|rename/i.test(r.messages[q.seq-1].text),'移动需用户明确要求')
             if(['read','list','write','move','delete'].includes(name))check(q.access!=='chat'&&roomLimit(r)!=='chat','本次禁止文件访问')
           }
-          validate();return action(name,args,files,signal,validate)
+          validate()
+          if(acquireTools&&['write','move','delete'].includes(name))return acquireTools(signal).then(ok=>{check(ok,'已取消工作区操作');validate();return action(name,args,files,signal,validate)})
+          return action(name,args,files,signal,validate)
         }})
       if(!valid())return
       if(result.model)Object.assign(m,{provider:result.provider,model:result.model,effort:result.effort||''})
@@ -454,7 +495,7 @@ export function createEngine(store,native,ensure){
         finish(q,'failed','发言失败，已停止后续召集')
       }
     }finally{
-      clearTimeout(timer);s.live.delete(id);s.version++
+      clearTimeout(timer);lane?.release(id);s.live.delete(id);s.version++
       q.inflight=q.inflight.filter(x=>x!==id)
       if(!closed)save(s)
     }
@@ -524,8 +565,13 @@ export function createEngine(store,native,ensure){
           if(q.roundLimit&&q.round>=q.roundLimit){finish(q,'done','达到发言轮数上限');break}
           q.round++;q.spoken=[]
         }else q.queue=[...left,...q.queue.filter(id=>q.spoken.includes(id))]
-        const count=!q.nativeTools&&['parallel','blind'].includes(q.mode)?Math.min(4,left.length||q.queue.length,q.limit?q.limit-q.used:4):1
-        const busy=q.queue.slice(0,count).map(id=>member(r,id)).find(m=>native.busy?.(m.sessionId))
+        const count=concurrent(q)?Math.min(4,left.length||q.queue.length,q.limit?q.limit-q.used:4):1
+        if(count>1){
+          const candidates=q.queue.slice(0,left.length||q.queue.length)
+          const available=candidates.filter(id=>!native.busy?.(member(r,id).sessionId))
+          q.queue=[...available,...q.queue.filter(id=>!available.includes(id))]
+        }
+        const busy=q.queue.slice(0,1).map(id=>member(r,id)).find(m=>native.busy?.(m.sessionId))
         if(busy){
           const idle=native.idleSignal?.(busy.sessionId)
           finish(q,'paused',`${busy.name} 原生会话正忙，已保留队列。${idle?'空闲后自动继续，可点停止取消。':'请处理待发送输入后继续。'}`)
@@ -542,19 +588,47 @@ export function createEngine(store,native,ensure){
           }
           break
         }
-        const batch=q.queue.splice(0,count)
+        const batch=q.queue.slice(0,count).filter(id=>!native.busy?.(member(r,id).sessionId))
+        q.queue=q.queue.filter(id=>!batch.includes(id))
         q.spoken.push(...batch)
         if(q.goalRun){
           r.goal.usage.turns+=batch.length
           if(q.countedRound!==q.round){r.goal.usage.rounds++;q.countedRound=q.round}
         }
         q.used+=batch.length;q.inflight=[...batch];save(s)
-        const cut=frozen(q)?q.seq:r.messages.length
-        const results=await Promise.allSettled(batch.map(id=>turn(s,q,id,cut)))
+        const cut=r.messages.length
+        const lane=q.channel==='public'&&!q.legacyFiles?toolLane():null
+        const running=new Map()
+        let wake,error
+        const launch=(id,at)=>{
+          const job=turn(s,q,id,at,lane).catch(e=>{error??=e}).finally(()=>{running.delete(id);wake?.()})
+          running.set(id,job)
+        }
+        for(const id of batch)launch(id,cut)
+        // A targeted interruption can start before the slowest speaker finishes.
+        // Automatic handoffs still wait for their normal turn in the parent loop.
+        try{
+          s.wake=()=>wake?.()
+          while(running.size){
+            await new Promise(resolve=>{wake=resolve})
+            if(!lane||error||closed||q.status!=='running'||Date.now()>=q.deadline||q.goalRun)continue
+            for(const id of [...q.queue]){
+              if(running.size>=4||q.limit&&q.used>=q.limit)break
+              if(!active(id)||running.has(id)||native.busy?.(member(r,id).sessionId))continue
+              const directed=q.notes.some(n=>n.id===id&&n.direct)
+              const repeat=q.spoken.includes(id)
+              if(!directed&&(!concurrent(q)||repeat||!q.initial.includes(id)))continue
+              if(repeat&&q.roundLimit)continue
+              q.queue=q.queue.filter(x=>x!==id);q.inflight.push(id);batch.push(id)
+              if(!repeat)q.spoken.push(id)
+              q.used++;save(s);launch(id,r.messages.length)
+            }
+          }
+        }finally{s.wake=null;await Promise.allSettled(running.values())}
         // A result subscription never carries the submitter's project grant.
         q.initial=q.initial.filter(id=>!batch.includes(id))
         if(['read','write'].includes(q.access)&&!q.queue.some(id=>q.initial.includes(id))){q.access='chat';q.paths=[]}
-        const error=results.find(x=>x.status==='rejected');if(error)throw error.reason
+        if(error)throw error
       }
       if(q.status==='stopping')finish(q,'stopped','已停止')
       if(q.status==='done'&&q.channel!=='public'&&q.outbox?.length){
@@ -604,16 +678,22 @@ export function createEngine(store,native,ensure){
       }
       case 'resume':check(q.status==='paused' && Date.now()<q.deadline,'无法恢复，请停止后重新发送');if(q.goalRevision&&q.goalRevision===r.goal?.revision&&['blocked','paused'].includes(r.goal.status))r.goal.status='active';q.status='running';q.reason='';break
       case 'supplement':case 'respond':case 'opinion':{
-        check(q.channel==='public' && !['read','write'].includes(q.access) && !frozen(q) && q.status!=='stopping','当前批次不允许插话')
+        check(q.channel==='public' && !q.legacyFiles && q.status!=='stopping','当前批次不允许插话')
         const text=str(b.text,12000),direct=b.command==='respond'
         let ids=[]
         if(direct){
-          check(!fixed(q),'顺序交流只回答一次，请等待本轮结束')
           check(/^@[\p{L}\p{N}_-]+(?=$|[\s,，:：])/u.test(text),'请在句首 @ 指定成员')
           const request=route(r,{text,mode:'once',targets:[]})
           ids=request.ids
           if(/^@all(?=$|[\s,，:：])/iu.test(text))ids=ids.filter(id=>q.participants.includes(id))
-          check(ids.length&&ids.every(id=>q.participants.includes(id)&&!member(r,id).muted),'只能请求本轮未静音的参与者回应')
+          const original=r.messages[q.seq-1]
+          check(original.author==='user'&&ids.length,'成员转达不能追加召集')
+          for(const id of ids){
+            const m=member(r,id)
+            check(!m.muted&&visible(m,original)&&(!original.replyTo||visible(m,shared(r,original.replyTo)))&&(!q.originSeq||visible(m,shared(r,q.originSeq)))&&
+              (original.fileIds||[]).every(fid=>{const f=r.files.find(x=>x.id===fid);return f&&visible(m,shared(r,f.seq))}),'成员已静音或无权查看本轮资料')
+            check(!q.goalRun||q.participants.includes(id),'目标推进仅允许已参与成员')
+          }
           check(Date.now()<q.deadline&&(!q.limit||q.used+ids.length<=q.limit),'时限或剩余发言额度不足')
           check(!q.roundLimit||q.round<q.roundLimit||ids.every(id=>!q.spoken.includes(id)),'本轮已发言，无法超过轮数上限')
         }
@@ -623,7 +703,10 @@ export function createEngine(store,native,ensure){
         if(restriction!=='project')q.nativeTools=false
         if(restriction==='chat'||restriction==='inspect'&&q.access==='project')q.access=restriction
         if(direct){
-          for(const id of ids)note(q,id,`用户请你回应：${text}`,row.seq)
+          for(const id of ids){
+            note(q,id,`用户请你回应：${text}`,row.seq);q.notes.at(-1).direct=true
+            if(!q.eligible.includes(id))q.eligible.push(id)
+          }
           q.queue=[...ids,...q.queue.filter(id=>!ids.includes(id))]
           q.passed=q.passed.filter(id=>!ids.includes(id))
         }else if(b.command==='supplement'){
@@ -631,7 +714,7 @@ export function createEngine(store,native,ensure){
             q.mode='collab';r.topic.mode='collab';q.passed=[]
             for(const id of q.participants)if(!q.queue.includes(id)&&!member(r,id).muted)q.queue.push(id)
           }
-          for(const id of q.participants)q.notes.push({id,text:`用户补充（无需专门回复）：${text}`,seq:row.seq})
+          for(const id of q.participants)q.notes.push({id,text:`用户补充（无需专门回复）：${text}`,seq:row.seq,supplement:true})
         }
         break
       }
@@ -876,7 +959,7 @@ export function createEngine(store,native,ensure){
     }
     const op=str(b.opId,128)
     if(r.ops.includes(op))return view(s)
-    check(b.rev===r.rev || (b.action==='control'&&b.command==='stop'&&b.runId===r.run?.id),'群聊已更新，请刷新后重试')
+    check(b.rev===r.rev || (b.action==='control'&&['stop','respond','opinion','supplement'].includes(b.command)&&b.runId&&b.runId===r.run?.id),'群聊已更新，请刷新后重试')
     const before=structuredClone(r)
     try{
         mutate(s,b);r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
@@ -889,7 +972,7 @@ export function createEngine(store,native,ensure){
       Object.assign(r,before);throw e
     }
     if(r.name!==before.name)await link(s)
-    s.beat=Date.now();schedule(s);return view(s)
+    s.beat=Date.now();s.wake?.();schedule(s);return view(s)
   }
   async function dispose(){closed=true;for(const s of rooms.values())if(pending(s.r)){stop(s);try{save(s)}catch{}}
     await Promise.allSettled([...jobs]);await native.dispose();store.dispose()}
