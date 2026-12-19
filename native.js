@@ -1,5 +1,7 @@
 // New members own normal root Sessions. Existing side Sessions stay readable.
 import {memberFiles} from './member-files.js'
+import {lookupActions} from './lookup.js'
+const privateActions=['members','goal','tell_member',...Object.keys(lookupActions)]
 const PRESET = 'relay-room'
 function memberHeader(id,h,anchor){
   if(!h||h.isSeeded||h.agentPreset===PRESET||h.delegationDepth>0)return false
@@ -7,10 +9,10 @@ function memberHeader(id,h,anchor){
     /-side2?$/.test(id)&&h.origin==='side'&&h.parentSession===anchor
 }
 const actions = {
-  memory:'{} 查看人类确认且可见的共同决定、偏好与否决记录，仅作背景',
+  ...lookupActions,
   goal:'{} 查询当前群目标，不是个人目标',goal_history:'{revision?} 授权旧版目标',goal_reference:'{} 目标引用，文件用 file 获取',goal_progress:'{before?} 目标进展',
   goal_report:'{text} 公开报告实际进展和证据',goal_check:'{text} 公开核对要求及差距',goal_propose:'{text} 公开建议修订，不改变目标',goal_blocked:'{text} 暂停并说明所需决定',goal_ready:'{text} 提议完成及依据，须人类确认',
-  members: '{}', history: '{query?,seq?,author?,before?}', file: '{id,offset?} 文本分页',
+  members: '{}',
   tell_member: '{target:成员代号,text} 用户明确授权时，将 text 单独公开给一名群成员；不要包含私聊原文或其他私密背景',
   invite: '{target:成员代号,question,returnToMe?:boolean} 异步邀请，不直接执行',
   delegate: '{target:成员代号,task} 委派具体任务并请求返回结果',
@@ -35,7 +37,7 @@ function withRoster(decision,text){
 
 function relayTool(mode, authorize, onTool, channel='public') {
   const names = Object.keys(actions).filter(name => {
-    if(channel!=='public')return name==='members'||(['private','direct'].includes(channel)&&['goal','tell_member'].includes(name))
+    if(channel!=='public')return name==='members'||(['private','direct'].includes(channel)&&privateActions.includes(name))
     if(name==='tell_member')return false
     if (name === 'write') return mode === 'write'||mode==='project'
     if (name === 'move'||name==='delete')return mode==='project'
@@ -218,6 +220,25 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   return checkTools
 }
 
+function capacityHint(session,route){
+  const stamp=JSON.stringify([route.provider,route.model,session.surface?.replaceGeneration??null])
+  try{
+    const c=session.requestContext?.()
+    if(!c?.contextWindow||c.provider!==route.provider||c.model!==route.model)return {stamp}
+    const nodes=session.surface.nodes
+    let extra=0
+    for(let i=nodes.length-1;i>=0&&i>=nodes.length-128;i--){
+      const e=session.eventAt(nodes[i])
+      if(!e)return {stamp}
+      if(e.type==='assistant/message'&&e.data.usage?.inputTokens>0){
+        const u=e.data.usage
+        return {stamp,window:c.contextWindow,used:Math.max(u.totalTokens||0,u.inputTokens+(u.outputTokens||0))+extra}
+      }
+      extra+=JSON.stringify(e.data.message?.content||e.data.content||[]).length
+    }
+  }catch{} // Missing usage is unknown, not zero. Never copy native message bodies.
+  return {stamp}
+}
 export function createNative(ctx) {
   const active = new Map()
   let closed = false
@@ -247,19 +268,16 @@ export function createNative(ctx) {
     let record
     const tool=Object.freeze({
       name:'relay_room_private',host:'independent',
-      description:'仅用于当前 Relay Room 成员私聊。members 可查群成员；goal 可按用户要求查询群目标，不是个人目标；tell_member 只会把 args.text 单独发布给 args.target。只有用户本轮明确要求转达时才调用，不得附带私聊原文或其他背景。转达受成员权限和群组召集策略控制。',
+      description:'成员私聊：只读查询获授权的公共资料，不发群消息。history_updates 默认从上次群聊同步位置起。仅 tell_member 会转达，须用户本轮明确要求。参数放 args：'+privateActions.map(k=>k+' '+actions[k]).join('；'),
       parameters:{type:'object',additionalProperties:false,required:['action','args'],properties:{
-        action:{type:'string',enum:['members','goal','tell_member']},
-        args:{type:'object',additionalProperties:false,properties:{
-          target:{type:'string',description:'要接收转达的群成员昵称'},
-          text:{type:'string',maxLength:3000,description:'公开给目标成员的唯一内容'},
-        }},
+        action:{type:'string',enum:privateActions},
+        args:{type:'object',additionalProperties:true},
       }},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec){
         const authorized=record?.active&&exec.agent===agent&&exec.name==='relay_room_private'&&exec.definition===tool&&!exec.parent
         if(!authorized)throw Error('Relay Room 私聊工具授权已失效')
-        if(!isObject(input)||!['members','goal','tell_member'].includes(input.action)||!isObject(input.args))throw Error('请提供有效的 action 与 args 对象')
+        if(!isObject(input)||!privateActions.includes(input.action)||!isObject(input.args))throw Error('请提供有效的 action 与 args 对象')
         exec.signal.throwIfAborted()
         if(typeof privateRelayHandler!=='function')throw Error('Relay Room 群聊服务暂不可用')
         const result=await privateRelayHandler({sessionId:agent.id,callId:exec.callId,humanText:record.humanRequest,humanTurn:record.humanTurn,action:input.action,args:input.args})
@@ -378,10 +396,6 @@ export function createNative(ctx) {
       throw new Error('不允许接管其他会话，或群成员的原生会话已失效')
     }
     const catalog = await ctx.modelController.catalog()
-    const content = await ctx.attachments.admitPromptContent([
-      { type: 'text', text: prompt },
-      ...images.map(({ name, mediaType, base64 }) => ({ type: 'image', mediaType, data: base64, ...(name ? { name } : {}) })),
-    ])
     const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), calls: new Set(), nativeCalls:new Map(),evidence:new Map(),steps: 0, usage: null, cleanup:[] }
     function input(id, content) {
       state.sent.add(id)
@@ -410,6 +424,11 @@ export function createNative(ctx) {
       const {provider,model,reasoningEffort:effort}=route||{}
       const selection=flatten(catalog).find(m=>m.provider===provider&&m.model===model)
       if(!selection || (effort&&!selection.efforts.includes(effort)))throw Error('请在成员原生会话选择可用模型及推理强度')
+      const content=await ctx.attachments.admitPromptContent([
+        {type:'text',text:options.prepareContext?.(capacityHint(agent.session,route))??prompt},
+        ...images.map(({name,mediaType,base64})=>({type:'image',mediaType,data:base64,...(name?{name}:{})})),
+      ])
+      if(!bound(agent)||agent.status!=='idle'||hasPending(agent))throw Error('准备上下文时原生会话已被占用')
       const checkTools=scopeDelivery(ctx,agent,options,state,route,()=>bound(agent))
       checkTools()
       signal.addEventListener('abort', stop, { once: true })

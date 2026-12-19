@@ -1,12 +1,73 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createEngine} from '../engine.js'
+import {lookup} from '../lookup.js'
 import {createNative} from '../native.js'
 import {memberFiles} from '../member-files.js'
 import path from 'node:path'
-import {createRoom,route,visible,addMember,broadcast} from '../room.js'
+import {createRoom,route,visible,addMember,broadcast,context,recordSync,settings} from '../room.js'
 
 const initial={name:'test',members:[{name:'A'},{name:'B'}]}
+test('context budget survives save, incremental delivery retries holes without leaking private messages',async t=>{
+  const {r,req,end,runs}=await setup(t,()=> 'own-answer')
+  const old='需要核对'.repeat(10000)
+  await req('opinion',{text:old});await req('opinion',{text:'small'})
+  await req('settings',{patch:{recent:120,syncTokens:32000}})
+  await req('send',{text:'@A first'});await end()
+  assert.ok(r.members[0].ledger.at(-1).omitted.includes(1))
+  await req('settings',{patch:{syncTokens:100000}});assert.equal(r.settings.syncTokens,100000)
+  assert.equal(r.syncLimits.max,256000)
+  await req('send',{text:'@A second'});await end()
+  const payload=i=>JSON.parse(runs[i].prompt.split('\n').at(-1))
+  assert.deepEqual(payload(1).history.map(x=>x.seq),[1])
+  await req('send',{text:'@A third'});await end();assert.deepEqual(payload(2).history,[])
+  await req('send',{text:'@B fourth'});await end();assert.ok(payload(3).history.some(x=>x.seq===1))
+  await assert.rejects(req('settings',{patch:{syncTokens:256001}}),/256000/)
+})
+test('recent, deep and adaptive history obey visibility, reserve and native replacement boundaries',()=>{
+  const r=createRoom('w',initial),m=r.members[0]
+  broadcast(r,'private-secret',{channel:'private'});broadcast(r,'public-one');broadcast(r,'public-two');broadcast(r,'current',{author:'user'})
+  const q={seq:4,channel:'public',mode:'auto',participants:[m.id],notes:[]}
+  const build=(stamp='v1',used=1000)=>context(r,m,q,4,s=>s.length,{stamp,window:32000,used})
+  settings(r,{syncTokens:100000,recent:1,syncMode:'recent'})
+  const recent=build();assert.deepEqual(recent.delivered,[3,4]);assert.ok(recent.stats.limit<32000-8192)
+  settings(r,{syncMode:'deep'});const deep=build();assert.deepEqual(deep.delivered,[2,3,4]);assert.doesNotMatch(deep.prompt,/private-secret/)
+  recordSync(m,deep,1);settings(r,{syncMode:'delta'});assert.deepEqual(build().delivered,[4])
+  assert.equal(build('v2').stats.recovering,true);assert.deepEqual(build('v2').delivered,[3,4])
+  const low=build('v2',31000);assert.equal(low.stats.limit,0);assert.match(low.prompt,/current/)
+  settings(r,{adaptive:false});assert.equal(build().stats.limit,100000)
+})
+test('lookup filters before pagination, follows renamed authors, and counts only complete text',()=>{
+  const r=createRoom('w',initial),a=r.members[0]
+  broadcast(r,'hidden',{author:a.id,name:'A'})
+  broadcast(r,'Alpha'.repeat(7000),{author:a.id,name:'A',fileIds:['hidden'],replyTo:1})
+  broadcast(r,'private',{channel:'direct'})
+  broadcast(r,'alpha two',{author:a.id,name:'A'})
+  r.files.push({id:'hidden',name:'secret.txt',seq:1})
+  addMember(r,{member:{name:'C'},history:'selected',ranges:'2-4'})
+  a.handle=a.name='Renamed'
+  const m=r.members[2],data={delivered:[],cut:2},ask=(k,args={})=>lookup(r,m,x=>visible(m,x),{},k,args,data)
+  const filters={member:'@Renamed',keywords:['ALPHA','beta'],limit:1,dateFrom:'2020-01-01',dateTo:'2099-12-31'}
+  const first=ask('history_search',filters);assert.equal(first.nextBefore,4)
+  const second=ask('history_search',{...filters,before:4});assert.equal(second.items[0].seq,2);assert.equal(second.nextBefore,null)
+  assert.deepEqual(second.items[0].files,[]);assert.equal(second.items[0].replyTo,undefined)
+  assert.deepEqual(ask('files').items,[]);assert.throws(()=>ask('file',{id:'hidden'}),/不可用/)
+  assert.deepEqual(ask('history_around',{seq:2}).map(x=>x.seq),[2,4]);assert.throws(()=>ask('history_read',{seq:1}),/不可用/)
+  const one=ask('history_read',{seq:2}),last=ask('history_read',{seq:2,offset:32000})
+  assert.deepEqual(data.delivered,[]);assert.equal(ask('history_unread').items.length,2)
+  const mid=ask('history_read',{seq:2,offset:one.nextOffset});assert.equal(one.text+mid.text+last.text,r.messages[1].text)
+  assert.deepEqual(ask('history_unread').items.map(x=>x.seq),[4]);assert.deepEqual(data.delivered,[2])
+})
+test('derived work and version lookups cannot disclose inaccessible evidence or original versions',()=>{
+  const r=createRoom('w',initial),m=r.members[0]
+  broadcast(r,'hidden',{versions:[{path:'secret.txt'}]});broadcast(r,'visible task');broadcast(r,'result',{sourceSeq:1});broadcast(r,'review')
+  r.invites.push({id:'job',seq:2,question:'task',work:'pass',resultSeq:3,reviewSeq:4})
+  r.revisions.push({id:'secret',title:'old',seq:1},{id:'new',title:'draft',base:'secret',seq:2});r.adopted='new'
+  m.joined=2;const ask=(k,cut)=>lookup(r,m,x=>visible(m,x,cut),{},k,k==='work'?{id:'job'}:{})
+  assert.deepEqual(ask('work',3),[]);assert.equal(ask('work',4)[0].versions,undefined)
+  const versions=ask('revisions',4);assert.equal(versions.length,1);assert.equal(versions[0].base,undefined);assert.equal(versions[0].adopted,true)
+  m.grants.push([1,1]);assert.equal(ask('work',4)[0].versions[0].path,'secret.txt')
+})
 test('natural addressees narrow dispatch without turning references into invitations',()=>{
   const r=createRoom('w',{name:'room',members:['GPT','DeepSeek','Gemini','GPT4'].map(name=>({name}))})
   const [g,d,f,g4]=r.members.map(x=>x.id)
@@ -355,6 +416,26 @@ test('the native member Session can privately authorize a one-member public rela
   for(let i=0;i<30&&(runs.length<2||room.run?.status==='running');i++)await new Promise(resolve=>setImmediate(resolve))
   assert.equal(runs.length,2);assert.equal(room.run.status,'done')
 })
+test('native private lookup is read only, scoped to grants and disabled at the server',async t=>{
+  let room
+  const api=createEngine({save(ws,r){room=r;r.rev++},cwd(){return 'workspace'},dispose(){}},{dispose(){}},async r=>'relay-room-nav-'+r.id)
+  t.after(()=>api.dispose());await api.rpc({...initial,workspaceId:'w',action:'create'})
+  broadcast(room,'old');addMember(room,{member:{name:'C'}});broadcast(room,'public');broadcast(room,'private',{channel:'private'})
+  const ask=()=>api.privateTool({sessionId:room.members[2].sessionId,action:'history_search'})
+  const before=structuredClone(room);assert.deepEqual(ask().items.map(x=>x.text),['public']);assert.deepEqual(room,before)
+  settings(room,{privateLookup:false});assert.throws(ask,/已关闭/)
+})
+test('active discussion sees new replies without waking anyone or recording previews as full reads',async t=>{
+  let release;const gate=new Promise(ok=>release=ok)
+  const {req,r,runs,end}=await setup(t,async(o,i)=>i===1?gate:'peer answer')
+  try{
+    await req('settings',{patch:{rounds:1}});await req('send',{text:'@all exchange',mode:'discuss'});await end()
+    const a=runs[0],notes=a.supplements(0);assert.match(notes[0].text,/#2/);assert.deepEqual(a.supplements(notes[0].seq),[])
+    assert.equal(a.onTool('history_updates',{}).items[0].text,'peer answer')
+    assert.equal(a.onTool('history_read',{seq:2}).text,'peer answer')
+  }finally{release('my answer')}
+  await end();assert.equal(runs.length,2);assert.deepEqual(r.messages.at(-1).lookups.map(x=>x.seqs),[[2],[2]])
+})
 test('live independent analysis accepts public input, new speakers and queued same-session followups',async t=>{
   let release
   const slow=new Promise(ok=>release=ok)
@@ -368,6 +449,8 @@ test('live independent analysis accepts public input, new speakers and queued sa
     await req('send',{text:'@A @B analyze',mode:'parallel'})
     await end();assert.equal(runs.length,2);assert.ok(runs.every(o=>o.mode==='project'))
     assert.equal(r.live[0].text,'typing 1');assert.equal(r.messages.at(-1).text,'answer-2')
+    assert.deepEqual(runs[0].supplements(0),[]);assert.deepEqual(runs[0].onTool('history_updates',{}).items,[])
+    assert.throws(()=>runs[0].onTool('history_read',{seq:r.messages.length}),/不可用/)
     const runId=r.run.id
     await req('control',{command:'supplement',runId,rev:r.rev-1,text:'also check mobile'})
     assert.equal(r.messages.at(-1).text,'also check mobile');assert.match(runs[0].supplements(0)[0].text,/mobile/)

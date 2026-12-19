@@ -1,10 +1,11 @@
 import { randomUUID as uuid } from 'node:crypto'
 import path from 'node:path'
-import { check,str,number,member,resolve,route,visible,context,broadcast,settings,createRoom,addMember,updateMember,ranges,fileMode,directory,rosterPrompt,collaborative,currentGoal,goalView,setGoal,roomLimit,sharedMemory } from './room.js'
+import {recordSync,syncLimits,readable,frozen,lookupHint} from './room.js'
+import {lookup,lookupActions} from './lookup.js'
+import { check,str,number,member,resolve,route,visible,context,broadcast,settings,createRoom,addMember,updateMember,ranges,fileMode,directory,rosterPrompt,collaborative,currentGoal,goalView,setGoal,roomLimit } from './room.js'
 
 const pending = r=>['running','paused','stopping'].includes(r.run?.status)
 const fixed = q=>['once','sequence','parallel'].includes(q.mode)&&!['read','write'].includes(q.access)
-const frozen = q=>['parallel','blind'].includes(q.mode)||q.mode==='once'&&!q.legacyFiles
 const multi = mode=>['discuss','refine','collab'].includes(mode)
 const concurrent=q=>q.channel==='public'&&!q.legacyFiles&&['parallel','blind','once','auto','discuss'].includes(q.mode)
 // Inference is independent. A turn retains its exclusive mutating-tool slot
@@ -142,7 +143,12 @@ function scopedActions(r,q,m,data,store,trace,requests,onFile){
     check(++q.tools<=200,'本批次工具调用已达上限')
     const pub=q.channel==='public'
     if(action==='members')return directory(r)
-    if(action==='goal')return goalView(r,m,pub?data.can:x=>visible(m,x))
+    const can=readable(r,m,pub?q:null)
+    if(action==='goal')return goalView(r,m,can)
+    if(Object.hasOwn(lookupActions,action)){
+      check(pub||r.settings.privateLookup!==false&&['direct','private'].includes(q.channel),'私聊查阅已关闭')
+      return lookup(r,m,can,store,action,args,pub?data:undefined)
+    }
     if(action==='tell_member'){
       check(!pub&&['private','direct'].includes(q.channel),'tell_member 仅能在成员私聊中使用')
       check(r.settings.auto!=='manual','群组设置为仅限人类召集，不能从私聊自动邀请')
@@ -155,29 +161,18 @@ function scopedActions(r,q,m,data,store,trace,requests,onFile){
       requests.push({action:'tell_member',to:t.id,epoch:t.epoch,text})
       return {status:'已登记群内转达；目标成员尚未运行，也不代表已收到或完成。'}
     }
-    check(pub,'私聊不开放群历史、文件或其他群聊控制工具')
-    if(action==='memory')return sharedMemory(r,data.can)
+    check(pub,'私聊不开放群聊控制工具')
     if(action.startsWith('goal_')){
       const g=currentGoal(r,m)
       check(g&&g.revision===q.goalRevision,'当前没有可用的共享目标')
       if(action==='goal_history')return (r.goalHistory||[]).filter(x=>data.can(r.messages[x.seq-1])&&x.revision>=(m.goalFrom||0)&&(!args.revision||x.revision===args.revision)).slice(-5).map(x=>goalView(r,m,data.can,x))
-      if(action==='goal_progress')return g.reports.filter(x=>data.can(r.messages[x.seq-1])&&(!args.before||x.seq<args.before)).slice(-12)
+      if(action==='goal_progress')return g.reports.filter(x=>can(r.messages[x.seq-1])&&(!x.sourceSeq||can(r.messages[x.sourceSeq-1]))&&(!args.before||x.seq<args.before)).slice(-12)
       if(action==='goal_reference')return goalView(r,m,data.can).refs.map(seq=>({seq,text:r.messages[seq-1].text.slice(0,480)}))
       check(['goal_report','goal_check','goal_ready','goal_blocked','goal_propose'].includes(action)&&requests.length<12&&!requests.some(x=>x.action===action),'不支持或已登记的目标动作')
       check(g.status==='active'&&!frozen(q)&&q.mode!=='sequence','目标已暂停或本轮仅独立回答')
       check(q.goalRun||g.strategy!=='context'||['goal_propose','goal_check','goal_report'].includes(action),'背景目标不能自动暂停或结束讨论')
       requests.push({action,text:str(args.text,2000),revision:g.revision})
       return {status:'本轮正常结束后公开记录；不会替用户修改或完成目标'}
-    }
-    if(action==='history'){
-      const matches=r.messages.filter(x=>data.can(x)&&(!args.seq||x.seq===args.seq)&&(!args.before||x.seq<args.before)&&(!args.author||x.name===args.author)&&x.text.includes(args.query||''))
-      return matches.slice(-12).map(({seq,name,text,fileIds})=>({seq,name,text:text.slice(0,args.seq?32000:1500),files:fileIds}))
-    }
-    if(action==='file'){
-      const f=data.files.find(f=>f.id===args.id);check(f,'文件不可用')
-      const off=number(args.offset??0,0,f.bytes)
-      const text=store.getFile(ws,r.id,f).toString('utf8');check(!text.includes('\0'),'请使用文本文件或直接附加图片')
-      return {text:text.slice(off,off+16000),length:text.length,sha256:f.sha256}
     }
     if(['list','read','write','move','delete'].includes(action)&&['project','inspect'].includes(q.access)){
       check(typeof files==='function','DSH 文件服务不可用')
@@ -211,7 +206,7 @@ function scopedActions(r,q,m,data,store,trace,requests,onFile){
       check(visible(t,r.messages[q.seq-1]),'对方无权访问原始问题')
       requests.push({action:action==='delegate'?'invite':action,to:t.id,epoch:t.epoch,question:str(action==='wait'?args.label:action==='delegate'?args.task:args.question,action==='wait'?120:3000),back:action==='delegate'||!!args.returnToMe,delegated:action==='delegate'})
     }else if(action==='revision'){
-      check(!args.base||r.revisions.some(v=>v.id===args.base&&data.can(r.messages[v.seq-1])),'基线版本不可见')
+      check(!args.base||r.revisions.some(v=>v.id===args.base&&can(r.messages[v.seq-1])),'基线版本不可见')
       requests.push({action,title:str(args.title,160),text:str(args.text,64000),base:args.base||null})
     }else if(action==='review'||action==='outcome'&&args.id!=null){
       const i=r.invites.find(x=>x.id===args.id&&x.runId===q.id&&x.status==='accepted'&&x.delegated)
@@ -412,7 +407,7 @@ export function createEngine(store,native,ensure){
     const r=s.r,etag=`${r.rev}:${s.version}`
     if(etag===since)return null
     const {ops,outcomes,...rest}=r
-    return {...rest,etag,live:[...s.live.values()].map(({id,text,channel,activity})=>({id,text,channel,activity}))}
+    return {...rest,etag,syncLimits,lookupEnabled:true,live:[...s.live.values()].map(({id,text,channel,activity})=>({id,text,channel,activity}))}
   }
   async function turn(s,q,id,cut,lane){
     const r=s.r, m=member(r,id), epoch=m.epoch, ws=r.workspaceId
@@ -423,7 +418,8 @@ export function createEngine(store,native,ensure){
     try{
       const sessionId=await bind(s,m)
       if(!valid())return
-      const data=context(r,m,q,cut,estimate)
+      const data={...context(r,m,q,cut,estimate),cut,blind:q.mode==='blind'}
+      const liveCan=readable(r,m,q)
       const images=[]
       for(const f of data.files.filter(f=>r.messages[q.seq-1].fileIds?.includes(f.id))){
         const ext=f.name.split('.').pop().toLowerCase()
@@ -447,11 +443,25 @@ export function createEngine(store,native,ensure){
       }:undefined
       const result=await native.run({sessionId,parentSession:r.anchorId,ownerId:`${r.id}:${m.id}`,cwd:store.cwd(ws),workspaceId:ws,requestId:uuid(),prompt:data.prompt,images,mode:q.access,channel:q.channel,signal:controller.signal,
         roster:data.roster,currentRoster:()=>rosterPrompt(r,m),onFile,acquireTools,
+        prepareContext:capacity=>{
+          check(valid(),'本次群聊请求已取消')
+          if(q.channel==='public')Object.assign(data,context(r,m,q,cut,estimate,capacity))
+          return data.prompt
+        },
         onActivity(names){if(valid()){handle.activity=[...new Set(names)].slice(0,5).join('、');s.version++}},
         display:{from:r.messages[q.seq-1].name,text:r.messages[q.seq-1].text,channel:q.channel},
         nativeTools:()=>valid()&&q.status==='running'&&q.nativeTools===true&&(q.channel==='public'?roomLimit(r):fileMode(r.settings.notice))==='project',
         onDelta(text){if(valid()){handle.text=text;s.version++}},
-        supplements:after=>valid()?q.notes.filter(n=>n.id===id&&n.seq>Math.max(cut,after)&&n.supplement&&visible(m,r.messages[n.seq-1])):[],
+        supplements:after=>{
+          if(!valid()||q.channel!=='public')return []
+          const since=Math.max(cut,after)
+          const notes=q.notes.filter(n=>n.id===id&&n.seq>since&&n.supplement&&liveCan(r.messages[n.seq-1]))
+          if(frozen(q)||r.settings.liveUpdates===false)return notes
+          const fresh=r.messages.slice(since).filter(x=>liveCan(x)&&x.author!=='user'&&x.author!==id)
+          if(!fresh.length)return notes
+          const refs=fresh.slice(-6).map(x=>`#${x.seq} ${x.name}${x.sourceSeq?'（提交/进展）':''}`).join('、')
+          return [...notes,{seq:fresh.at(-1).seq,text:`新增 ${fresh.length} 条公开记录：${refs}。按需用 history_updates 或 history_read 核对，仅供参考。`}].sort((a,b)=>a.seq-b.seq)
+        },
         onTool(name,args,signal,files){
           const validate=()=>{
             check(valid()&&!signal?.aborted&&q.status==='running','已暂停或取消')
@@ -468,16 +478,13 @@ export function createEngine(store,native,ensure){
       if(result.model)Object.assign(m,{provider:result.provider,model:result.model,effort:result.effort||''})
       const usage=result.usage||{}
       for(const k of ['inputTokens','outputTokens'])m.usage[k]+=Number(usage[k])||0
-      if(q.channel==='public'){
-        m.cursor=Math.max(m.cursor,...data.delivered);m.ledger.push({delivered:data.delivered,omitted:data.omitted,turn:result.turn})
-        m.ledger=m.ledger.slice(-32)
-      }
       if(q.channel==='public'&&result.evidence?.length)tools.push(...result.evidence)
       const versions=q.access==='project'?[...changed].map(path=>({path,sha256:version(ws,path)})).filter(f=>f.sha256):[]
       for(const f of versions)tools.push(`写入后版本 · ${f.path} · ${f.sha256}`)
       const text=result.text?.trim()||'[PASS]'
       const pass=/^\[PASS\]$/i.test(text)&&!requests.length&&!tools.length
-      const msg=pass?null:broadcast(r,text==='[PASS]'&&tools.length?'本轮有工具记录，未声明完成。':text,{...channelOf(q),topicId:q.topicId,author:id,name:m.name,tools,versions,turn:result.turn,usage})
+      const msg=pass?null:broadcast(r,text==='[PASS]'&&tools.length?'本轮有工具记录，未声明完成。':text,{...channelOf(q),topicId:q.topicId,author:id,name:m.name,tools,versions,lookups:data.lookups,turn:result.turn,usage})
+      if(q.channel==='public')recordSync(m,data,result.turn,msg?.seq)
       q.notes=q.notes.filter(n=>n.id!==id||n.seq>cut)
       const normalized=text.toLowerCase().replace(/[\s\p{P}]+/gu,'')
       const repeated=q.answers?.[id]===normalized||q.lastAnswer===text
@@ -834,8 +841,14 @@ export function createEngine(store,native,ensure){
     const s=open(ws.id,roomId),r=s.r,from=member(r,memberId)
     check(!r.dissolved&&!r.dissolving&&!r.archived&&r.anchorId===`relay-room-nav-${roomId}`,'群聊已归档或无法使用')
     check(from.generation===Number(generation)&&from.sessionId===sessionId,'此会话已不再绑定当前成员')
-    if(action==='rosterContext')return rosterPrompt(r,from)
-    if(action==='goal')return goalView(r,from,x=>visible(from,x))
+    if(action==='rosterContext')return rosterPrompt(r,from)+(r.settings.privateLookup!==false?' '+lookupHint:' 私聊查阅群资料已关闭。')
+    const boundary=pending(r)&&r.run.channel==='public'&&r.run.participants.includes(from.id)?r.run:null
+    const can=readable(r,from,boundary)
+    if(action==='goal')return goalView(r,from,can)
+    if(Object.hasOwn(lookupActions,action)){
+      check(r.settings.privateLookup!==false&&boundary?.mode!=='blind','私聊查阅已关闭或本轮隔离中')
+      return lookup(r,from,can,store,action,args)
+    }
     if(action==='members'){
       check(Object.keys(args).length===0,'members 不接受参数')
       return directory(r)
