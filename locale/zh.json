@@ -1,1 +1,7 @@
-{"meta":{"title":"AI 群聊 · Relay Room","description":"右键工作区开启群聊，在右栏管理成员和资料。点击工作区下的群名，在中间会话区聊天。默认可访问项目文件。","detail":"docs/DETAIL.md"}}
+{
+  "meta": {
+    "title": "AI 群聊 · Relay Room",
+    "description": "右键工作区 → AI 群聊 · 开启与管理，在右栏添加成员，点击群名即可让多个 AI 独立分析、讨论或互相复查。默认沿用原生工具，可能修改文件；仅讨论请选「纯群聊」。模型提供方会收到上下文，多轮调用可能计费。同一成员的私聊和群聊共用会话。停用插件不会删除 .relay-room 数据。",
+    "detail": "docs/screenshots/preview.zh.md"
+  }
+}
