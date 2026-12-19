@@ -4,7 +4,7 @@
 
 Ask two models to review the same design independently, then let them compare their findings in one workspace. Each member has a separate native DSH session. The plugin interface is primarily in Chinese; the labels below match the controls.
 
-![A shared conversation with two AI members in the sidebar](docs/screenshots/chat.png)
+Use the top bar for search, files and group information. The composer has four controls: attachments, mentions, mode and tool scope, and send.
 
 ## Install
 
@@ -21,10 +21,10 @@ Alternatively, [download the source](https://github.com/zl0125/dsh-plugin-relay-
 ## Try a two-member review
 
 1. Right-click the workspace → **AI 群聊 · 开启与管理**. Enable group chat, choose **新建群聊**, and add members `A` and `B`. They can use the same model.
-2. Open the group from the workspace list. Choose **更多 → 纯群聊** (chat only) and **独立分析** (independent analysis). Send `@A @B Each suggest one risk in releasing a plugin without testing the packed archive. Reply once.`
+2. Open the group from the workspace list. Click the mode chip, choose **仅聊天** (chat only) and **独立回答** (independent answers). Send `@A @B Each suggest one risk in releasing a plugin without testing the packed archive. Reply once.`
 3. Switch to **自由讨论** (open discussion). Ask `@A @B Compare your suggestions and agree on one acceptance test.` Set time, turn and message limits before starting longer discussions.
 
-Click a member's avatar to open their session. Click a nickname to mention them publicly. The sidebar lets you search messages, manage files, set goals and review shared decisions.
+Click a member's avatar to open their session. Click a nickname in chat to mention them publicly. Use **任务与成果** for goals and reviews and **群记忆** for shared decisions. Continuing a topic defaults to the stricter of the topic scope and the current group default. A finished round is not proof that the work passed review.
 
 ## Permissions, cost and data
 

@@ -49,7 +49,7 @@ function continuation(r,b){
   const levels=['chat','inspect','project']
   const implement=b.implement===true&&b.confirmed===true
   if(implement)check(roomLimit(r)==='project'&&fileMode(b.text,r)==='project','当前目标、公告或消息仍有限制，不能进入实施')
-  const cap=levels[Math.min(levels.indexOf(implement?'project':topic.access),levels.indexOf(b.toolPolicy??'project'))]
+  const cap=levels[Math.min(levels.indexOf(implement?'project':topic.access),levels.indexOf(b.toolPolicy??r.settings.defaultPolicy??'project'))]
   check(cap&&!b.access,'无效的延续权限')
   return {ids,cap,carry:{topicId:topic.id,originSeq:topic.originSeq,used:topic.used,round:topic.round+1,started:topic.started,deadline,limit:Number.isFinite(limit)?limit:null,roundLimit:Number.isFinite(rounds)?rounds:0}}
 }
@@ -114,7 +114,7 @@ function plan(r,b,attached=new Set()){
   check(!pending(r),'已有进行中或暂停的讨论，请补充消息或先停止')
   const next=b.topicId?continuation(r,b):null
   if(b.asReply)check(!next&&r.topic?.status==='done'&&b.mode==='once'&&!b.access&&/^@[\p{L}\p{N}_-]+(?=$|[\s,，:：])/u.test(b.text.trimStart()),'请在句首 @ 指定回应成员')
-  const replyPolicy=b.asReply&&r.topic.access!=='project'?(b.toolPolicy==='chat'?'chat':r.topic.access):b.toolPolicy
+  const replyPolicy=b.asReply&&r.topic.access!=='project'?((b.toolPolicy??r.settings.defaultPolicy)==='chat'?'chat':r.topic.access):b.toolPolicy
   const mode=next&&(collaborative(b.text)||b.implement===true&&b.confirmed===true)?'collab':r.topic?.mode
   const result=route(r,next?{...b,mode,targets:next.ids,toolPolicy:next.cap}:{...b,toolPolicy:replyPolicy}),{ids,channel,text}=result
   if(next)check(channel==='public'&&result.mode===mode,'不能改变延续主题的模式')
@@ -131,7 +131,7 @@ function plan(r,b,attached=new Set()){
 function begin(r,b,attached=new Set(),attribution){
   const {ids,channel,mode,access,paths,text,eligible,selected,fileIds,carry}=plan(r,{...b,previewOnly:false},attached)
   if(selected&&!attribution&&!b.asReply&&b.action==='send')r.selectedMember=selected
-  if(b.saveDefault&&channel==='public'&&b.action==='send')settings(r,{defaultMode:b.mode})
+  if(b.saveDefault&&channel==='public'&&b.action==='send')settings(r,{defaultMode:b.mode,defaultPolicy:access})
   const q=r.run={id:uuid(),mode,channel,access,paths,participants:ids,eligible:[...eligible],queue:[...ids],used:0,limit:r.settings.budget||null,round:1,roundLimit:r.settings.rounds||0,spoken:[],status:'running',reason:'',started:Date.now(),deadline:Date.now()+r.settings.minutes*60000,notes:[],passed:[],tickets:[],tools:0,transfers:0}
   q.initial=[...ids]
   if(channel==='public'&&currentGoal(r))q.goalRevision=r.goal.revision
@@ -419,7 +419,7 @@ export function createEngine(store,native,ensure){
     const r=s.r,etag=`${r.rev}:${s.version}`
     if(etag===since)return null
     const {ops,outcomes,...rest}=r
-    return {...rest,etag,syncLimits,lookupEnabled:true,live:[...s.live.values()].map(({id,text,channel,activity})=>({id,text,channel,activity}))}
+    return {...rest,etag,syncLimits,toolCeiling:roomLimit(r),lookupEnabled:true,live:[...s.live.values()].map(({id,text,channel,activity})=>({id,text,channel,activity}))}
   }
   async function turn(s,q,id,cut,lane){
     const r=s.r, m=member(r,id), epoch=m.epoch, ws=r.workspaceId
@@ -988,8 +988,8 @@ export function createEngine(store,native,ensure){
     check(!s.cleaning&&!r.dissolving,'正在解散，请从群管理继续完成清理')
     if(b.action==='preview'){
       check(b.rev===r.rev,'群聊已更新，请刷新后重试')
-      const {mode,ids,access,carry}=plan(r,{...b,action:'send',channel:'public',previewOnly:true})
-      return {mode,ids,access,carry}
+      const {mode,ids,access,carry,text}=plan(r,{...b,action:'send',channel:'public',previewOnly:true})
+      return {mode,ids,access,carry,messageLimit:fileMode(text,r)}
     }
     if(b.action==='pastSessions'){
       const m=member(r,b.id,true),generation=m.generation

@@ -1,1 +1,1 @@
-![Relay Room conversation with two AI members and the group management sidebar](chat.png)
+![Earlier Relay Room layout with two AI members; menu labels have changed](chat.png)

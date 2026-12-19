@@ -1,1 +1,1 @@
-![Relay Room 群聊实机界面：左侧为群内对话，右侧管理两名 AI 成员](chat.png)
+![Relay Room 旧版实机截图，仅展示群聊与成员布局，不代表当前菜单](chat.png)

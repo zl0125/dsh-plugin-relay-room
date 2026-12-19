@@ -11,7 +11,7 @@ export function number(value, min, max) {
 }
 const modes=['auto','once','sequence','parallel','discuss','refine','collab']
 export const syncLimits={min:256,max:256000,recent:1000}
-export const defaults = { defaultMode:'auto', notice:'', description:'', subject:'', rounds:0, budget:0, minutes:15, background:false, syncTokens:4000, recent:6, syncMode:'delta',adaptive:true,reserve:8192, hidePrivateSessions:true,privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
+export const defaults = { defaultMode:'auto', defaultPolicy:'project', notice:'', description:'', subject:'', rounds:0, budget:0, minutes:15, background:true, syncTokens:16000, recent:20, syncMode:'delta',adaptive:true,reserve:8192, hidePrivateSessions:true,privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
 export function createRoom(workspaceId,b) {
   const room={workspaceId,id:uuid(),name:str(b.name,80),rev:0,archived:false,settings:{...defaults},members:[],messages:[],files:[],pins:[],revisions:[],adopted:null,waits:[],outcomes:[],invites:[],run:null,ops:[],audit:[],createdAt:Date.now()}
   check(Array.isArray(b.members) && b.members.length,'至少选择一位成员')
@@ -106,6 +106,7 @@ export function settings(r,p) {
     const v=p[key]
     if(key==='auto') check(['manual','confirm','auto'].includes(v),'无效自动交流模式')
     else if(key==='defaultMode') check(modes.includes(v),'无效的默认交流模式')
+    else if(key==='defaultPolicy') check(['chat','inspect','project'].includes(v),'无效工具范围')
     else if(key==='sticky') check(['last','selected'].includes(v),'无效聊天策略')
     else if(key==='rounds') number(v,0,10000)
     else if(key==='budget') number(v,0,120)
@@ -163,7 +164,7 @@ export function fileMode(text,r){
 export function collaborative(text){
   text=String(text||'').replace(/(?:不要只|不只是|不能只|别只|不要光|别光)(?:讨论|分析|说)/gu,'')
   if(!text||/(?:不要|不用|无需|禁止|别|停止)(?:再|继续|自动|持续|互相)*(?:协作|合作|接力|返工|委派|修改|执行)|(?:只|仅)(?:讨论|分析)|(?:如何|能否|是否可以|可不可以|举例|假设)|[?？]\s*$/u.test(text))return false
-  const work=/(?:修改|改好|直接改|修复|改完|返工|实现|优化|执行|实施|改写|生成|写代码)/u
+  const work=/(?:修改|改好|直接改|修复|改完|返工|实现|优化|执行|实施|改写|生成|写代码|负责开发)/u
   return /(?:持续协作|分工合作|协同工作|轮流返工)/u.test(text)||work.test(text)&&/(?:互相|相互|交叉|复查|复核|验收|反馈|返工|委派|改[完好].{0,12}检查|提出?意见|分工|协作|配合|负责.{1,60}负责)/u.test(text)
 }
 export function roomLimit(r){
@@ -218,10 +219,11 @@ export function route(r,b) {
   const inferred=auto&&!tokens.length?addressed(r,text):[]
   if(inferred.length)tokens=inferred
   const joint=auto&&!/(?:不要|不用|无需|禁止|别)(?:再|互相|继续)?(?:讨论|交流|辩论|互评)/u.test(text)&&/(?:讨论|辩论|互评|互相|相互|交叉|持续完善|共同完善|一起完善|多轮|反驳|各抒己见|debate|discuss)/iu.test(text)
-  const independent=auto&&!/(不要|不用|无需|禁止|别)(?:再)?(?:独立分析|各自分析|分别独立)/u.test(text)&&/(独立分析|各自分析|互不参考|分别独立|independently)/iu.test(text)
+  const independent=auto&&!/(不要|不用|无需|禁止|别)(?:再)?(?:独立|各自|分别)/u.test(text)&&/(独立分析|独立回答|各自分析|各自说说|分别回答|互不参考|分别独立|independently)/iu.test(text)
+  const ordered=auto&&!/(不要|不用|无需|禁止|别)(?:再)?(?:依次|顺序|按顺序)/u.test(text)&&(/依次回答|顺序发言|按顺序回答/u.test(text)||inferred.length>1&&/先说[，,。；;][^，,。；;]{1,36}再(?:说|补充|回答)/u.test(text))
   const single=auto&&/(?:只|仅)(?:需)?(?:回答|回复|发言)一(?:次|遍)|每人一次/u.test(text)
   const cooperate=auto&&!single&&!independent&&collaborative(text)
-  const together=(!auto&&mode!=='once')||cooperate||joint||independent||/(大家|每人|每个成员|所有人|各位|各自|分别|多角度|不同观点|一起看看|集思广益)/u.test(text)
+  const together=(!auto&&mode!=='once')||cooperate||joint||independent||ordered||/(大家|每人|每个成员|所有人|各位|各自|分别|多角度|不同观点|一起看看|集思广益)/u.test(text)
   const explicit=tokens.length>0
   const ranked=group&&!explicit?rank(r,b,text,all):all
   if(group&&!explicit&&!together&&!b.replyTo){
@@ -239,9 +241,9 @@ export function route(r,b) {
   check(ids.length,'没有可用成员，请检查静音、历史权限或指定 @成员')
   check(['public','private','direct'].includes(channel),'临时会话已停用，请点击头像')
   if(channel!=='public') check(ids.length===1 && b.targets?.length===1 && ids[0]===resolve(r,b.targets[0]).id,'私聊不能改发给其他成员')
-  if(auto)mode=single?'once':independent?'parallel':cooperate&&ids.length>1?'collab':joint&&ids.length>1?'discuss':'auto'
+  if(auto)mode=independent?'parallel':ordered?'sequence':single?'once':cooperate&&ids.length>1?'collab':joint&&ids.length>1?'discuss':'auto'
   if(['discuss','refine','collab'].includes(mode))check(ids.length>=2,'此模式至少需要两位参与成员，请调整 @ 或成员选择')
-  const levels=['chat','inspect','project'],cap=b.toolPolicy??'project'
+  const levels=['chat','inspect','project'],cap=b.toolPolicy??(b.action==='send'?r.settings.defaultPolicy:undefined)??'project'
   check(levels.includes(cap),'无效工具范围')
   const allowed=fileMode(text,r)
   const ceiling=roomLimit(r)
