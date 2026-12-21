@@ -6,6 +6,7 @@ import * as fs from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { isDmId } from './protocol.js'
 
 const MiB = 1024 * 1024
 const dshHome = process.env.DSH_HOME?.trim() || path.join(homedir(), '.dsh')
@@ -350,6 +351,119 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     }
     return conn.prepare('SELECT width FROM room_layout WHERE id=1').get()?.width??820
   }
+  function releasedSessions(addIds) {
+    const conn=database(Array.isArray(addIds)&&addIds.length>0)
+    if(!conn)return []
+    conn.exec('CREATE TABLE IF NOT EXISTS released_sessions (sid TEXT PRIMARY KEY) STRICT')
+    if(Array.isArray(addIds)&&addIds.length){
+      const stmt=conn.prepare('INSERT OR IGNORE INTO released_sessions(sid) VALUES(?)')
+      for(const id of addIds){
+        check(isDmId(id),'无效的成员会话标识')
+        stmt.run(id)
+      }
+    }
+    return conn.prepare('SELECT sid FROM released_sessions').all().map(x=>x.sid)
+  }
+  const defaultTemplates = [
+    {
+      id: 'multi', name: '多模型讨论', desc: '自动搭配不同模型从各自视角分析并互相补充，适合头脑风暴与综合问答。',
+      members: [
+        { name: '视角A', provider: '', model: '', effort: '', hint: '先给出结构清晰的主方案或核心结论，说明关键前提。' },
+        { name: '视角B', provider: '', model: '', effort: '', hint: '从不同视角补充遗漏点、替代思路与潜在风险，避免重复。' },
+        { name: '视角C', provider: '', model: '', effort: '', hint: '对比前述观点，提炼共识、分歧与可落地建议。' },
+      ],
+    },
+    {
+      id: 'review', name: '代码评审团', desc: '分工检查逻辑正确性、安全边界与可维护性，适合改前评审与疑难排错。',
+      members: [
+        { name: '主审', provider: '', model: '', effort: '', hint: '聚焦核心逻辑、正确性、回归风险与可复现证据。' },
+        { name: '安全审查', provider: '', model: '', effort: '', hint: '重点检查边界条件、权限、错误处理、并发与数据安全。' },
+        { name: '架构建议', provider: '', model: '', effort: '', hint: '关注模块职责、接口简洁度与长期维护成本，避免过度设计。' },
+      ],
+    },
+    {
+      id: 'debate', name: '方案辩论组', desc: '先立论再挑刺，最后收束决策，适合技术选型与复杂方案拍板。',
+      members: [
+        { name: '方案设计', provider: '', model: '', effort: '', hint: '提出清晰可执行的方案，给出收益、步骤与资源估算。' },
+        { name: '质疑挑刺', provider: '', model: '', effort: '', hint: '专门寻找方案漏洞、隐含假设、反例与失败场景。' },
+        { name: '综合裁决', provider: '', model: '', effort: '', hint: '权衡双方论据，给出取舍依据、风险缓解和最终建议。' },
+      ],
+    },
+    {
+      id: 'writing', name: '写作与审校', desc: '一位负责起草成文，一位负责逻辑润色与事实核对，适合文档、邮件与汇报。',
+      members: [
+        { name: '起草', provider: '', model: '', effort: '', hint: '紧扣目标受众和重点，写出清晰、自然、结构完整的正文。' },
+        { name: '润色校对', provider: '', model: '', effort: '', hint: '检查逻辑衔接、表述精炼度、歧义与格式问题，给出具体修改建议。' },
+      ],
+    },
+  ]
+  function normalizeTemplate(raw) {
+    check(raw && typeof raw === 'object', '无效模板')
+    const id = raw.id ? String(raw.id).trim() : 'tpl_' + randomUUID().slice(0, 8)
+    check(/^[a-zA-Z0-9_-]{1,64}$/.test(id), '无效模板标识')
+    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+    check(name.length >= 1 && name.length <= 80, '模板名称需为 1 至 80 个字符')
+    const desc = typeof raw.desc === 'string' ? raw.desc.trim() : ''
+    check(desc.length <= 300, '模板说明不超过 300 个字符')
+    check(Array.isArray(raw.members) && raw.members.length >= 1 && raw.members.length <= 20, '模板至少需要 1 位成员，最多 20 位')
+    const seen = new Set()
+    const members = raw.members.map(m => {
+      check(m && typeof m === 'object', '无效模板成员')
+      const mname = typeof m.name === 'string' ? m.name.trim() : ''
+      check(mname.length >= 1 && mname.length <= 32, '成员名称需为 1 至 32 个字符')
+      check(/^[\p{L}\p{N}_-]+$/u.test(mname) && !/^(all|user|system)$/i.test(mname), '昵称仅允许文字、数字、下划线和短横线，不能使用保留名称')
+      const key = mname.toLowerCase()
+      check(!seen.has(key), `模板中成员名称「${mname}」重复`)
+      seen.add(key)
+      const provider = typeof m.provider === 'string' ? m.provider.trim() : ''
+      const model = typeof m.model === 'string' ? m.model.trim() : ''
+      const effort = typeof m.effort === 'string' ? m.effort.trim() : ''
+      const hint = typeof m.hint === 'string' ? m.hint.trim() : ''
+      check(provider.length <= 256 && model.length <= 256 && effort.length <= 256 && hint.length <= 3000, '成员配置超出长度限制')
+      check(Boolean(provider) === Boolean(model), '提供方和模型须同时选择或同时留空')
+      return { name: mname, provider, model, effort: model ? effort : '', hint }
+    })
+    return { id, name, desc, members }
+  }
+  function templates(op) {
+    const writing = op && op.mode && op.mode !== 'list'
+    const conn = database(writing)
+    const readCurrent = () => {
+      if (!conn) return structuredClone(defaultTemplates)
+      conn.exec('CREATE TABLE IF NOT EXISTS room_templates (id INTEGER PRIMARY KEY, data TEXT NOT NULL) STRICT')
+      const row = conn.prepare('SELECT data FROM room_templates WHERE id=1').get()
+      if (!row) return structuredClone(defaultTemplates)
+      try {
+        const parsed = JSON.parse(row.data)
+        return Array.isArray(parsed) ? parsed : structuredClone(defaultTemplates)
+      } catch { return structuredClone(defaultTemplates) }
+    }
+    const list = readCurrent()
+    if (!writing) return list
+    if (op.mode === 'reset') {
+      conn.prepare('DELETE FROM room_templates WHERE id=1').run()
+      return structuredClone(defaultTemplates)
+    }
+    let next
+    if (op.mode === 'save') {
+      const item = normalizeTemplate(op.template)
+      const idx = list.findIndex(x => x.id === item.id)
+      if (idx >= 0) {
+        next = list.map((x, i) => i === idx ? item : x)
+      } else {
+        check(list.length < 50, '最多保存 50 个模板')
+        next = [item, ...list]
+      }
+    } else if (op.mode === 'delete') {
+      const id = typeof op.id === 'string' ? op.id.trim() : ''
+      check(/^[a-zA-Z0-9_-]{1,64}$/.test(id), '无效模板标识')
+      next = list.filter(x => x.id !== id)
+    } else {
+      throw Error('未知模板操作')
+    }
+    conn.prepare('INSERT OR REPLACE INTO room_templates(id,data) VALUES(1,?)').run(JSON.stringify(next))
+    return next
+  }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd: workspace, references, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, dispose }
+  return { list, enable, load, save, cwd: workspace, references, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }

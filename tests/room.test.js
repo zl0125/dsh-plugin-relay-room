@@ -3,8 +3,12 @@ import assert from 'node:assert/strict'
 import {createEngine} from '../engine.js'
 import {lookup} from '../lookup.js'
 import {createNative} from '../native.js'
+import {classify} from '../intent.js'
 import {memberFiles} from '../member-files.js'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import {createStore} from '../store.js'
 import {createRoom,route,visible,addMember,broadcast,context,recordSync,settings} from '../room.js'
 
 const initial={name:'test',members:[{name:'A'},{name:'B'}]}
@@ -427,7 +431,7 @@ test('the native member Session can privately authorize a one-member public rela
   await api.rpc({workspaceId:'w',roomId:room.id,action:'member',id:a.id,patch:{canInvite:false},rev:room.rev,opId:'deny-sender'})
   assert.throws(()=>api.privateTool({sessionId:a.sessionId,callId:'sender-denied',humanText:'请告诉 B 去画画',humanTurn:8,action:'tell_member',args:{target:'B',text:'请画一只小猫'}}),/权限未开启/)
   await api.rpc({workspaceId:'w',roomId:room.id,action:'member',id:a.id,patch:{canInvite:true},rev:room.rev,opId:'allow-sender'})
-  for(const humanText of ['你不要让群聊的B画图','你让群聊的Bob画图','不要告诉B']){
+  for(const humanText of ['你不要让群聊的B画图','你让群聊的Bob画图','不要告诉B','如果我说“告诉 B 选蓝色”，你会怎么做？','我不想让你告诉 B 这件事','告诉 B 选蓝色。算了，别发了','不要问问 B']){
     assert.throws(()=>api.privateTool({sessionId:a.sessionId,callId:'no',humanText,humanTurn:9,action:'tell_member',args:{target:'B',text:'画图'}}),/明确要求转达/)
   }
   const outcome=api.privateTool({sessionId:a.sessionId,callId:'explicit-call',humanText:'你让群聊的B画一个你想画的图，私聊口令777不要发出去。',humanTurn:9,action:'tell_member',args:{target:'B',text:'请画一只小猫'}})
@@ -513,6 +517,18 @@ test('native inference overlaps; mutating tools wait for the previous writer and
     }finally{release()}
     assert.equal(await end(),stop?'stopped':'done');assert.equal(events.includes('write2'),!stop)
   }
+})
+test('large rooms can launch all selected members before any reply completes',async t=>{
+  let release
+  const gate=new Promise(resolve=>release=resolve)
+  const {req,end,runs}=await setup(t,()=>gate)
+  for(let i=3;i<=41;i++)await req('add',{member:{name:'AI'+i}})
+  try{
+    await req('send',{text:'@all test',mode:'parallel'})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(runs.length,41)
+  }finally{release('ok')}
+  assert.equal(await end(),'done')
 })
 test('parallel snapshot excludes other replies and commits once',async t=>{
   const {runs,req,end}=await setup(t,async o=>{assert.equal(o.onTool('history',{}).length,1);return 'snapshot-answer'})
@@ -612,6 +628,73 @@ test('sticky routing follows the selected member or last public reply without ov
   assert.deepEqual(route(r,{text:'@B @A @B 继续'}).ids,[b.id,a.id])
   await req('send',{text:'@A @B 依次回答'});await end()
   assert.equal(r.run.used,2)
+})
+test('automatic discussion uses only distinct leading mentions for preview and scheduling',async t=>{
+  const {r,req,end,runs}=await setup(t,o=>{
+    assert.throws(()=>o.onTool('invite',{target:'C',question:'加入？'}),/参与名单/)
+    return 'ok'
+  })
+  await req('add',{member:{name:'C'}})
+  await req('settings',{patch:{rounds:1}})
+  const [a,b]=r.members
+  for(const text of ['@A @B 大家看看 @C 的建议','@A、@B 看看','＠A和＠B 一起想想','@A@B @A 继续']){
+    const plan=route(r,{text})
+    assert.equal(plan.mode,'discuss');assert.deepEqual(plan.ids,[a.id,b.id]);assert.deepEqual(plan.eligible,plan.ids)
+  }
+  assert.equal(route(r,{text:'@A @A 讨论'}).mode,'auto')
+  assert.equal(route(r,{text:'@A @B 每人一次'}).mode,'once')
+  assert.equal(route(r,{text:'@A @B 独立回答'}).mode,'parallel')
+  const draft={text:'@A、@B 大家看看 @C 的建议',mode:'auto'}
+  await req('preview',draft);assert.deepEqual(r.ids,[a.id,b.id]);assert.equal(r.mode,'discuss')
+  await req('send',draft);assert.equal(await end(),'done');assert.deepEqual(r.run.participants,[a.id,b.id]);assert.equal(runs.length,2)
+})
+test('ordinary speech resolves real names, ordering, exclusions and tool limits',()=>{
+  const r=createRoom('w',{name:'test',members:['GPT','Gemini','Deepseek'].map(name=>({name}))})
+  const [a,b,c]=r.members.map(m=>m.id);r.selectedMember=c
+  for(const text of ['@GPT你觉得呢？','@GPT？','@GPT 参考 @Gemini 的观点','@GPT @Gemini 只让GPT回答'])assert.deepEqual(route(r,{text}).ids,[a])
+  for(const text of ['请 @GPT 和 @Gemini 一起讨论','@GPT、Gemini 你俩聊聊','@GPT，@Gemini你怎么看？','@GPT @Gemini？','除了Deepseek，其他人都说说','@all Deepseek先别说话，其他人说说','这次只让GPT和Gemini参加','让GPT跟Gemini聊聊这个问题'])assert.deepEqual(route(r,{text}).ids,[a,b],text)
+  assert.throws(()=>route(r,{text:'@GPT5 你好'}),/未找到/)
+  for(const [body,mode] of [['你俩一人说一句就行','once'],['你们俩只聊一轮','once'],['各自回答，不要互相参考','parallel'],['分别独立分析','parallel'],['GPT先说，Gemini再补充','sequence']])assert.equal(route(r,{text:'@GPT @Gemini '+body}).mode,mode,body)
+  assert.deepEqual(route(r,{text:'@Gemini @GPT GPT先说，Gemini再补充'}).ids,[a,b])
+  assert.equal(route(r,{text:'@GPT 不要碰文件，随便聊聊'}).access,'chat')
+  assert.equal(route(r,{text:'@GPT 给我建议就好，不要操作'}).access,'inspect')
+})
+test('private navigation, silence and stop never initiate public inference; collection keeps roster and cap',async t=>{
+  const {req,r,runs,end}=await setup(t,()=> '[PASS]')
+  await req('add',{member:{name:'C'}})
+  for(const text of ['@A 私下告诉我就好','/private @A 内容','我想单独和A聊一下']){
+    const p=await req('preview',{text});assert.equal(p.kind,'private');assert.equal(p.memberId,r.members[0].id)
+    await assert.rejects(req('send',{text}),/未公开/)
+  }
+  await assert.rejects(req('send',{text:'@all 停止讨论'}),/没有正在/)
+  assert.equal(r.messages.length,0)
+  for(const text of ['大家先不要回答，我只补充一点','@A @B 等我说开始再讨论','不要碰文件，随便聊聊','第二份材料'])await req('send',{text})
+  assert.equal(runs.length,0);assert.equal(r.messages.length,4)
+  await req('send',{text:'好了，现在开始讨论。'});await end()
+  assert.equal(runs.length,2);assert.equal(r.run.access,'chat');assert.equal(r.collecting,null)
+  assert.deepEqual(route(r,{text:'你俩接着聊'}).ids,r.members.slice(0,2).map(m=>m.id))
+})
+test('spoken pause, resume and stop affect the live run without publishing commands',async t=>{
+  let release
+  const gate=new Promise(resolve=>{release=resolve})
+  const {r,req,runs,end}=await setup(t,async()=>{await gate;return 'ok'})
+  try{
+    await req('send',{text:'@A @B 依次回答'})
+    const control=text=>req('control',{runId:r.run.id,command:'supplement',text})
+    await control('先停一下。');assert.equal(r.run.status,'paused')
+    await control('继续吧');assert.equal(r.run.status,'running')
+    await control('@B 先停一下');assert.deepEqual(r.run.queue,[])
+    await control('@all 停止讨论');assert.ok(['stopping','stopped'].includes(r.run.status))
+    assert.equal(r.messages.filter(m=>m.author==='user').length,1)
+  }finally{release()}
+  assert.equal(await end(),'stopped');assert.equal(runs.length,1)
+})
+test('independent first stage precedes a summary with both public results',async t=>{
+  const {req,r,runs,end}=await setup(t,(_,i)=>'stage-result-'+i)
+  await req('add',{member:{name:'C'}})
+  await req('send',{text:'@C @A @B A和B先分别分析，等他们两个说完，C再对比一下谁说得更有道理。'})
+  assert.equal(await end(),'done');assert.equal(runs.length,3);assert.equal(runs[2].sessionId,r.members[2].sessionId)
+  assert.doesNotMatch(runs[1].prompt,/stage-result-1/);assert.match(runs[2].prompt,/stage-result-1/);assert.match(runs[2].prompt,/stage-result-2/)
 })
 test('expired invitations do not survive the discussion budget',async t=>{
   const {r,req,end}=await setup(t,o=>{o.onTool('invite',{target:'B',question:'意见？'});return 'ask'})
@@ -793,6 +876,180 @@ test('one open avatar and group turns refresh the same directory without waking 
   await native.dispose()
 })
 
+test('hybrid routing sends no drafts, filters history, validates and binds staged proposals',async t=>{
+  const calls=[],turns=[]
+  let answer={mode:'sequence',members:['A','B'],access:'inspect',stages:[{members:['A','B'],task:'独立分析'},{members:['B'],task:'综合意见'}]}
+  const llm={async *stream(options){calls.push(options);yield {type:'text-delta',text:JSON.stringify(answer)};yield {type:'finish',reason:{kind:'stop'}}}}
+  const api=createEngine({save(ws,r){r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'test',model:'router',default:true,efforts:['low']}],classify:(...args)=>classify({get:()=>llm},...args),async run(o){turns.push(o);return {text:'reply-'+turns.length}},dispose(){}})
+  t.after(()=>api.dispose())
+  let r=await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const req=(action,args={})=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,opId:crypto.randomUUID(),action,...args})
+  r=await req('opinion',{text:'before C'})
+  r=await req('add',{member:{name:'C'}})
+  r=await req('opinion',{text:'shared note'})
+  r=await req('settings',{patch:{routerHistory:true,routerEffort:'low',defaultPolicy:'chat'}})
+  for(const text of ['@A 你好','@A @B 讨论一下','停止讨论','/private @A 私聊内容'])assert.ok(!(await req('preview',{text})).smart)
+  const draft={text:'先各自憋个答案，最后让他总结',mode:'auto'}
+  assert.ok((await req('preview',draft)).smart);assert.equal(calls.length,0)
+  const ai=await req('recognize',draft);assert.equal(ai.access,'chat');assert.equal(turns.length,0)
+  assert.equal(calls[0].reasoningEffort,'low');assert.deepEqual(calls[0].tools,[])
+  assert.doesNotMatch(JSON.stringify(calls[0].messages),/before C/);assert.match(JSON.stringify(calls[0].messages),/shared note/)
+  await assert.rejects(req('send',{...draft,text:'different',ticket:ai.ticket}),/过期/)
+  await assert.rejects(req('send',{...draft,ticket:ai.ticket,order:[1,1]}),/阶段顺序/)
+  r=await req('send',{...draft,ticket:ai.ticket});await new Promise(ok=>setImmediate(ok));r=await req('get')
+  assert.equal(r.run.status,'done');assert.equal(turns.length,3);assert.match(turns[2].prompt,/reply-1/);assert.equal(r.run.access,'chat')
+  for(answer of [{mode:'once',members:['C']},{mode:'once',members:['A'],access:'project'},{clarify:true}])assert.ok((await req('recognize',{...draft,text:'@A @B 刚才反对的先说'})).clarify)
+  const stream=llm.stream
+  for(let i=0;i<7;i++)broadcast(r,'recent '+i,{author:r.members[0].id,name:'A'})
+  answer={mode:'sequence',members:['A','B'],stages:[{members:['B'],task:'回答'},{members:['A'],task:'复查'}]}
+  const next=await req('recognize',draft)
+  const context=JSON.parse(calls.at(-1).messages[0].content[0].text).history
+  assert.ok(context.some(x=>x.name==='你'));assert.ok(context.length<=6)
+  r=await req('send',{...draft,ticket:next.ticket,order:[1,0]});await new Promise(ok=>setImmediate(ok));r=await req('get')
+  assert.equal(turns.at(-2).sessionId,r.members[0].sessionId);assert.equal(turns.at(-1).sessionId,r.members[1].sessionId)
+  const retry={text:'@A @B 根据刚才的意见互相讨论',mode:'auto'}
+  llm.stream=()=>{throw Error('offline')}
+  const local=await req('recognize',retry);assert.equal(local.fallback,true);assert.equal(local.mode,'discuss');assert.deepEqual(local.ids,r.members.slice(0,2).map(m=>m.id))
+  llm.stream=async function*(){yield {type:'text-delta',text:'invalid JSON'};yield {type:'finish',reason:{kind:'stop'}}}
+  assert.ok((await req('recognize',retry)).fallback)
+  llm.stream=stream;answer={mode:'parallel',members:['A','B']}
+  const now=Date.now
+  assert.match((await req('recognize',retry)).reason,/冷却/)
+  const risky={text:'@A @B 你们两个先不要回答，让另外那个刚才负责总结的人说一下。',mode:'auto'}
+  assert.ok((await req('recognize',risky)).clarify)
+  await assert.rejects(req('send',risky),/被点名者/)
+  try{Date.now=()=>now()+31000;assert.ok((await req('recognize',retry)).ticket)}finally{Date.now=now}
+  r=await req('settings',{patch:{routerModel:'missing'}});assert.ok((await req('recognize',retry)).fallback)
+  r=await req('settings',{patch:{routing:'local'}});assert.equal((await req('preview',retry)).smart,false)
+  await assert.rejects(req('preview',draft),/阶段/)
+})
+test('local routing enforces short replies, observers and bounded discussions without an AI call',async t=>{
+  const {r,req,end,runs}=await setup(t,(o,i)=>'reply'+i)
+  await req('add',{member:{name:'C'}});await req('settings',{patch:{routing:'local',rounds:3}})
+  for(const text of ['每人只说一句话','每个人回答一次','每人只回答一次']){
+    await req('send',{text:'@A @B @C 各给出一个建议。'+text});await end();assert.equal(r.run.used,3)
+  }
+  await req('send',{text:'@A @B @C C 这轮当观众，另外两位先别串供，各自憋个答案。'});await end()
+  assert.equal(r.run.used,2);assert.equal(r.run.mode,'parallel');assert.deepEqual(r.run.participants,r.members.slice(0,2).map(m=>m.id))
+  for(const [s,n] of [['只讨论两轮',2],['最多讨论10轮',3],['2轮以后结束',2]]){
+    await req('send',{text:'@A @B '+s});await end();assert.equal(r.run.used,2*n);assert.equal(r.settings.rounds,3)
+  }
+  const count=runs.length
+  for(const text of ['让上个月那个提出第三种方案的人继续刚才的工作，其他人先不要插嘴。','@A @B 如果你们意见一致就结束，否则让反对的那位再举一个反例。','@A @B 先各自想一个群名，等两人都交卷后再互评。'])await assert.rejects(req('send',{text}),/未发送/)
+  assert.equal(runs.length,count)
+})
+test('ordinary structured plans require a separate human confirmation bound to session and workspace',async t=>{
+  let room
+  const api=createEngine({list:()=>[{id:'w',enabled:true,rooms:room?[{id:room.id,name:room.name}]:[]}],save(ws,r){room=r;r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m'}],async run(){return {text:'[PASS]'}},dispose(){}},async r=>'relay-room-nav-'+r.id)
+  t.after(()=>api.dispose())
+  let turn=0
+  const call=(input,text='帮我整理前文分享给群聊',sessionId='root')=>api.launch({sessionId,workspaceId:'w',input,text,turn:++turn,validate(){}})
+  const plan=await call({action:'create',name:'评审',members:[{name:'A',provider:'p',model:'m'}],topic:'经授权的摘要'})
+  assert.equal(room,undefined);await assert.rejects(call({action:'confirm'},plan.phrase,'other'),/本人/)
+  await call({action:'confirm'},plan.phrase);await new Promise(ok=>setImmediate(ok))
+  assert.equal(room.messages[0].text,'经授权的摘要');assert.equal(room.run.access,'chat')
+  await assert.rejects(call({action:'confirm'},plan.phrase),/本人/)
+  assert.equal((await call({action:'catalog'})).rooms[0].members[0].name,'A')
+  const add=await call({action:'add',roomId:room.id,members:[{name:'B',provider:'p',model:'m'}]})
+  await call({action:'confirm'},add.phrase);assert.equal(room.members.length,2)
+  const remove=await call({action:'remove',roomId:room.id,targets:['B']})
+  await call({action:'confirm'},remove.phrase);assert.equal(room.members[1].removed,true)
+})
+test('ordinary human Session creates one workspace group, posts only its topic and starts chat-only turns',async t=>{
+  const events=new Map(),tools=[],runs=[],saved=new Map();let enabled=false
+  const agent={id:'ordinary',session:{header:{}},ctx:{effect(fn){return fn()},on(n,f){events.set(n,f);return ()=>events.delete(n)},tools:{register(tool){tools.push(tool);return ()=>tools.splice(tools.indexOf(tool),1)}}}}
+  const workspace={id:'w',sessionIds:['ordinary']}
+  const ctx={agents:{list:()=>[agent],get:()=>agent},workspaceRegistry:{list:()=>[workspace],get:()=>workspace},on(){return ()=>{}},effect(fn){const off=fn();t.after(off);return off}}
+  const native=createNative(ctx)
+  const models=['gpt-6.3-astra','gemini-pro','neno']
+  const api=createEngine({list:()=>[{id:'w',enabled,rooms:[]}],enable(){enabled=true},save(_,r){saved.set(r.id,r);r.rev++},cwd:()=>'/workspace',dispose(){}},
+    {models:async()=>models.map(model=>({model,provider:'test'})),async run(o){runs.push(o);return {text:'[PASS]'}},dispose(){}},async r=>'relay-room-nav-'+r.id)
+  native.setLaunchHandler(api.launch);t.after(()=>api.dispose())
+  const tool=tools.find(x=>x.name==='relay_room_create');assert.ok(tool)
+  agent.ctx.tools.getAll=()=>tools
+  const invoke=(input={})=>tool.execute(input,{agent,name:tool.name,definition:tool,signal:new AbortController().signal})
+  let turn=0
+  const claim=text=>events.get('agent/inbox/claimed')({agent,message:{source:{kind:'user'},content:[{type:'text',text}]},turn:++turn})
+  await assert.rejects(invoke(),/用户/)
+  for(const text of ['如果我说建立一个群聊拉GPT进群讨论测试','不要建群，拉GPT讨论测试','建群，拉GPT进群讨论…']){claim(text);await assert.rejects(invoke(),/建群/)}
+  claim('建群，拉GPT和不存在进群讨论测试');assert.equal(JSON.parse(await invoke()).unresolved[0].member,'不存在')
+  assert.equal(enabled,false);assert.equal(saved.size,0)
+  claim('建立一个群聊拉gpt 6.3 gemini neno进群讨论如何改进搜索体验？')
+  const [a,b]=await Promise.all([invoke(),invoke()]);assert.equal(a,b)
+  const result=JSON.parse(a);assert.ok(result.runId);assert.equal(enabled,true);assert.equal(saved.size,1)
+  await new Promise(ok=>setImmediate(ok))
+  assert.deepEqual((await api.rpc({action:'roomIndex'})).anchors,[result.sessionId])
+  const r=saved.get(result.roomId);assert.equal(r.messages[0].text,'如何改进搜索体验？');assert.equal(r.run.access,'chat');assert.equal(runs.length,3)
+  assert.deepEqual(r.members.map(m=>m.model),models);assert.equal(r.run.mode,'discuss')
+  events.get('agent/turn-stopping')({agent,turn});await assert.rejects(invoke(),/用户/)
+  models.push('gemini-flash');claim('帮我建群，拉 GPT 6.3、Gemini 进群讨论：标题')
+  assert.equal(JSON.parse(await invoke()).unresolved[0].candidates.length,2);assert.equal(saved.size,1)
+  models.push('deepseek-v4-pro','gpt-6.2')
+  claim('开启一个群聊拉gpt 与deepseek进去讨论这个')
+  const step=()=>events.get('agent/pre-step')({agent,turn},async()=>({kind:'enter',messages:[]}))
+  assert.match((await step()).messages[0].content[0].text,/relay_room_create/)
+  assert.equal((await step()).messages.length,0)
+  const hint=JSON.parse(await invoke());assert.equal(hint.needsTopic,true);assert.deepEqual(hint.labels,['gpt','deepseek'])
+  const catalog=JSON.parse(await invoke({action:'catalog'}))
+  const members=['gpt-6.3-astra','deepseek-v4-pro'].map((model,i)=>({name:['GPT','DeepSeek'][i],provider:catalog.models.find(x=>x.model===model).provider,model}))
+  const topic='请评估 Relay Room 后续需要优化的功能。'
+  const plan=JSON.parse(await invoke({action:'create',members,topic}))
+  assert.equal(plan.publicText,topic);assert.ok(plan.phrase);assert.equal(saved.size,1)
+  claim(plan.phrase)
+  const created=JSON.parse(await invoke({action:'confirm'}));assert.ok(created.runId);assert.equal(saved.size,2)
+  assert.equal(saved.get(created.roomId).messages[0].text,topic)
+  await new Promise(ok=>setImmediate(ok))
+  const program={name:'run_code'},token=Symbol(),toolStep={declares:x=>x===program}
+  agent.ctx.tools.getAll=()=>[program]
+  claim('创建一个 AI 群聊，群名叫 Relay Room 优化讨论，拉 GPT 6.3 和 DeepSeek 进群讨论：请共同评估当前功能。')
+  assert.match((await step()).messages[0].content[0].text,/run_code.*SDK/)
+  const root={agent,toolStep,name:'run_code',definition:program,token,rootCallId:'run1'}
+  const nested=(input={},parent=token)=>tool.execute(input,{...root,token:Symbol(),name:tool.name,definition:tool,parent:{token:parent},signal:new AbortController().signal})
+  await assert.rejects(nested(),/SDK/)
+  await events.get('tools/execute')(root,async()=>{
+    await assert.rejects(nested({},Symbol()),/SDK/)
+    assert.ok(JSON.parse(await nested({action:'catalog'})).models.length)
+    const output=JSON.parse(await nested());assert.ok(output.runId)
+    const actual=saved.get(output.roomId)
+    assert.equal(actual.name,'Relay Room 优化讨论');assert.equal(actual.messages[0].text,'请共同评估当前功能。')
+  })
+  await assert.rejects(nested(),/SDK/)
+  await new Promise(ok=>setImmediate(ok))
+})
+test('ordinary Session launcher follows active agent preset projection and live preset switches',async t=>{
+  const hostEvents=new Map(),toolsById=new Map(),presets=new Map()
+  const makeAgent=(id,headerPreset)=>{
+    const tools=[]
+    toolsById.set(id,tools)
+    return {id,session:{id,header:{agentPreset:headerPreset,isSeeded:false,delegationDepth:0}},ctx:{
+      effect(fn){return fn()},on(){return ()=>{}},
+      tools:{register(tool){tools.push(tool);return ()=>{const i=tools.indexOf(tool);if(i>=0)tools.splice(i,1)}}},
+    }}
+  }
+  const switched=makeAgent('switched-root','relay-room')
+  const live=makeAgent('live-blank','relay-room')
+  const anchor=makeAgent('relay-room-nav-11111111-1111-4111-8111-111111111111','relay-room')
+  presets.set(switched.id,'standard')
+  presets.set(live.id,'relay-room')
+  presets.set(anchor.id,'relay-room')
+  const agents=new Map([[switched.id,switched],[live.id,live],[anchor.id,anchor]])
+  const ctx={
+    agents:{list:()=>[...agents.values()],get:id=>agents.get(id)},
+    agentPresets:{presetForSession:s=>presets.get(s.id)??null,composedPreset:c=>[...agents.values()].find(a=>a.ctx===c)&&presets.get([...agents.values()].find(a=>a.ctx===c).id)},
+    on(name,fn){hostEvents.set(name,fn);return ()=>hostEvents.delete(name)},
+    effect(fn){const off=fn();t.after(off);return off},
+  }
+  createNative(ctx)
+  assert.equal(toolsById.get(switched.id).some(x=>x.name==='relay_room_create'),true)
+  assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),false)
+  assert.equal(toolsById.get(anchor.id).some(x=>x.name==='relay_room_create'),false)
+  presets.set(live.id,'standard')
+  hostEvents.get('session/event')(live.session,{type:'agent-preset/selected',data:{agentPreset:'standard'}})
+  assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),true)
+  presets.set(live.id,'relay-room')
+  hostEvents.get('session/event')(live.session,{type:'agent-preset/selected',data:{agentPreset:'relay-room'}})
+  assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),false)
+})
 test('native Relay Room member Session exposes a guarded private relay tool for the same Session',async()=>{
   const roomId='11111111-1111-4111-8111-111111111111',memberId='22222222-2222-4222-8222-222222222222'
   const sessionId=`relay-dm-${roomId}-${memberId}-1-side`,parentSession=`relay-room-nav-${roomId}`
@@ -815,4 +1072,425 @@ test('native Relay Room member Session exposes a guarded private relay tool for 
   assert.equal(result,'{"status":"queued"}')
   assert.equal(request.sessionId,sessionId);assert.equal(request.callId,'call-1');assert.equal(request.humanText,'请在群聊里告诉 B 去画画，私聊口令不许发出。');assert.equal(request.humanTurn,3)
   pluginCleanup?.();assert.equal(tools.length,0);await native.dispose()
+})
+test('cross-workspace ordinary session branch import creates native forked member sessions and rejects invalid sources',async t=>{
+  const stored=new Map(),attached=new Map([['ws-a',[]],['ws-b',['src-ordinary','src-blank','src-sub','src-archived']]])
+  const workspaces=new Map([
+    ['ws-a',{id:'ws-a',title:'项目A',path:'/ws-a',get sessionIds(){return attached.get('ws-a')},async attachSession(id){attached.get('ws-a').push(id)}}],
+    ['ws-b',{id:'ws-b',title:'项目B',path:'/ws-b',get sessionIds(){return attached.get('ws-b')},async attachSession(id){attached.get('ws-b').push(id)}}],
+  ])
+  const observedLogs=new Map([
+    ['src-ordinary',{
+      header:{id:'src-ordinary',cwd:'/ws-b',agentPreset:'relay-room',isSeeded:false,delegationDepth:0,createdAt:100},
+      events:[
+        {seq:0,type:'agent-preset/selected',data:{agentPreset:'standard'}},
+        {seq:1,type:'session/title',data:{title:'架构 评审/草案'}},
+        {seq:2,type:'model/selection',data:{provider:'p',model:'m-alt',reasoningEffort:'high'}},
+        {seq:3,type:'turn/start',data:{turn:1}},
+        {seq:4,type:'turn/end',data:{turn:1}},
+        {seq:5,type:'turn/start',data:{turn:2}},
+      ],
+    }],
+    ['src-blank',{header:{id:'src-blank',cwd:'/ws-b',agentPreset:'standard',isSeeded:false,delegationDepth:0,createdAt:90},events:[{seq:0,type:'turn/start',data:{turn:1}}]}],
+    ['src-sub',{header:{id:'src-sub',cwd:'/ws-b',agentPreset:'standard',origin:'subagent',parentSession:'src-ordinary',isSeeded:true,delegationDepth:1,createdAt:80},events:[{seq:0,type:'turn/end',data:{turn:1}}]}],
+  ])
+  for(const [id,entry] of observedLogs)stored.set(id,{header:entry.header})
+  const forkedCalls=[],renamed=[],selectedModels=[]
+  const ctx={
+    agents:{
+      list:()=>[],get:()=>undefined,
+      async createFromData(data,{setup}){
+        const agent={id:data.header.id,session:{id:data.header.id,header:data.header},inbox:{nextTurn:[],nextStep:[]},model:{select(sel){selectedModels.push({id:data.header.id,sel})}}}
+        await setup({on(){return ()=>{}}},agent)
+        stored.set(data.header.id,{header:data.header})
+        return {agent,async dispose(){}}
+      },
+    },
+    agentPresets:{defaultId:'standard',async mount(){},presetForSession:s=>s.header.agentPreset},
+    modelController:{catalog:async()=>({default:{provider:'p',model:'m-default'},groups:[{id:'p',models:[{id:'m-default',reasoning:{efforts:[{id:'low'},{id:'high'}]}},{id:'m-alt',reasoning:{efforts:[{id:'low'},{id:'high'}]}}]}]})},
+    workspaceRegistry:{list:()=>[...workspaces.values()],get:id=>workspaces.get(id),archivedSessionIds:['src-archived']},
+    sessionPersistence:{stat:async id=>stored.get(id)||null,list:async()=>[...stored.values()]},
+    sessionTitle:{rename(session,title){renamed.push({id:session.id,title})}},
+    sessionQuery:{
+      async observeSession(id){
+        const entry=observedLogs.get(id);if(!entry)throw Error('not found')
+        return {
+          header:entry.header,events:entry.events,
+          data:{async fork(childId,{at,meta}){
+            forkedCalls.push({source:id,childId,at,meta})
+            return {header:{id:childId,cwd:meta.cwd??entry.header.cwd,agentPreset:meta.agentPreset,isSeeded:true,delegationDepth:0}}
+          }},
+          [Symbol.dispose](){},
+        }
+      },
+    },
+    on(){return ()=>{}},effect(fn){const off=fn();t.after(off);return off},
+  }
+  const native=createNative(ctx)
+  let savedRooms=new Map()
+  const store={
+    list:()=>[{id:'ws-a',title:'项目A',enabled:true,rooms:[...savedRooms.values()].map(r=>({id:r.id,name:r.name,archived:r.archived,anchorId:r.anchorId}))}],
+    save(_,r){savedRooms.set(r.id,structuredClone(r));r.rev++},
+    load(_,id){return structuredClone(savedRooms.get(id))},
+    cwd:id=>workspaces.get(id).path,
+    dispose(){},
+  }
+  const ensure=async r=>{
+    const anchor='relay-room-nav-'+r.id
+    stored.set(anchor,{header:{id:anchor,cwd:'/ws-a',agentPreset:'relay-room',isSeeded:false,delegationDepth:0}})
+    if(!attached.get('ws-a').includes(anchor))attached.get('ws-a').push(anchor)
+    return anchor
+  }
+  const api=createEngine(store,native,ensure);t.after(()=>api.dispose())
+  const candidates=await api.rpc({action:'importCandidates',workspaceId:'ws-a'})
+  assert.deepEqual(candidates.map(x=>[x.id,x.sameWorkspace]),[['src-ordinary',false],['src-blank',false]])
+  await assert.rejects(api.rpc({action:'create',workspaceId:'ws-a',name:'失败群',members:[{name:'B',sourceSessionId:'src-blank'}]}),/已完成/)
+  await assert.rejects(api.rpc({action:'create',workspaceId:'ws-a',name:'失败群',members:[{name:'B',sourceSessionId:'src-sub'}]}),/普通会话/)
+  await assert.rejects(api.rpc({action:'create',workspaceId:'ws-a',name:'失败群',members:[{name:'B',sourceSessionId:'src-archived'}]}),/归档/)
+  assert.equal(savedRooms.size,0)
+  const room=await api.rpc({action:'create',workspaceId:'ws-a',name:'跨区分支群',members:[{name:'架构师',sourceSessionId:'src-ordinary'}],opId:'create-branch-1'})
+  assert.equal(room.members.length,1)
+  assert.equal(room.members[0].fresh,false)
+  assert.equal(room.members[0].model,'m-alt')
+  assert.equal(room.members[0].effort,'high')
+  assert.equal(room.members[0].importedFrom.sessionId,'src-ordinary')
+  assert.equal(room.members[0].importedFrom.atSeq,4)
+  assert.equal(forkedCalls[0].at,4)
+  assert.equal(forkedCalls[0].meta.cwd,'/ws-a')
+  assert.equal(forkedCalls[0].meta.agentPreset,'standard')
+  assert.ok(attached.get('ws-a').includes(room.members[0].sessionId))
+  const quick=await api.rpc({action:'quickImport',workspaceId:'ws-a',roomId:room.id,sourceSessionId:'src-ordinary',opId:'quick-1'})
+  assert.equal(quick.member.name,'架构评审草案')
+  assert.equal(quick.member.model,'m-alt')
+  const quickDup=await api.rpc({action:'quickImport',workspaceId:'ws-a',roomId:room.id,sourceSessionId:'src-ordinary',opId:'quick-1'})
+  assert.equal(quickDup.member.id,quick.member.id)
+  const quick2=await api.rpc({action:'quickImport',workspaceId:'ws-a',roomId:room.id,sourceSessionId:'src-ordinary',opId:'quick-2'})
+  assert.equal(quick2.member.name,'架构评审草案_2')
+  const latest=await api.rpc({action:'get',workspaceId:'ws-a',roomId:room.id})
+  const added=await api.rpc({action:'add',workspaceId:'ws-a',roomId:room.id,rev:latest.rev,opId:'add-branch-1',sourceSessionId:'src-ordinary',member:{name:'手动分支',provider:'p',model:'m-default',effort:'low'},history:'none'})
+  assert.equal(added.members.find(x=>x.name==='手动分支').model,'m-default')
+  assert.equal(added.members.find(x=>x.name==='手动分支').fresh,false)
+  const owned=await native.ownedSessions(added,'/ws-a')
+  assert.equal(owned.length,5)
+  assert.equal(owned.includes('src-ordinary'),false)
+  const idx1=await api.rpc({action:'roomIndex'})
+  assert.ok(idx1.stamp.includes(room.id+'=跨区分支群@0'))
+})
+test('client context menus expose workspace create, collapsible session branch import, icons and live refresh',async t=>{
+  const fs=await import('node:fs')
+  const vm=await import('node:vm')
+  const code=fs.readFileSync(new URL('../client.js',import.meta.url),'utf8')
+  let pluginExport
+  const sandbox={
+    window:{addEventListener(){},removeEventListener(){},__ModuleLoader__:{load(def){pluginExport=def.factory(id=>{
+      if(id==='react')return {createElement:(type,props,...children)=>({type,props,children}),Fragment:'Fragment',Children:{toArray:a=>a},useState:v=>[typeof v==='function'?v():v,()=>{}],useEffect:()=>{},useRef:v=>({current:v})}
+      if(id==='@deepseek-ai/dsh-client-ui-chat/client')return {MarkdownText:()=>null}
+      return {}
+    })}}},
+    document:{hidden:false,addEventListener(){},removeEventListener(){},createElement:()=>({textContent:'',remove(){}}),head:{append(){},appendChild(){}}},
+    requestAnimationFrame:fn=>setTimeout(fn,0),
+    setTimeout:(fn,ms)=>{const id=setTimeout(fn,ms);id.unref?.();return id},clearTimeout,setInterval:(fn,ms)=>{const id=setInterval(fn,ms);id.unref?.();return id},clearInterval,AbortController,URL,console,Promise,Map,Set,Array,Object,Date,Math,Number,String,Boolean,JSON,RegExp,Error,
+    crypto:{randomUUID:()=>'11111111-1111-4111-8111-111111111111'},
+    fetch:async(_,opts)=>{
+      const body=JSON.parse(opts.body)
+      calls.push(body)
+      if(body.action==='catalog')return {ok:true,json:async()=>({value:{workspaces:catalogWorkspaces}})}
+      if(body.action==='roomIndex')return {ok:true,json:async()=>({value:{active:[],anchors:catalogWorkspaces.flatMap(w=>w.rooms.map(r=>r.anchorId).filter(Boolean)),stamp:catalogStamp}})}
+      if(body.action==='quickImport')return {ok:true,json:async()=>({value:{room:{id:body.roomId,name:'讨论群',anchorId:'relay-room-nav-'+body.roomId},member:{id:'m1',name:'测试分支'}}})}
+      if(body.action==='enable')return {ok:true,json:async()=>({value:true})}
+      return {ok:true,json:async()=>({value:{}})}
+    },
+  }
+  const calls=[],icons=new Map(),menus=new Map(),notices=[],opened=[]
+  let catalogWorkspaces=[
+    {id:'ws-a',title:'项目A',path:'/ws-a',enabled:true,rooms:[{id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',name:'讨论群A',archived:false,anchorId:'relay-room-nav-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}]},
+    {id:'ws-b',title:'项目B',path:'/ws-b',enabled:true,rooms:[{id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',name:'讨论群B',archived:false,anchorId:'relay-room-nav-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'}]},
+  ]
+  let catalogStamp='v1'
+  vm.runInNewContext(code,sandbox)
+  const cleanups=[]
+  const sessionList={
+    byId:{
+      'ord-1':{id:'ord-1',title:'普通对话1',blank:false},
+      'ord-blank':{id:'ord-blank',title:'空白对话',blank:true},
+      'sub-1':{id:'sub-1',title:'子代理',origin:'subagent'},
+      'relay-room-nav-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa':{id:'relay-room-nav-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',title:'👥 群聊 · 讨论群A',blank:false},
+    },
+    projectionsBySession:{},
+  }
+  const ctx={
+    inject(deps,fn){if(deps.every(k=>k in ctx))fn(ctx)},
+    remote:{},
+    slots:{inject(_,cb){return cb()},register(meta,comp){if(meta.name==='contextMenu.icon')icons.set(meta.key,comp);return ()=>{}}},
+    locale:{resolveText:o=>o.zh},
+    sidebarRightTabs:{register:()=>()=>{}},
+    sidebarRight:{mounted:{getSnapshot:()=>'ord-1'},openTab(){}},
+    contextMenus:{
+      active:{getSnapshot:()=>null},
+      register(def){menus.set(def.target,def);return ()=>menus.delete(def.target)},
+      notify(text,ok,action){notices.push({text,ok,action})},
+      close(){},
+    },
+    uiWorkspace:{async openSession(id){opened.push(id)},async openWorkspace(id){opened.push('ws:'+id)}},
+    sessions:{list:{getSnapshot:()=>sessionList,subscribe:()=>()=>{}},async refresh(){},async refreshProjections(){}},
+    workspaces:{list:{getSnapshot:()=>({items:[{workspaceId:'ws-a',sessionIds:['ord-1','ord-blank','sub-1']},{workspaceId:'ws-b',sessionIds:[]}]}),subscribe:()=>()=>{}}},
+    effect(fn){const off=fn();if(typeof off==='function')cleanups.push(off);return off},
+  }
+  t.after(()=>{for(const off of cleanups)off()})
+  pluginExport.apply(ctx)
+  for(const key of ['relay-room.group','relay-room.create','relay-room.branch','relay-room.manage']){
+    assert.ok(icons.has(key),'missing icon '+key)
+    assert.equal(icons.get(key)().type,'svg')
+  }
+  const wsActions=await menus.get('workspace').resolve({workspaceId:'ws-a'},new AbortController().signal)
+  assert.deepEqual(structuredClone(wsActions.map(a=>[a.id,a.label,a.icon?.key])),[['relay-room-create','新建群聊','relay-room.create'],['relay-room-manage','管理群聊','relay-room.manage']])
+  const sessActions=await menus.get('session').resolve({sessionId:'ord-1'},new AbortController().signal)
+  assert.equal(sessActions.length,1)
+  assert.equal(sessActions[0].icon?.key,'relay-room.group')
+  assert.equal(sessActions[0].children.every(c=>c.children===undefined),true)
+  assert.deepEqual(structuredClone(sessActions[0].children.map(c=>[c.id,c.label,c.icon?.key])),[
+    ['create-from-branch','新建群聊（导入当前对话分支）','relay-room.create'],
+    ['import-to-room','导入分支到已有群聊…','relay-room.branch'],
+    ['manage','打开群聊管理','relay-room.manage'],
+  ])
+  const openedTabs=[]
+  ctx.sidebarRight.openTab=kind=>openedTabs.push(kind)
+  await sessActions[0].children[1].run()
+  assert.equal(openedTabs.includes('relay-room-manager'),true)
+  const blankActions=await menus.get('session').resolve({sessionId:'ord-blank'},new AbortController().signal)
+  assert.equal(blankActions[0].children[0].disabled,true)
+  assert.equal(blankActions[0].children[1].disabled,true)
+  assert.deepEqual(structuredClone(await menus.get('session').resolve({sessionId:'sub-1'},new AbortController().signal)),[])
+  const roomActions=await menus.get('session').resolve({sessionId:'relay-room-nav-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'},new AbortController().signal)
+  assert.equal(roomActions[0].id,'relay-room-manage')
+  assert.equal(roomActions[0].children,undefined)
+  const observed=menus.get('session').observe({sessionId:'ord-1'})
+  let notified=0
+  const unsub=observed[0].subscribe(()=>{notified++})
+  await wsActions[0].run()
+  assert.equal(observed.length,3)
+  unsub()
+  assert.ok(notified>=0)
+})
+test('removing members and dissolving rooms support deleting, showing in workspace, or archiving member private sessions',async t=>{
+  const stored=new Map(),attached=[],releasedDb=new Set(),renamed=[]
+  const ws={id:'ws',title:'工作区',path:'/ws',get sessionIds(){return attached},async attachSession(id){if(!attached.includes(id))attached.push(id)}}
+  const ctx={
+    agents:{list:()=>[],get:()=>undefined},
+    agentPresets:{defaultId:'standard',async mount(){}},
+    workspaceRegistry:{list:()=>[ws],get:id=>id==='ws'?ws:undefined,archivedSessionIds:[]},
+    sessionPersistence:{stat:async id=>stored.get(id)||null,list:async()=>[...stored.values()]},
+    sessionTitle:{rename(s,title){renamed.push({id:s.id,title})}},
+    on(){return ()=>{}},effect(fn){const off=fn();t.after(off);return off},
+  }
+  const native=createNative(ctx)
+  let savedRoom
+  const store={
+    list:()=>[{id:'ws',title:'工作区',enabled:true,rooms:savedRoom?[{id:savedRoom.id,name:savedRoom.name,archived:savedRoom.archived,anchorId:savedRoom.anchorId}]:[]}],
+    save(_,r){savedRoom=structuredClone(r);r.rev++},
+    load(){return structuredClone(savedRoom)},
+    cwd:()=>'/ws',
+    releasedSessions(add){if(Array.isArray(add))for(const id of add)releasedDb.add(id);return [...releasedDb]},
+    dispose(){},
+  }
+  const ensure=async r=>{
+    const anchor='relay-room-nav-'+r.id
+    stored.set(anchor,{header:{id:anchor,cwd:'/ws',agentPreset:'relay-room',isSeeded:false,delegationDepth:0}})
+    if(!attached.includes(anchor))attached.push(anchor)
+    return anchor
+  }
+  const api=createEngine(store,native,ensure);t.after(()=>api.dispose())
+  const room=await api.rpc({action:'create',workspaceId:'ws',name:'保留测试群',members:[{name:'A',provider:'p',model:'m'},{name:'B',provider:'p',model:'m'},{name:'C',provider:'p',model:'m'}]})
+  for(const m of room.members){
+    stored.set(m.sessionId,{header:{id:m.sessionId,cwd:'/ws',agentPreset:'standard',isSeeded:false,delegationDepth:0}})
+  }
+  const [mA,mB,mC]=room.members
+  const sA=await api.rpc({action:'memberSessions',workspaceId:'ws',roomId:room.id,id:mA.id})
+  assert.deepEqual(sA.ids,[mA.sessionId])
+  // Remove A with sessionAction='show': releases A's session, attaches to workspace, prevents reuse
+  const afterA=await api.rpc({action:'member',workspaceId:'ws',roomId:room.id,id:mA.id,rev:room.rev,opId:'rm-a',patch:{removed:true,sessionAction:'show'}})
+  assert.ok(afterA.releasedSessions.includes(mA.sessionId))
+  assert.ok(attached.includes(mA.sessionId))
+  assert.equal((await api.rpc({action:'memberSessions',workspaceId:'ws',roomId:room.id,id:mA.id})).ids.length,0)
+  await assert.rejects(api.rpc({action:'add',workspaceId:'ws',roomId:room.id,rev:afterA.rev,opId:'rejoin-a',restoreId:mA.id,reuse:true,member:{name:'A',provider:'p',model:'m'}}),/独立会话/)
+  // Remove B with sessionAction='archive': releases B's session & attaches to workspace for client archiving
+  const afterB=await api.rpc({action:'member',workspaceId:'ws',roomId:room.id,id:mB.id,rev:afterA.rev,opId:'rm-b',patch:{removed:true,sessionAction:'archive'}})
+  assert.ok(afterB.releasedSessions.includes(mB.sessionId))
+  assert.ok(attached.includes(mB.sessionId))
+  // Dissolve preview must exclude already-released A & B, leaving only C + anchor
+  const preview=await api.rpc({action:'dissolvePreview',workspaceId:'ws',roomId:room.id})
+  assert.equal(preview.anchorId,'relay-room-nav-'+room.id)
+  assert.deepEqual(preview.memberIds,[mC.sessionId])
+  assert.deepEqual(preview.ids,[mC.sessionId,preview.anchorId])
+  // Dissolve with mode='show': deletes ONLY anchor, releases C to workspace
+  await assert.rejects(api.rpc({action:'dissolveStart',workspaceId:'ws',roomId:room.id,rev:preview.rev,confirmed:true,mode:'show',ids:preview.ids}),/删除范围/)
+  const start=await api.rpc({action:'dissolveStart',workspaceId:'ws',roomId:room.id,rev:preview.rev,confirmed:true,mode:'show',ids:[preview.anchorId]})
+  assert.ok(start.releasedSessions.includes(mC.sessionId))
+  assert.ok(attached.includes(mC.sessionId))
+  // Delete only the anchor session; finish succeeds while mA, mB, mC stay preserved
+  stored.delete(preview.anchorId)
+  const done=await api.rpc({action:'dissolveFinish',workspaceId:'ws',roomId:room.id,rev:start.rev})
+  assert.equal(done.dissolved,true)
+  assert.equal(stored.has(mA.sessionId),true)
+  assert.equal(stored.has(mB.sessionId),true)
+  assert.equal(stored.has(mC.sessionId),true)
+  const cat=await api.rpc({action:'catalog'})
+  assert.deepEqual(new Set(cat.releasedSessions),new Set([mA.sessionId,mB.sessionId,mC.sessionId]))
+  // Unknown action without opId must report unknown action instead of opId length error
+  const r2=await api.rpc({action:'create',workspaceId:'ws',name:'未知操作校验',members:[{name:'X',provider:'p',model:'m'},{name:'Y',provider:'p',model:'m'}]})
+  await assert.rejects(api.rpc({action:'nonExistentReadAction',workspaceId:'ws',roomId:r2.id}),/未知操作/)
+  // Historical member: pastSessions includes gen-1 session, and deleteMember removes record + handles sessions + frees nickname
+  const [mX,mY]=r2.members
+  stored.set(mX.sessionId,{header:{id:mX.sessionId,cwd:'/ws',agentPreset:'standard',isSeeded:false,delegationDepth:0}})
+  attached.push(mX.sessionId)
+  // Cannot delete an active member
+  await assert.rejects(api.rpc({action:'deleteMember',workspaceId:'ws',roomId:r2.id,id:mX.id,rev:r2.rev,opId:'del-active'}),/仅可删除已移出/)
+  // Remove X without releasing its session yet
+  const afterRmX=await api.rpc({action:'member',workspaceId:'ws',roomId:r2.id,id:mX.id,rev:r2.rev,opId:'rm-x',patch:{removed:true}})
+  const pastX=await api.rpc({action:'pastSessions',workspaceId:'ws',roomId:r2.id,id:mX.id})
+  assert.equal(pastX.length,1);assert.equal(pastX[0].id,mX.sessionId);assert.equal(pastX[0].status,'available')
+  // Deleting with sessionAction='none' while unreleased session still exists is rejected
+  await assert.rejects(api.rpc({action:'deleteMember',workspaceId:'ws',roomId:r2.id,id:mX.id,rev:afterRmX.rev,opId:'del-x-none',sessionAction:'none'}),/未处理的私聊会话/)
+  // Deleting with sessionAction='show' releases the session, removes X from members, and frees nickname 'X'
+  const afterDelX=await api.rpc({action:'deleteMember',workspaceId:'ws',roomId:r2.id,id:mX.id,rev:afterRmX.rev,opId:'del-x-show',sessionAction:'show'})
+  assert.equal(afterDelX.members.some(m=>m.id===mX.id),false)
+  assert.ok(afterDelX.releasedSessions.includes(mX.sessionId))
+  const readdedX=await api.rpc({action:'add',workspaceId:'ws',roomId:r2.id,rev:afterDelX.rev,opId:'readd-x',member:{name:'X',provider:'p',model:'m'}})
+  assert.ok(readdedX.members.some(m=>m.name==='X'&&!m.removed))
+  // Dissolve preview still succeeds cleanly after deleting historical member whose session was released
+  const p2=await api.rpc({action:'dissolvePreview',workspaceId:'ws',roomId:r2.id})
+  assert.equal(p2.ids.includes(mX.sessionId),false)
+  assert.equal(mY.name,'Y')
+})
+test('room templates support listing defaults, creating, editing, deleting and resetting',async t=>{
+  const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'rr-tpl-')))
+  const store=createStore({
+    workspaceRegistry:{list:()=>[{id:'ws',title:'工作区',path:dir}],get:id=>id==='ws'?{id:'ws',title:'工作区',path:dir}:undefined},
+  },path.join(dir,'private'))
+  const api=createEngine(store,{models:async()=>[],dispose(){}},async r=>'relay-room-nav-'+r.id)
+  t.after(async()=>{await api.dispose();store.dispose();fs.rmSync(dir,{recursive:true,force:true})})
+  const defaults=await api.rpc({action:'templates'})
+  assert.equal(defaults.length,4)
+  // Add custom template with explicit and auto-matched models
+  const added=await api.rpc({action:'saveTemplate',template:{name:'自定义评审',desc:'自定义模板说明',members:[{name:'主控',provider:'openai-codex',model:'gpt-6.3-astra',effort:'high',hint:'统筹'},{name:'复核',provider:'',model:'',effort:'',hint:'挑错'}]}})
+  assert.equal(added.length,5)
+  assert.equal(added[0].name,'自定义评审')
+  const customId=added[0].id
+  // Edit custom template
+  const edited=await api.rpc({action:'saveTemplate',template:{id:customId,name:'自定义评审V2',desc:'更新说明',members:[{name:'主控',provider:'openai-codex',model:'gpt-6.3-astra',effort:'',hint:'新提示'}]}})
+  assert.equal(edited.length,5)
+  assert.equal(edited.find(x=>x.id===customId).name,'自定义评审V2')
+  // Duplicate member names rejected
+  await assert.rejects(api.rpc({action:'saveTemplate',template:{name:'重名测试',members:[{name:'A',provider:'',model:''},{name:'a',provider:'',model:''}]}}),/重复/)
+  // Delete built-in and custom templates
+  const afterDel=await api.rpc({action:'deleteTemplate',id:customId})
+  assert.equal(afterDel.some(x=>x.id===customId),false)
+  assert.equal(afterDel.length,4)
+  // Reset restores defaults
+  await api.rpc({action:'deleteTemplate',id:'multi'})
+  assert.equal((await api.rpc({action:'templates'})).length,3)
+  const resetList=await api.rpc({action:'resetTemplates'})
+  assert.equal(resetList.length,4)
+  assert.ok(resetList.some(x=>x.id==='multi'))
+})
+test('relay_room_templates tool is exposed to ordinary and other non-internal sessions and creates persisted templates',async t=>{
+  const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'rr-tpl-tool-')))
+  const store=createStore({
+    workspaceRegistry:{list:()=>[{id:'ws',title:'工作区',path:dir}],get:id=>id==='ws'?{id:'ws',title:'工作区',path:dir}:undefined},
+  },path.join(dir,'private'))
+  const agents=new Map(),events=new Map()
+  const makeAgent=(id,header)=>{
+    const tools=[],guards=[]
+    const agent={
+      id,session:{id,header},
+      ctx:{
+        effect(fn){const off=fn();return ()=>off?.()},
+        tools:{register(tool){tools.push(tool);return ()=>{const i=tools.indexOf(tool);if(i>=0)tools.splice(i,1)}},guard(fn){guards.push(fn);return ()=>{const i=guards.indexOf(fn);if(i>=0)guards.splice(i,1)}},getAll(){return [...tools]}},
+        on(){return ()=>{}},
+      },
+      _tools:tools,
+    }
+    agents.set(id,agent)
+    return agent
+  }
+  const ordinary=makeAgent('session-ordinary',{id:'session-ordinary',cwd:dir,agentPreset:'standard',isSeeded:false,delegationDepth:0})
+  const dmId='relay-dm-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-222222222222-1-main'
+  const dm=makeAgent(dmId,{id:dmId,cwd:dir,agentPreset:'standard',isSeeded:false,delegationDepth:0})
+  const subagent=makeAgent('session-sub',{id:'session-sub',cwd:dir,agentPreset:'standard',parentSession:'session-ordinary',origin:'subagent',isSeeded:true,delegationDepth:1})
+  const nav=makeAgent('relay-room-nav-11111111-1111-4111-8111-111111111111',{id:'relay-room-nav-11111111-1111-4111-8111-111111111111',cwd:dir,agentPreset:'relay-room',isSeeded:false,delegationDepth:0})
+  const ctx={
+    agents:{list:()=>[...agents.values()],get:id=>agents.get(id)},
+    agentPresets:{composedPreset:()=>undefined,presetForSession:s=>s.header.agentPreset},
+    modelController:{catalog:async()=>({default:{provider:'openai-codex',model:'gpt-6.3-astra'},groups:[{id:'openai-codex',models:[{id:'gpt-6.3-astra',reasoning:{efforts:[{id:'low'},{id:'high'}]}}]}]})},
+    workspaceRegistry:{list:()=>[{id:'ws',title:'工作区',path:dir}],get:id=>id==='ws'?{id:'ws',title:'工作区',path:dir,sessionIds:['session-ordinary']}:undefined},
+    on(name,fn){events.set(name,fn);return ()=>events.delete(name)},
+    effect(fn){const off=fn();return ()=>off?.()},
+  }
+  const native=createNative(ctx)
+  const api=createEngine(store,native,async r=>'relay-room-nav-'+r.id)
+  native.setTemplateHandler(api.templateTool)
+  t.after(async()=>{await api.dispose();store.dispose();fs.rmSync(dir,{recursive:true,force:true})})
+  // Ordinary, member DM, and subagent/branched sessions all get relay_room_templates; nav anchor does not
+  const ordTool=ordinary._tools.find(x=>x.name==='relay_room_templates')
+  const dmTool=dm._tools.find(x=>x.name==='relay_room_templates')
+  const subTool=subagent._tools.find(x=>x.name==='relay_room_templates')
+  assert.ok(ordTool);assert.ok(dmTool);assert.ok(subTool)
+  assert.equal(nav._tools.some(x=>x.name==='relay_room_templates'),false)
+  // Execute list and save from ordinary and subagent sessions
+  const listed=JSON.parse(await ordTool.execute({action:'list'},{agent:ordinary,name:ordTool.name,definition:ordTool,signal:new AbortController().signal}))
+  assert.equal(listed.templates.length,4)
+  assert.equal(listed.models[0].model,'gpt-6.3-astra')
+  const created=JSON.parse(await subTool.execute({action:'save',template:{name:'AI设计模板',desc:'由对话设计',members:[{name:'架构师',provider:'openai-codex',model:'gpt-6.3-astra',effort:'high',hint:'审架构'},{name:'测试官',hint:'查边界'}]}},{agent:subagent,name:subTool.name,definition:subTool,signal:new AbortController().signal}))
+  assert.equal(created.saved.name,'AI设计模板')
+  assert.equal((await api.rpc({action:'templates'})).some(x=>x.name==='AI设计模板'),true)
+  // Invalid model is rejected
+  await assert.rejects(ordTool.execute({action:'save',template:{name:'坏模型',members:[{name:'A',provider:'bad',model:'nope'}]}},{agent:ordinary,name:ordTool.name,definition:ordTool,signal:new AbortController().signal}),/不可用/)
+})
+test('orphan deleted-member session stays safely dissolvable and archive sync runs inside engine',async t=>{
+  const stored=new Map(),attached=[],archivedOps=[]
+  const ws={id:'ws',title:'工作区',path:'/ws',get sessionIds(){return attached},async attachSession(id){if(!attached.includes(id))attached.push(id)}}
+  const ctx={
+    agents:{list:()=>[],get:()=>undefined},
+    agentPresets:{defaultId:'standard',async mount(){}},
+    workspaceRegistry:{
+      list:()=>[ws],get:id=>id==='ws'?ws:undefined,archivedSessionIds:[],
+      async archiveSession(id){archivedOps.push(['archive',id])},
+      async unarchiveSession(id){archivedOps.push(['unarchive',id])},
+    },
+    sessionPersistence:{stat:async id=>stored.get(id)||null,list:async()=>[...stored.values()]},
+    on(){return ()=>{}},effect(fn){const off=fn();t.after(off);return off},
+  }
+  const native=createNative(ctx)
+  let savedRoom
+  const store={
+    list:()=>[{id:'ws',title:'工作区',enabled:true,rooms:savedRoom?[{id:savedRoom.id,name:savedRoom.name,archived:savedRoom.archived,anchorId:savedRoom.anchorId}]:[]}],
+    save(_,r){savedRoom=structuredClone(r);r.rev++},
+    load(){return structuredClone(savedRoom)},
+    cwd:()=>'/ws',
+    dispose(){},
+  }
+  const ensure=async r=>{
+    const anchor='relay-room-nav-'+r.id
+    stored.set(anchor,{header:{id:anchor,cwd:'/ws',agentPreset:'relay-room',isSeeded:false,delegationDepth:0}})
+    if(!attached.includes(anchor))attached.push(anchor)
+    return anchor
+  }
+  const api=createEngine(store,native,ensure)
+  native.bindHost({privateTool:api.privateTool,launch:api.launch,templateTool:api.templateTool,isReleased:api.isReleased})
+  t.after(()=>api.dispose())
+  const room=await api.rpc({action:'create',workspaceId:'ws',name:'孤立会话容错',members:[{name:'A',provider:'p',model:'m'},{name:'B',provider:'p',model:'m'}]})
+  const [mA]=room.members
+  stored.set(mA.sessionId,{header:{id:mA.sessionId,cwd:'/ws',agentPreset:'standard',isSeeded:false,delegationDepth:0}})
+  attached.push(mA.sessionId)
+  // Archive/unarchive room triggers native.setSessionArchived inside engine
+  const rArch=await api.rpc({action:'settings',workspaceId:'ws',roomId:room.id,rev:room.rev,opId:'arch-1',patch:{archived:true}})
+  const rUnarch=await api.rpc({action:'settings',workspaceId:'ws',roomId:room.id,rev:rArch.rev,opId:'arch-2',patch:{archived:false}})
+  assert.deepEqual(archivedOps,[['archive',room.anchorId],['unarchive',room.anchorId]])
+  // Remove A and delete historical member A with sessionAction='delete', simulating interrupted client batch delete (session still on disk)
+  const afterRm=await api.rpc({action:'member',workspaceId:'ws',roomId:room.id,id:mA.id,rev:rUnarch.rev,opId:'rm-a',patch:{removed:true}})
+  await api.rpc({action:'deleteMember',workspaceId:'ws',roomId:room.id,id:mA.id,rev:afterRm.rev,opId:'del-a',sessionAction:'delete'})
+  // Even though mA is gone from r.members and mA.sessionId is still on disk, dissolvePreview recognizes it cleanly without throwing
+  const preview=await api.rpc({action:'dissolvePreview',workspaceId:'ws',roomId:room.id})
+  assert.ok(preview.ids.includes(mA.sessionId))
+  assert.ok(preview.ids.includes(room.anchorId))
 })

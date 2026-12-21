@@ -1,8 +1,12 @@
 import { randomUUID as uuid } from 'node:crypto'
 import path from 'node:path'
-import {recordSync,syncLimits,readable,frozen,lookupHint} from './room.js'
+import {recordSync,syncLimits,readable,frozen,lookupHint,speech} from './room.js'
 import {lookup,lookupActions} from './lookup.js'
-import { check,str,number,member,resolve,route,visible,context,broadcast,settings,createRoom,addMember,updateMember,ranges,fileMode,directory,rosterPrompt,collaborative,currentGoal,goalView,setGoal,roomLimit } from './room.js'
+import {coverage,infer} from './intent.js'
+import {anchorId as makeAnchorId,dmId as makeDmId,isDmId,parseDmId} from './protocol.js'
+const approved=Symbol('server-approved route')
+const intentKey=b=>JSON.stringify([b.rev,b.text,b.channel??'public',b.mode,b.targets??[],b.toolPolicy,b.replyTo,b.fileIds??[],b.topicId,b.asReply,b.access,b.saveDefault])
+import { check,str,number,member,resolve,route,visible,context,broadcast,settings,createRoom,addMember,uniqueMemberName,updateMember,deleteMember,ranges,fileMode,directory,rosterPrompt,collaborative,currentGoal,goalView,setGoal,roomLimit } from './room.js'
 
 const pending = r=>['running','paused','stopping'].includes(r.run?.status)
 const fixed = q=>['once','sequence','parallel'].includes(q.mode)&&!['read','write'].includes(q.access)
@@ -39,7 +43,7 @@ function toolLane(){
 function continuation(r,b){
   const topic=r.topic
   check(topic&&topic.id===b.topicId&&topic.status==='done','主题已改变或已停止，请重新选择')
-  check(!/^@/u.test((b.text||'').trimStart()),'要定向回复请选「指定回应」，继续整个主题请移除句首 @')
+  check(!/^[@＠]/u.test((b.text||'').trimStart()),'要定向回复请选「指定回应」，继续整个主题请移除句首 @')
   const ids=topic.people.filter(p=>r.members.some(m=>m.id===p.id&&!m.removed&&!m.muted&&m.epoch===p.epoch&&m.generation===p.generation)).map(p=>p.id)
   check(ids.length>=2,'原主题可参与成员不足，请开始新交流')
   const limit=Math.min(topic.limit||Infinity,r.settings.budget||Infinity)
@@ -70,16 +74,22 @@ function namedAttachments(text){
 function explicitRelayIntent(text,handle){
   const value=String(text||'').toLocaleLowerCase(),name=String(handle||'').toLocaleLowerCase()
   const denied=/(?:不要|别|禁止|不得|不许|不能|不可以|请勿|不必|无需|don't|do not|never)[^，,。；;\n]{0,24}(?:让|告诉|转告|通知|传达|转达|联系|发给|说给|tell|inform|message|send|ask|ping|relay)/iu.test(value)
-  if(denied||!name)return false
+  if(denied||!name||/如果|假如|假设|例如|比如|举例|是否|能否|可不可以|可以吗|你会怎么|不想|不希望|不要再发|别发了|不要发了|取消|算了|撤销|别转|不要转|不准|[`“”「」『』"]|(?:^|\n)\s*>|\b(?:if|suppose|cancel|instead|example)\b/iu.test(value))return false
+  const instruction=value.replace(/\s+/gu,' ')
+  if(/(?:不要|别|不许|禁止|无需|不必|不能|不可以|请勿)[^，,。；;]{0,16}(?:问问|问一下|喊|叫|说一声|发到群|公开(?!这句话))/u.test(instruction))return false
   // Handles are validated by identity(); never match B as a prefix of Bob.
   const boundary=/[a-z0-9_-]$/i.test(name)?'(?![a-z0-9_-])':''
   const target=`\\s*@?${name}${boundary}`
   const group='\\s*群聊?[里中]?的?'
-  return new RegExp(`(?:告诉|转告|通知|传达|转达给?|联系|发给|\\b(?:tell|inform|message|send to|ask|ping|relay to)\\s+)(?:${group})?${target}|让${group}${target}|让${target}\\s*(?:去|帮)`,'iu').test(value)
+  return new RegExp(`(?:^|[，,。；;])(?:请|麻烦|你|帮我|再|去|在群里|在群聊里|到群里|到群聊里|群里|群聊里| )*(?:(?:告诉|转告|通知|传达|转达给?|联系|发给|问问|问一下|叫|喊一下|\\b(?:tell|inform|message|send to|ask|ping|relay to)\\s+)(?:${group})?${target}|跟${target}说一声|让${group}${target}|让${target}\\s*(?:去|帮))`,'iu').test(instruction)
 }
 function shared(r,seq){const x=message(r,seq); check(x.channel==='public','仅支持公开消息');return x}
 const channelOf = run=>({channel:run.channel,target:run.channel==='public'?undefined:run.participants[0],runId:run.id})
 function finish(q,status,reason){q.reason=reason;q.status=status;if(status!=='paused') q.queue=[]}
+function reorder(stages,order,start=0){
+  check(Array.isArray(stages)&&Array.isArray(order)&&order.length===stages.length&&new Set(order).size===order.length&&order.every((v,i)=>Number.isInteger(v)&&v>=0&&v<stages.length&&(i>=start||i===v)),'只能调整尚未开始的阶段顺序')
+  return order.map(i=>stages[i])
+}
 function checkCycle(r,id,target){
   const seen=new Set(),stack=[target]
   while(stack.length){
@@ -104,19 +114,37 @@ function note(q,id,text,seq,front=false){
   if(!q.participants.includes(id)) q.participants.push(id)
 }
 function wake(r,w,x){
-  if(fixed(r.run)||w.runId&&w.runId!==r.run.id||r.run.mode==='collab'&&!r.run.eligible.includes(w.memberId))return
+  if(fixed(r.run)||w.runId&&w.runId!==r.run.id||['collab','discuss','refine'].includes(r.run.mode)&&!r.run.eligible.includes(w.memberId))return
   const m=member(r,w.memberId)
   if(!visible(m,r.messages[x.seq-1])||m.muted||w.last===x.id)return
   note(r.run,m.id,`请检查 ${member(r,w.target).name} 提交的「${w.label}」：${x.text}`,x.seq)
   w.last=x.id;if(!w.repeat)w.status='triggered'
 }
+function collected(r,b){
+  const {tokens,access}=r.collecting
+  const levels=['chat','inspect','project']
+  const cap=b.toolPolicy??r.settings.defaultPolicy??'project'
+  check(levels.includes(cap),'无效工具范围')
+  return {...b,action:'send',asReply:false,topicId:null,targets:tokens.length?tokens:['all'],mode:'auto',saveDefault:false,toolPolicy:levels[Math.min(levels.indexOf(cap),levels.indexOf(access))]}
+}
 function plan(r,b,attached=new Set()){
   check(!pending(r),'已有进行中或暂停的讨论，请补充消息或先停止')
   const next=b.topicId?continuation(r,b):null
-  if(b.asReply)check(!next&&r.topic?.status==='done'&&b.mode==='once'&&!b.access&&/^@[\p{L}\p{N}_-]+(?=$|[\s,，:：])/u.test(b.text.trimStart()),'请在句首 @ 指定回应成员')
+  if(b.asReply)check(!next&&r.topic?.status==='done'&&b.mode==='once'&&!b.access&&speech(r,b.text).directed,'请在句首 @ 指定回应成员')
   const replyPolicy=b.asReply&&r.topic.access!=='project'?((b.toolPolicy??r.settings.defaultPolicy)==='chat'?'chat':r.topic.access):b.toolPolicy
   const mode=next&&(collaborative(b.text)||b.implement===true&&b.confirmed===true)?'collab':r.topic?.mode
   const result=route(r,next?{...b,mode,targets:next.ids,toolPolicy:next.cap}:{...b,toolPolicy:replyPolicy}),{ids,channel,text}=result
+  const ai=b[approved]
+  if(!ai&&!next&&b.action==='send'&&!b.previewOnly){
+    const {risk}=coverage(r,b,result)
+    check(!risk,`${risk}，请先明确成员或手动选择交流方式，未发送`)
+  }
+  if(ai){
+    check(!next&&channel==='public'&&!b.access&&result.mode!=='blind','无法应用此计划')
+    ids.splice(0,ids.length,...ai.ids)
+    Object.assign(result,{mode:ai.mode,access:ai.access,eligible:[...ids],finalId:undefined,selected:undefined})
+  }
+  if(channel==='public'&&b.targets?.length&&b.action!=='send')check(!speech(r,b.text).directed,'转达内容不能重新指定成员')
   if(next)check(channel==='public'&&result.mode===mode,'不能改变延续主题的模式')
   const fileIds=[...new Set(b.fileIds||[])]
   check(text||fileIds.length||b.previewAttachment===true&&b.previewOnly,'不能发送空消息')
@@ -129,11 +157,19 @@ function plan(r,b,attached=new Set()){
   return {...result,fileIds,carry:next?.carry}
 }
 function begin(r,b,attached=new Set(),attribution){
-  const {ids,channel,mode,access,paths,text,eligible,selected,fileIds,carry}=plan(r,{...b,previewOnly:false},attached)
+  const {ids,channel,mode,access,paths,text,eligible,selected,fileIds,carry,finalId,rounds,blocked}=plan(r,{...b,previewOnly:false},attached)
   if(selected&&!attribution&&!b.asReply&&b.action==='send')r.selectedMember=selected
-  if(b.saveDefault&&channel==='public'&&b.action==='send')settings(r,{defaultMode:b.mode,defaultPolicy:access})
+  if(b.saveDefault&&channel==='public'&&b.action==='send'&&!b[approved])settings(r,{defaultMode:b.mode,defaultPolicy:access})
   const q=r.run={id:uuid(),mode,channel,access,paths,participants:ids,eligible:[...eligible],queue:[...ids],used:0,limit:r.settings.budget||null,round:1,roundLimit:r.settings.rounds||0,spoken:[],status:'running',reason:'',started:Date.now(),deadline:Date.now()+r.settings.minutes*60000,notes:[],passed:[],tickets:[],tools:0,transfers:0}
   q.initial=[...ids]
+  q.blocked=blocked
+  if(b[approved]){
+    const ai=b[approved]
+    q.router={model:ai.model,usage:ai.usage}
+    if(ai.rounds)q.roundLimit=ai.rounds
+    if(ai.stages){q.stages=ai.stages;q.stage=0;q.queue=[...ai.stages[0].ids]}
+  }
+  if(finalId)q.finalId=finalId
   if(channel==='public'&&currentGoal(r))q.goalRevision=r.goal.revision
   q.legacyFiles=['read','write'].includes(access)
   q.nativeTools=access==='project'||((channel!=='public'||!!attribution&&roomLimit(r)==='project')&&fileMode(r.settings.notice+'\n'+text)==='project')
@@ -147,6 +183,7 @@ function begin(r,b,attached=new Set(),attribution){
     }else if(b.asReply){q.originSeq=r.topic.originSeq;r.messages[q.seq-1].topicId=r.topic.id}
     else r.topic=null
   }
+  if(rounds)q.roundLimit=Math.min(q.roundLimit||Infinity,q.round+rounds-1)
   return q
 }
 function scopedActions(r,q,m,data,store,trace,requests,onFile){
@@ -169,7 +206,7 @@ function scopedActions(r,q,m,data,store,trace,requests,onFile){
       check(m.canInvite&&t.allowInvites,'成员邀请权限未开启')
       check(explicitRelayIntent(r.messages[q.seq-1]?.text,t.handle),'只有本轮用户明确要求转达给该成员时才能发送群内消息')
       const text=str(args.text,3000)
-      check(!/^@[\p{L}\p{N}_-]+(?:$|[\s,，:：])/u.test(text),'内容不要以 @成员 开头，接收对象由 target 指定')
+      check(speech(r,text).kind==='talk'&&!speech(r,text).directed,'请只提供公开正文，接收对象由 target 指定')
       requests.push({action:'tell_member',to:t.id,epoch:t.epoch,text})
       return {status:'已登记群内转达；目标成员尚未运行，也不代表已收到或完成。'}
     }
@@ -212,8 +249,9 @@ function scopedActions(r,q,m,data,store,trace,requests,onFile){
       check(!fixed(q),'本次仅回答一轮，不能邀请、委派或登记等待')
       check(r.settings.auto!=='manual'&&!['read','write'].includes(q.access),'不允许自动邀请')
       const t=resolve(r,args.target);check(t!==m&&!t.muted,'无法召集该成员')
+      check(!q.blocked?.includes(t.id),'该成员本轮不参与')
       if(action==='wait')checkCycle(r,m.id,t.id)
-      if(['collab','refine'].includes(q.mode))check(q.eligible.includes(t.id),'不在本次参与名单内')
+      if(['collab','refine','discuss'].includes(q.mode))check(q.eligible.includes(t.id),'不在本次参与名单内')
       check(action==='wait'?m.canDirect:action==='delegate'?m.canDirect&&t.allowInvites:m.canInvite&&t.allowInvites,'成员邀请或委派权限未开启')
       check(visible(t,r.messages[q.seq-1]),'对方无权访问原始问题')
       requests.push({action:action==='delegate'?'invite':action,to:t.id,epoch:t.epoch,question:str(action==='wait'?args.label:action==='delegate'?args.task:args.question,action==='wait'?120:3000),back:action==='delegate'||!!args.returnToMe,delegated:action==='delegate'})
@@ -332,9 +370,61 @@ function publish(r,m,requests,msg){
     (msg.tools?.length||requests.some(x=>x.action==='outcome')||/(?:已完成|已修改|已修复|修改完成|请.{0,12}复查|无法完成|执行失败)/u.test(msg.text)))returnWork(r,assigned[0],msg,false)
 }
 
+// Only the original human message supplies the public topic and member list.
+// A tool call cannot substitute its own prompt, workspace or model routes.
+function launchRequest(raw,catalog){
+  const input=str(raw,64000)
+  const usage='请直接说「建群，拉 GPT 6.3、Gemini 进群讨论：具体主题」，模型可写 提供方/模型ID 或 昵称=模型ID。'
+  const create='(?:建立|创建|新建|建|开启|开|组建|组)\\s*(?:一个|个|一下)?\\s*(?:AI\\s*)?群(?:聊)?'
+  const start=input.match(new RegExp(`^(?:请|麻烦|帮我|给我|你|现在|直接|在当前工作区|\\s)*${create}`,'iu'))
+  check(start&&!/算了|取消建群|不要建群|别建群|不要发起|先别发|不要发送|不要公开|别公开|不建了|先别建|仅举例|只是举例|先不讨论|先不要讨论|不要讨论|可以吗[？?]?$/u.test(input),usage)
+  let body=input.slice(start[0].length).trim().replace(/^[，,：:。\s]*/u,'')
+  // A title such as “Relay Room 优化讨论” can contain the topic delimiter itself.
+  const title=body.match(/^(?:群名(?:叫|为)?|名为|叫)[：:\s]*([^，,。\n]{1,80})[，,。\n]\s*/u)
+  const name=title?.[1].trim()
+  if(title)body=body.slice(title[0].length)
+  const parts=body.match(/^([\s\S]+?)(?:讨论主题|讨论话题|讨论|聊聊|研讨|主题)[：:，,\s]*(?:一下)?[：:\s]*([\s\S]+)$/u)
+  check(parts,usage)
+  let roster=parts[1].trim()
+  roster=roster.replace(/^(?:请|把|拉上|拉|邀请|加入|添加|成员(?:是|为)?|让|[：:\s])+/u,'').replace(/(?:拉进群聊?|进群聊?|进去|加入群聊?|参与|参加|让他们|他们|开始|一起|共同|进行|来|[，,。\s])+$/u,'')
+  const topic=parts[2].trim()
+  check(topic.replace(/[.。…？?！!\s]/gu,'')&&roster&&!/[`“”「」？?]/u.test(roster)&&speech({members:[]},topic).kind==='talk',usage)
+  const labels=roster.replace(/([a-z])\s+(?=\d)/giu,'$1').split(/[、，,\s和与跟及]+/u).filter(Boolean)
+  if(/^(?:这[个件]?|那[个件]?|此|刚才|上面|之前|前面|上述|前文|以上)(?:我们)?(?:聊过|讨论过|提到|说过|说)?的?(?:这[个件])?(?:问题|方案|内容|事情|事|话题|需求|设计)?[。！？?!]*$/u.test(topic))
+    return {needsTopic:true,labels,status:'尚未建群。请调用 catalog 核对模型，再用 create 提交拟公开的前文摘要供本人确认；不清楚所指时询问本人。不要访问网页接口。'}
+  const norm=s=>s.toLowerCase().replace(/[-_.\s]/gu,'')
+  const seen=new Map(),missing=[],members=[]
+  for(const label of labels){
+    const [alias,request]=label.includes('=')?label.split('='):['',label]
+    check(request&&!label.endsWith('=')&&label.split('=').length<=2,usage)
+    const key=norm(request.replace(/^[@＠]/u,''))
+    check(key,usage)
+    const exact=catalog.filter(x=>norm(x.model)===key||norm(x.provider+'/'+x.model)===key)
+    const hits=exact.length?exact:catalog.filter(x=>norm(x.model).startsWith(key))
+    if(hits.length!==1){missing.push({member:label,reason:hits.length?'匹配多个模型':'没有找到模型',candidates:(hits.length?hits:catalog).slice(0,12).map(x=>x.provider+'/'+x.model)});continue}
+    const {provider,model}=hits[0]
+    const nick=alias||request.split('/').at(-1).replace(/[^\p{L}\p{N}_-]/gu,'').slice(0,32)
+    const prior=seen.get(nick.toLowerCase())
+    if(prior){check(prior.provider===provider&&prior.model===model,'不同模型的昵称重复，请用 昵称=提供方/模型ID 区分');continue}
+    seen.set(nick.toLowerCase(),hits[0]);members.push({name:nick,provider,model})
+  }
+  if(missing.length)return {missing}
+  check(members.length,usage)
+  return {members,name:name||topic.replace(/\s+/gu,' ').slice(0,32),topic}
+}
 export function createEngine(store,native,ensure){
   const rooms=new Map(),writers=new Set(), jobs=new Set()
   let closed=false
+  const releasedSet=new Set(store.releasedSessions?.()||[])
+  const isReleased=id=>releasedSet.has(id)
+  function addReleased(ids){
+    const valid=(ids||[]).filter(isDmId)
+    if(!valid.length)return [...releasedSet]
+    const saved=store.releasedSessions?.(valid)
+    for(const id of saved||valid)releasedSet.add(id)
+    return [...releasedSet]
+  }
+  native.setReleasedChecker?.(isReleased)
   function version(ws,file){
     try{return store.readProject(ws,file).sha256}catch{return null}
   }
@@ -352,8 +442,8 @@ export function createEngine(store,native,ensure){
   function slot(r){
     for(const m of r.members){
       m.canInvite ??= true;m.allowInvites ??= true;m.canDirect ??= true
-      const base=`relay-dm-${r.id}-${m.id}-${m.generation}-side`
-      if(m.sessionId===base||m.sessionId===base+'2'||m.sessionId===`relay-dm-${r.id}-${m.id}-${m.generation}-main`)continue
+      const base=makeDmId(r.id,m.id,m.generation,'side')
+      if(m.sessionId===base||m.sessionId===base+'2'||m.sessionId===makeDmId(r.id,m.id,m.generation,'main'))continue
       m.legacyIds=[m.sessionId,m.privateId].filter(Boolean)
       delete m.privateId;delete m.privateFresh
       Object.assign(m,{sessionId:base,fresh:true,cursor:0,ledger:[],legacyThrough:r.messages.length})
@@ -551,7 +641,7 @@ export function createEngine(store,native,ensure){
       if(writing){writers.add(lock);s.ownsLock=true}
       checkVersions(r,q)
       while(!closed && q.status==='running'){
-        const active=id=>r.members.some(m=>m.id===id&&!m.removed&&(!m.muted||q.initial.includes(id)))
+        const active=id=>!q.blocked?.includes(id)&&!q.skipped?.includes(id)&&r.members.some(m=>m.id===id&&!m.removed&&(!m.muted||q.initial.includes(id)))
         q.queue=q.queue.filter(active)
         const participants=q.participants.filter(active)
         if(q.goalRun&&q.goalRevision===r.goal?.revision&&r.goal.status==='active'&&q.readyBy?.length&&participants.length&&participants.every(id=>q.readyBy.includes(id))&&
@@ -561,6 +651,12 @@ export function createEngine(store,native,ensure){
         if(Date.now()>=q.deadline||q.limit&&q.used>=q.limit){finish(q,'done',Date.now()>=q.deadline?'达到讨论时限':'达到发言额度');break}
         if(!r.settings.background && Date.now()-s.beat>18000 && q.used){finish(q,'paused','群聊已离开前台');break}
         if(!q.queue.length){
+          if(q.stages&&q.stage+1<q.stages.length){
+            const next=q.stages[q.stage+1]
+            if(!next.ids.every(active)){finish(q,'stopped','阶段参与成员已变化');break}
+            q.stage++;q.stageCut=r.messages.length;q.queue=[...next.ids];q.spoken=[];q.round=q.stage+1
+            continue
+          }
           if(r.invites.some(i=>i.runId===q.id&&i.status==='pending')){finish(q,'paused','请处理成员邀请');break}
           if(!['discuss','refine','collab'].includes(q.mode)){finish(q,'done','本轮结束');break}
           const waiting=r.waits.filter(w=>w.runId===q.id&&w.status==='waiting')
@@ -586,9 +682,11 @@ export function createEngine(store,native,ensure){
           if(q.roundLimit&&q.round>=q.roundLimit){finish(q,'done','达到发言轮数上限');break}
           q.round++;q.spoken=[]
         }else q.queue=[...left,...q.queue.filter(id=>q.spoken.includes(id))]
-        const count=concurrent(q)?Math.min(4,left.length||q.queue.length,q.limit?q.limit-q.used:4):1
+        if(q.finalId)q.finalStage=q.queue[0]===q.finalId
+        const cohort=q.finalId&&!q.finalStage?q.queue.indexOf(q.finalId):0
+        const count=concurrent(q)||cohort>0||q.stages?Math.min(cohort||left.length||q.queue.length,q.limit?q.limit-q.used:Infinity):1
         if(count>1){
-          const candidates=q.queue.slice(0,left.length||q.queue.length)
+          const candidates=q.queue.slice(0,cohort||left.length||q.queue.length)
           const available=candidates.filter(id=>!native.busy?.(member(r,id).sessionId))
           q.queue=[...available,...q.queue.filter(id=>!available.includes(id))]
         }
@@ -632,10 +730,10 @@ export function createEngine(store,native,ensure){
           s.wake=()=>wake?.()
           while(running.size){
             await new Promise(resolve=>{wake=resolve})
-            if(!lane||error||closed||q.status!=='running'||Date.now()>=q.deadline||q.goalRun)continue
+            if(!lane||error||closed||q.status!=='running'||Date.now()>=q.deadline||q.goalRun||q.finalId)continue
             for(const id of [...q.queue]){
-              if(running.size>=4||q.limit&&q.used>=q.limit)break
-              if(!active(id)||running.has(id)||native.busy?.(member(r,id).sessionId))continue
+              if(q.limit&&q.used>=q.limit)break
+              if(q.skipped?.includes(id)||!active(id)||running.has(id)||native.busy?.(member(r,id).sessionId))continue
               const directed=q.notes.some(n=>n.id===id&&n.direct)
               const repeat=q.spoken.includes(id)
               if(!directed&&(!concurrent(q)||repeat||!q.initial.includes(id)))continue
@@ -684,6 +782,10 @@ export function createEngine(store,native,ensure){
     check(pending(r),'没有正在进行的讨论')
     switch(b.command){
       case 'stop':stop(s);break
+      case 'reorder':{
+        check(q.status==='paused'&&q.stages&&b.runId===q.id&&!s.live.size&&!s.driving,'请先暂停并等待当前发言完成')
+        q.stages=reorder(q.stages,b.order,q.stage+1);break
+      }
       case 'interrupt':{const h=s.live.get(b.id);check(h,'成员当前未运行');h.controller.abort();break}
       case 'pause':check(q.status==='running','不可暂停');finish(q,'paused','手动暂停');break
       case 'implement':{
@@ -703,10 +805,10 @@ export function createEngine(store,native,ensure){
         const text=str(b.text,12000),direct=b.command==='respond'
         let ids=[]
         if(direct){
-          check(/^@[\p{L}\p{N}_-]+(?=$|[\s,，:：])/u.test(text),'请在句首 @ 指定成员')
+          check(!q.finalId&&!q.stages&&speech(r,text).directed,'请在句首 @ 指定成员，分阶段回答时请等待结束')
           const request=route(r,{text,mode:'once',targets:[]})
           ids=request.ids
-          if(/^@all(?=$|[\s,，:：])/iu.test(text))ids=ids.filter(id=>q.participants.includes(id))
+          if(/[@＠]all(?![a-z0-9_-])/iu.test(text))ids=ids.filter(id=>q.participants.includes(id))
           const original=r.messages[q.seq-1]
           check(original.author==='user'&&ids.length,'成员转达不能追加召集')
           for(const id of ids){
@@ -725,6 +827,7 @@ export function createEngine(store,native,ensure){
         if(restriction==='chat'||restriction==='inspect'&&q.access==='project')q.access=restriction
         if(direct){
           for(const id of ids){
+            if(q.skipped)q.skipped=q.skipped.filter(x=>x!==id)
             note(q,id,`用户请你回应：${text}`,row.seq);q.notes.at(-1).direct=true
             if(!q.eligible.includes(id))q.eligible.push(id)
           }
@@ -742,121 +845,151 @@ export function createEngine(store,native,ensure){
       default:throw Error('未知控制操作')
     }
   }
+  const mutateHandlers={
+    remember(s,r,ws,b){
+      const source=shared(r,b.source)
+      check(['决定','偏好','已否决','待核对'].includes(b.kind),'请选择记忆类型')
+      const text=str(b.text,500),items=r.memory??=[]
+      check(items.filter(x=>!x.retired).length<40,'最多保留 40 条有效记忆，请先停用旧记录')
+      check(!items.some(x=>!x.retired&&x.source===source.seq&&x.text===text&&x.kind===b.kind),'该记录已保存')
+      const seq=broadcast(r,`已确认共同记忆 · ${b.kind} · 来源 #${source.seq}`).seq
+      items.push({source:source.seq,kind:b.kind,text,seq})
+    },
+    forget(s,r,ws,b){
+      const item=r.memory?.find(x=>x.seq===b.seq&&!x.retired);check(item,'记忆已失效')
+      item.retired=broadcast(r,`已停用共同记忆 #${item.seq}`).seq
+    },
+    goalSave(s,r,ws,b){check(!pending(r),'请先停止当前讨论再更新目标');setGoal(r,b)},
+    goalState(s,r,ws,b){
+      const g=currentGoal(r)
+      check(g&&g.revision===b.revision,'群目标已变化')
+      check(['active','paused','completed','ended'].includes(b.status),'目标状态无效')
+      if(pending(r)){
+        check(r.run.goalRevision===g.revision&&r.run.status!=='stopping'&&b.status==='paused','请先停止当前讨论')
+        s.idleToken=null;finish(r.run,'paused','群目标已暂停')
+      }
+      g.status=b.status
+      broadcast(r,`群目标 V${g.revision} · ${{active:'恢复共享',paused:'暂停推进',completed:'人类确认完成',ended:'已结束'}[g.status]}`)
+    },
+    goalStart(s,r,ws,b){
+      const g=currentGoal(r)
+      check(g&&g.revision===b.revision&&g.status==='active'&&g.strategy!=='context'&&b.confirmed===true,'请确认当前目标与推进方式')
+      const targets=r.members.filter(m=>!m.removed&&!m.muted&&currentGoal(r,m)).map(m=>m.id)
+      check(targets.length,'没有可参与目标的成员')
+      const q=begin(r,{text:'请在群目标范围内推进本次工作，核对未解决问题与实际证据，不扩大授权。',targets,mode:targets.length>1?'collab':'auto',toolPolicy:fileMode([g.objective,g.requirements,g.criteria].join('\n'),r)})
+      q.goalRun=true;q.mode='collab';q.topicId=q.id;q.originSeq=q.seq
+      q.limit=Math.min(q.limit||Infinity,g.turns);q.roundLimit=Math.min(q.roundLimit||Infinity,g.rounds)
+      q.deadline=Math.min(q.deadline,q.started+g.minutes*60000)
+      // The goal run has its own budget, not ownership of the previous topic.
+    },
+    opinion(s,r,ws,b){
+      check(!pending(r),'讨论状态已变化，请重新发送')
+      const text=str(b.text,64000)
+      broadcast(r,text,{author:'user',name:'你',intent:'opinion',topicId:r.topic?.status==='done'?r.topic.id:undefined})
+      if(r.topic?.status==='done'){
+        const restriction=fileMode(text)
+        if(restriction==='chat'||restriction==='inspect'&&r.topic.access==='project')r.topic.access=restriction
+      }
+    },
+    endTopic(s,r,ws,b){check(!pending(r)&&r.topic&&r.topic.id===b.topicId,'请先停止当前讨论');r.topic=null},
+    add(s,r,ws,b){addMember(r,b)},
+    member(s,r,ws,b){
+      if(pending(r))check(b.patch.removed||Object.keys(b.patch).every(k=>k==='muted'),'请先停止讨论再修改成员')
+      if(b.patch.reset){
+        const m=member(r,b.id)
+        check(!s.opening&&!s.live.has(m.id)&&!native.busy?.(m.sessionId),'成员会话正在打开、运行或排队，请结束后再重置')
+      }
+      updateMember(r,b)
+      if(pending(r)&&(b.patch.removed||b.patch.muted)){
+        r.run.readyBy=[]
+        if(s.idleToken){s.idleToken=null;r.run.reason='成员状态已变，请核对后继续'}
+      }
+      if(b.patch.removed)s.live.get(b.id)?.controller.abort()
+    },
+    deleteMember(s,r,ws,b){
+      check(!s.opening&&!s.live.has(b.id),'成员会话仍在结束，请稍后重试')
+      deleteMember(r,b)
+    },
+    grant(s,r,ws,b){const m=member(r,b.id);m.grants.push(...ranges(b.ranges,r.messages.length));m.cursor=0},
+    settings(s,r,ws,b){if(b.patch.archived)check(!pending(r),'请先停止讨论');settings(r,b.patch)},
+    send(s,r,ws,b){
+      const items=b.attachments??[]
+      check(Array.isArray(items)&&items.length<=8,'一次最多发送 8 个附件')
+      if(!items.length){begin(r,b);r.collecting=null;return}
+      check((b.channel??'public')==='public'&&!pending(r),'附件仅支持公开群消息')
+      const added=store.references(ws,items.map(item=>item.path))
+      for(const f of added){f.seq=r.messages.length+1;r.files.push(f)}
+      begin(r,{...b,fileIds:[...(b.fileIds||[]),...added.map(f=>f.id)]},new Set(added.map(f=>f.id)))
+      r.collecting=null
+    },
+    control(s,r,ws,b){control(s,b)},
+    pin(s,r,ws,b){shared(r,b.seq);r.pins=r.pins.includes(b.seq)?r.pins.filter(n=>n!==b.seq):[...r.pins,b.seq]},
+    share(s,r,ws,b){const x=message(r,b.seq);check(x.channel!=='public','已经公开');broadcast(r,x.text,{author:'user',name:'你'})},
+    shareReference(s,r,ws,b){
+      const [f]=store.references(ws,[b.path])
+      f.seq=broadcast(r,`共享文件：${f.name}`,{name:'你',author:'user',fileIds:[f.id]}).seq
+      r.files.push(f)
+    },
+    adopt(s,r,ws,b){const v=r.revisions.find(v=>v.id===b.id);check(v,'版本不存在');r.adopted=v.id;broadcast(r,`已采纳 #${v.seq} 的候选方案`)},
+    wait(s,r,ws,b){
+      const w=wait(r,b.id,b.target,b.label,b.repeat)
+      const x=r.outcomes.findLast(x=>x.author===w.target&&x.epoch===member(r,w.target).epoch&&x.label===w.label&&visible(member(r,w.memberId),r.messages[x.seq-1]))
+      if(x&&!pending(r)){begin(r,{text:`检查已提交的「${w.label}」`,targets:[w.memberId]});wake(r,w,x)}
+    },
+    cancelWait(s,r,ws,b){const w=r.waits.find(w=>w.id===b.id);check(w,'等待不存在');w.status='cancelled'},
+    invite(s,r,ws,b){
+      const i=r.invites.find(x=>x.id===b.id&&x.status==='pending');check(i&&pending(r)&&i.runId===r.run.id,'邀请已失效')
+      if(b.accept)accept(r,i);else i.status='rejected'
+      if(r.run.reason==='请处理成员邀请'){r.run.status='running';r.run.reason=''}
+    },
+  }
   function mutate(s,b){
     const r=s.r,ws=r.workspaceId
     check(!s.live.size||pending(r),'上一轮仍在结束，请稍后重试')
     check(!r.archived||b.action==='settings','请先取消归档')
-    switch(b.action){
-      case 'remember':{
-        const source=shared(r,b.source)
-        check(['决定','偏好','已否决','待核对'].includes(b.kind),'请选择记忆类型')
-        const text=str(b.text,500),items=r.memory??=[]
-        check(items.filter(x=>!x.retired).length<40,'最多保留 40 条有效记忆，请先停用旧记录')
-        check(!items.some(x=>!x.retired&&x.source===source.seq&&x.text===text&&x.kind===b.kind),'该记录已保存')
-        const seq=broadcast(r,`已确认共同记忆 · ${b.kind} · 来源 #${source.seq}`).seq
-        items.push({source:source.seq,kind:b.kind,text,seq});break
+    if((b.channel??'public')==='public'&&(['send','opinion'].includes(b.action)||b.action==='control'&&['supplement','respond','opinion'].includes(b.command))){
+      const intent=speech(r,b.text)
+      check(intent.kind!=='private','疑似私聊内容，未公开，请点击成员头像进入私聊')
+      if(intent.kind==='skip'){
+        const q=r.run
+        check(pending(r)&&q.channel==='public'&&q.participants.includes(intent.id)&&!q.goalRun&&!q.finalId,'该成员未参与普通讨论')
+        q.skipped=[...new Set([...(q.skipped||[]),intent.id])]
+        q.queue=q.queue.filter(id=>id!==intent.id);q.eligible=q.eligible.filter(id=>id!==intent.id)
+        for(const i of r.invites)if(i.runId===q.id&&i.status==='pending'&&(i.to===intent.id||i.from===intent.id))i.status='cancelled'
+        return
       }
-      case 'forget':{
-        const item=r.memory?.find(x=>x.seq===b.seq&&!x.retired);check(item,'记忆已失效')
-        item.retired=broadcast(r,`已停用共同记忆 #${item.seq}`).seq;break
+      if(['stop','pause','resume'].includes(intent.kind)){
+        check(!b.attachments?.length&&!b.fileIds?.length,'控制指令不发送附件')
+        if(intent.kind==='stop'&&r.collecting&&!pending(r)){r.collecting=null;return}
+        control(s,{...b,command:intent.kind});s.idleToken=null;return
       }
-      case 'goalSave':check(!pending(r),'请先停止当前讨论再更新目标');setGoal(r,b);break
-      case 'goalState':{
-        const g=currentGoal(r)
-        check(g&&g.revision===b.revision,'群目标已变化')
-        check(['active','paused','completed','ended'].includes(b.status),'目标状态无效')
+      if(['record','collect'].includes(intent.kind)){
+        check(!b.attachments?.length&&!b.fileIds?.length&&!b.replyTo,'仅记录支持文字，请先移除附件或引用')
         if(pending(r)){
-          check(r.run.goalRevision===g.revision&&r.run.status!=='stopping'&&b.status==='paused','请先停止当前讨论')
-          s.idleToken=null;finish(r.run,'paused','群目标已暂停')
+          control(s,{...b,command:'opinion'})
+          if(r.run.status==='running'){finish(r.run,'paused','等待用户补充');s.idleToken=null}
+          return
         }
-        g.status=b.status
-        broadcast(r,`群目标 V${g.revision} · ${{active:'恢复共享',paused:'暂停推进',completed:'人类确认完成',ended:'已结束'}[g.status]}`)
-        break
-      }
-      case 'goalStart':{
-        const g=currentGoal(r)
-        check(g&&g.revision===b.revision&&g.status==='active'&&g.strategy!=='context'&&b.confirmed===true,'请确认当前目标与推进方式')
-        const targets=r.members.filter(m=>!m.removed&&!m.muted&&currentGoal(r,m)).map(m=>m.id)
-        check(targets.length,'没有可参与目标的成员')
-        const q=begin(r,{text:'请在群目标范围内推进本次工作，核对未解决问题与实际证据，不扩大授权。',targets,mode:targets.length>1?'collab':'auto',toolPolicy:fileMode([g.objective,g.requirements,g.criteria].join('\n'),r)})
-        q.goalRun=true;q.mode='collab';q.topicId=q.id;q.originSeq=q.seq
-        q.limit=Math.min(q.limit||Infinity,g.turns);q.roundLimit=Math.min(q.roundLimit||Infinity,g.rounds)
-        q.deadline=Math.min(q.deadline,q.started+g.minutes*60000)
-        // The goal run has its own budget, not ownership of the previous topic.
-        break
-      }
-      case 'opinion':{
-        check(!pending(r),'讨论状态已变化，请重新发送')
-        const text=str(b.text,64000)
-        broadcast(r,text,{author:'user',name:'你',intent:'opinion',topicId:r.topic?.status==='done'?r.topic.id:undefined})
-        if(r.topic?.status==='done'){
-          const restriction=fileMode(text)
-          if(restriction==='chat'||restriction==='inspect'&&r.topic.access==='project')r.topic.access=restriction
-        }
-        break
-      }
-      case 'endTopic':check(!pending(r)&&r.topic&&r.topic.id===b.topicId,'请先停止当前讨论');r.topic=null;break
-      case 'add':addMember(r,b);break
-      case 'member':{
-        if(pending(r))check(b.patch.removed||Object.keys(b.patch).every(k=>k==='muted'),'请先停止讨论再修改成员')
-        if(b.patch.reset){
-          const m=member(r,b.id)
-          check(!s.opening&&!s.live.has(m.id)&&!native.busy?.(m.sessionId),'成员会话正在打开、运行或排队，请结束后再重置')
-        }
-        updateMember(r,b)
-        if(pending(r)&&(b.patch.removed||b.patch.muted)){
-          r.run.readyBy=[]
-          if(s.idleToken){s.idleToken=null;r.run.reason='成员状态已变，请核对后继续'}
-        }
-        if(b.patch.removed)s.live.get(b.id)?.controller.abort()
-        break
-      }
-      case 'grant':{const m=member(r,b.id);m.grants.push(...ranges(b.ranges,r.messages.length));m.cursor=0;break}
-      case 'settings':if(b.patch.archived)check(!pending(r),'请先停止讨论');settings(r,b.patch);break
-      case 'send':{
-        const items=b.attachments??[]
-        check(Array.isArray(items)&&items.length<=8,'一次最多发送 8 个附件')
-        if(!items.length){begin(r,b);break}
-        check((b.channel??'public')==='public'&&!pending(r),'附件仅支持公开群消息')
-        const added=store.references(ws,items.map(item=>item.path))
-        for(const f of added){f.seq=r.messages.length+1;r.files.push(f)}
-        begin(r,{...b,fileIds:[...(b.fileIds||[]),...added.map(f=>f.id)]},new Set(added.map(f=>f.id)))
-        break
-      }
-      case 'control':control(s,b);break
-      case 'pin':shared(r,b.seq);r.pins=r.pins.includes(b.seq)?r.pins.filter(n=>n!==b.seq):[...r.pins,b.seq];break
-      case 'share':{const x=message(r,b.seq);check(x.channel!=='public','已经公开');broadcast(r,x.text,{author:'user',name:'你'});break}
-      case 'shareReference':{
-        const [f]=store.references(ws,[b.path])
-        f.seq=broadcast(r,`共享文件：${f.name}`,{name:'你',author:'user',fileIds:[f.id]}).seq
-        r.files.push(f);break
-      }
-      case 'adopt':{const v=r.revisions.find(v=>v.id===b.id);check(v,'版本不存在');r.adopted=v.id;broadcast(r,`已采纳 #${v.seq} 的候选方案`);break}
-      case 'wait':{
-        const w=wait(r,b.id,b.target,b.label,b.repeat)
-        const x=r.outcomes.findLast(x=>x.author===w.target&&x.epoch===member(r,w.target).epoch&&x.label===w.label&&visible(member(r,w.memberId),r.messages[x.seq-1]))
-        if(x&&!pending(r)){begin(r,{text:`检查已提交的「${w.label}」`,targets:[w.memberId]});wake(r,w,x)}
-        break
-      }
-      case 'cancelWait':{const w=r.waits.find(w=>w.id===b.id);check(w,'等待不存在');w.status='cancelled';break}
-      case 'invite':{
-        const i=r.invites.find(x=>x.id===b.id&&x.status==='pending');check(i&&pending(r)&&i.runId===r.run.id,'邀请已失效')
-        if(b.accept)accept(r,i);else i.status='rejected'
-        if(r.run.reason==='请处理成员邀请'){r.run.status='running';r.run.reason=''}break
-      }
-      default:throw Error('未知操作')
+        if(intent.kind==='collect'&&!r.collecting)r.collecting={tokens:intent.tokens,access:'project'}
+        if(r.collecting){const cap=fileMode(b.text,r);if(cap==='chat'||cap==='inspect'&&r.collecting.access==='project')r.collecting.access=cap}
+        b={...b,action:'opinion'}
+      }else if(intent.kind==='start')b=collected(r,b)
     }
+    const handler=Object.hasOwn(mutateHandlers,b.action)?mutateHandlers[b.action]:null
+    check(handler,'未知操作')
+    handler(s,r,ws,b)
   }
   function privateTool({sessionId,callId,humanText,humanTurn,action,args={}}){
     check(!closed,'插件已停用')
-    const match=/^relay-dm-([a-f0-9-]{36})-([a-f0-9-]{36})-(\d+)-(?:main|side2?)$/.exec(sessionId||'')
-    check(match,'此会话不是 Relay Room 成员私聊')
-    const [,roomId,memberId,generation]=match
-    const ws=rooms.has(roomId)?{id:rooms.get(roomId).r.workspaceId}:store.list().find(w=>w.enabled&&w.rooms.some(x=>x.id===roomId&&x.anchorId===`relay-room-nav-${roomId}`))
+    const parsed=parseDmId(sessionId)
+    check(parsed,'此会话不是 Relay Room 成员私聊')
+    const {roomId,memberId,generation}=parsed
+    const expectedAnchor=makeAnchorId(roomId)
+    const ws=rooms.has(roomId)?{id:rooms.get(roomId).r.workspaceId}:store.list().find(w=>w.enabled&&w.rooms.some(x=>x.id===roomId&&x.anchorId===expectedAnchor))
     check(ws,'群聊未开启或已解散')
     const s=open(ws.id,roomId),r=s.r,from=member(r,memberId)
-    check(!r.dissolved&&!r.dissolving&&!r.archived&&r.anchorId===`relay-room-nav-${roomId}`,'群聊已归档或无法使用')
-    check(from.generation===Number(generation)&&from.sessionId===sessionId,'此会话已不再绑定当前成员')
+    check(!r.dissolved&&!r.dissolving&&!r.archived&&r.anchorId===expectedAnchor,'群聊已归档或无法使用')
+    check(from.generation===generation&&from.sessionId===sessionId,'此会话已不再绑定当前成员')
     if(action==='rosterContext')return rosterPrompt(r,from)+(r.settings.privateLookup!==false?' '+lookupHint:' 私聊查阅群资料已关闭。')
     const boundary=pending(r)&&r.run.channel==='public'&&r.run.participants.includes(from.id)?r.run:null
     const can=readable(r,from,boundary)
@@ -894,7 +1027,7 @@ export function createEngine(store,native,ensure){
     check(from.canInvite&&to.allowInvites,'成员邀请权限未开启')
     check(explicitRelayIntent(humanText,to.handle),'只有本轮用户明确要求转达给该成员时才能发送群内消息')
     const text=str(args.text,3000)
-    check(!/^@[\p{L}\p{N}_-]+(?:$|[\s,，:：])/u.test(text),'内容不要以 @成员 开头，接收对象由 target 指定')
+    check(speech(r,text).kind==='talk'&&!speech(r,text).directed,'请只提供公开正文，接收对象由 target 指定')
     const turn=number(humanTurn,1,Number.MAX_SAFE_INTEGER),op=`dm:${from.id}:${from.generation}:${turn}`
     str(callId,128)
     if(r.ops.includes(op))return {status:'该转达请求已处理，不会重复发送。'}
@@ -915,127 +1048,302 @@ export function createEngine(store,native,ensure){
       Object.assign(r,before);throw err
     }
   }
-  async function rpc(b){
-    check(!closed,'插件已停用')
-    const ws=b.workspaceId
-    if(b.action==='activeRooms')return [...rooms.values()].filter(s=>s.live.size&&s.r.anchorId&&!s.r.dissolved).map(s=>s.r.anchorId)
-    if(b.action==='chatWidth')return store.chatWidth(b.width)
-    if(b.action==='catalog')return {workspaces:store.list()}
-    if(b.action==='list')return {workspaces:store.list(),models:await native.models()}
-    if(b.action==='enable'){
+  const globalActions={
+    activeRooms(){
+      return [...rooms.values()].filter(s=>s.r.anchorId&&!s.r.dissolved&&!s.r.archived&&s.live.size).map(s=>s.r.anchorId)
+    },
+    roomIndex(){
+      const linked=[...rooms.values()].filter(s=>s.r.anchorId&&!s.r.dissolved&&!s.r.archived)
+      const active=linked.filter(s=>s.live.size).map(s=>s.r.anchorId)
+      const listed=store.list?.()||[]
+      const stamp=listed.map(w=>`${w.id}:${w.enabled?1:0}:${(w.rooms||[]).map(x=>`${x.id}=${x.name}@${x.archived?1:0}`).join(',')}`).join('|')+`#r${releasedSet.size}`
+      return {active,anchors:linked.map(s=>s.r.anchorId),stamp}
+    },
+    async importCandidates(b,ws){
+      const rows=await native.importCandidates?.()||[]
+      return rows.map(item=>({...item,sameWorkspace:Boolean(ws&&item.workspaceId===ws)}))
+    },
+    chatWidth(b){return store.chatWidth(b.width)},
+    templates(){return store.templates?.({mode:'list'})??[]},
+    saveTemplate(b){check(typeof store.templates==='function','当前环境不支持模板管理');return store.templates({mode:'save',template:b.template})},
+    deleteTemplate(b){check(typeof store.templates==='function','当前环境不支持模板管理');return store.templates({mode:'delete',id:b.id})},
+    resetTemplates(){check(typeof store.templates==='function','当前环境不支持模板管理');return store.templates({mode:'reset'})},
+    catalog(){return {workspaces:store.list(),releasedSessions:[...releasedSet]}},
+    async list(){
+      const workspaces=store.list()
+      if(typeof native.workspaceSessionIds==='function'){
+        for(const w of workspaces)w.sessionIds=native.workspaceSessionIds(w.id)
+      }
+      return {workspaces,models:await native.models(),releasedSessions:[...releasedSet]}
+    },
+    enable(b,ws){
       check(typeof b.enabled==='boolean','无效开关')
       for(const s of rooms.values())if(s.r.workspaceId===ws)check(!pending(s.r)&&!s.live.size&&!s.cleaning&&!s.opening,'请先结束工作区内的操作')
       store.enable(ws,b.enabled);for(const [id,s] of rooms)if(s.r.workspaceId===ws)rooms.delete(id);return true
-    }
-    if(b.action==='create'){
+    },
+    async create(b,ws){
       if(b.opId)for(const s of rooms.values())if(s.r.workspaceId===ws&&s.r.ops.includes(b.opId))return view(s)
-      const r=createRoom(ws,b);if(b.opId)r.ops.push(str(b.opId,128));store.save(ws,r);const s=slot(r);await link(s);return view(s)
+      const specs=Array.isArray(b.members)?b.members:[]
+      const imports=[],prepared=[]
+      for(let i=0;i<specs.length;i++){
+        const item=specs[i]||{}
+        if(item.sourceSessionId){
+          check(typeof native.forkMemberSession==='function','当前环境不支持导入对话分支')
+          const info=native.inspectImportSource?await native.inspectImportSource(item.sourceSessionId):null
+          imports.push({index:i,sourceSessionId:item.sourceSessionId})
+          prepared.push({...item,provider:item.provider||info?.model?.provider||'',model:item.model||info?.model?.model||'',effort:item.effort??info?.model?.effort??''})
+        }else prepared.push(item)
+      }
+      const r=createRoom(ws,{...b,members:prepared});if(b.opId)r.ops.push(str(b.opId,128));store.save(ws,r);const s=slot(r);await link(s)
+      if(imports.length){
+        check(r.anchorId&&!r.linkError,r.linkError||'群聊入口绑定失败，未能导入分支')
+        s.opening=(s.opening||0)+1
+        try{
+          for(const {index,sourceSessionId} of imports){
+            const m=r.members[index]
+            const forked=await native.forkMemberSession({sourceSessionId,sessionId:m.sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{...m},title:`私聊 · ${m.name} ｜ ${r.name}`})
+            m.fresh=false;m.provider=forked.provider;m.model=forked.model;m.effort=forked.effort||''
+            m.importedFrom={sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}
+          }
+          save(s)
+        }finally{s.opening--}
+      }
+      return view(s)
+    },
+    async memberHistory(b){return handleMemberSessionRead(b)},
+    async memberImage(b){return handleMemberSessionRead(b)},
+  }
+  async function handleMemberSessionRead(b){
+    const parsed=parseDmId(b.sessionId)
+    check(parsed,'无效私聊')
+    const {roomId,memberId,generation}=parsed
+    const expectedAnchor=makeAnchorId(roomId)
+    const w=store.list().find(w=>w.enabled&&w.rooms.some(x=>x.id===roomId&&x.anchorId===expectedAnchor))
+    check(w,'群聊未开启或已解散')
+    const s=open(w.id,roomId),r=s.r,m=member(r,memberId,true)
+    if(b.action==='memberHistory'&&b.includeStatus===true&&!r.dissolved&&!r.dissolving&&generation<m.generation)
+      return {historical:true,generation,current:m.generation,rows:[],legacy:false}
+    check(!m.removed,'成员已退出')
+    check(!r.dissolved&&!r.dissolving&&m.generation===generation,'该私聊已不再绑定当前成员')
+    if(b.action==='memberImage'){
+      check(m.sessionId===b.sessionId,'成员会话不匹配')
+      const text=await native.memberReply(m.sessionId,number(b.seq,0,Number.MAX_SAFE_INTEGER))
+      check(!closed&&!m.removed&&!r.dissolved&&!r.dissolving&&m.sessionId===b.sessionId,'成员会话已失效')
+      return store.generatedImage(text,b.offset)
     }
-    if(b.action==='memberHistory'||b.action==='memberImage'){
-      const match=/^relay-dm-([a-f0-9-]{36})-([a-f0-9-]{36})-(\d+)-(?:main|side2?)$/.exec(b.sessionId)
-      check(match,'无效私聊')
-      const w=store.list().find(w=>w.enabled&&w.rooms.some(x=>x.id===match[1]&&x.anchorId==='relay-room-nav-'+match[1]))
-      check(w,'群聊未开启或已解散')
-      const s=open(w.id,match[1]),r=s.r,m=member(r,match[2],true)
-      if(b.action==='memberHistory'&&b.includeStatus===true&&!r.dissolved&&!r.dissolving&&Number(match[3])<m.generation)
-        return {historical:true,generation:Number(match[3]),current:m.generation,rows:[],legacy:false}
-      check(!m.removed,'成员已退出')
-      check(!r.dissolved&&!r.dissolving&&m.generation===Number(match[3]),'该私聊已不再绑定当前成员')
-      if(b.action==='memberImage'){
-        check(m.sessionId===b.sessionId,'成员会话不匹配')
-        const text=await native.memberReply(m.sessionId,number(b.seq,0,Number.MAX_SAFE_INTEGER))
-        check(!closed&&!m.removed&&!r.dissolved&&!r.dissolving&&m.sessionId===b.sessionId,'成员会话已失效')
-        return store.generatedImage(text,b.offset)
-      }
-      const etag=`${r.rev}:${s.version}`
-      if(b.since===etag&&!b.before)return null
-      if(!m.legacyThrough)return {etag,rows:[],legacy:false}
-      const runs=new Set(),asks=new Map()
-      if(r.run?.channel==='public'&&r.run.participants.includes(m.id))runs.add(r.run.id)
-      for(const x of r.messages)if(x.runId&&x.author===m.id&&visible(m,x))runs.add(x.runId)
-      // Legacy invitations predate membership epochs; never carry them into a rejoin.
-      for(const i of r.invites)if(i.to===m.id&&(i.epoch??1)===m.epoch&&i.action==='invite'&&i.status==='accepted'&&visible(m,r.messages[i.seq-1])){
-        runs.add(i.runId);const list=asks.get(i.seq)||[];list.push(i.question);asks.set(i.seq,list)
-      }
-      const rows=[]
-      for(const x of r.messages){
-        if(x.seq>m.legacyThrough||!visible(m,x)||!runs.has(x.runId)||x.seq>=(b.before??Infinity))continue
-        if(x.author!=='user'&&x.author!==m.id&&!asks.has(x.seq))continue
-        rows.push({seq:x.seq,at:x.at,name:x.name,text:x.text,mine:x.author==='user',requests:asks.get(x.seq),
-          files:(x.fileIds||[]).map(id=>r.files.find(f=>f.id===id&&visible(m,r.messages[f.seq-1]))?.name).filter(Boolean)})
-      }
-      return {etag,name:m.name,room:r.name,rows:rows.slice(-50),more:rows.length>50,legacy:true}
+    const etag=`${r.rev}:${s.version}`
+    if(b.since===etag&&!b.before)return null
+    if(!m.legacyThrough)return {etag,name:m.name,room:r.name,anchorId:r.anchorId,rows:[],legacy:false}
+    const runs=new Set(),asks=new Map()
+    if(r.run?.channel==='public'&&r.run.participants.includes(m.id))runs.add(r.run.id)
+    for(const x of r.messages)if(x.runId&&x.author===m.id&&visible(m,x))runs.add(x.runId)
+    // Legacy invitations predate membership epochs; never carry them into a rejoin.
+    for(const i of r.invites)if(i.to===m.id&&(i.epoch??1)===m.epoch&&i.action==='invite'&&i.status==='accepted'&&visible(m,r.messages[i.seq-1])){
+      runs.add(i.runId);const list=asks.get(i.seq)||[];list.push(i.question);asks.set(i.seq,list)
     }
-    const s=open(ws,b.roomId),r=s.r
-    check(!r.dissolved,'此群已解散')
-    if(b.action==='dissolvePreview'||b.action==='dissolveStart'||b.action==='dissolveFinish'){
-      check(!s.cleaning&&!pending(r)&&!s.live.size&&!s.driving&&!s.opening,'请先结束讨论及正在打开的会话')
-      s.cleaning=true
-      try{
-        const ids=await native.ownedSessions(r,store.cwd(ws))
-        if(b.action==='dissolvePreview')return {ids,rev:r.rev}
-        check(b.rev===r.rev&&!closed,'群聊已变化，请重新确认')
-        if(b.action==='dissolveStart'){
-          check(b.confirmed===true&&JSON.stringify(ids)===JSON.stringify(b.ids),'删除范围变化，请重新确认')
-          r.dissolving=true;save(s);return {rev:r.rev}
+    const rows=[]
+    for(const x of r.messages){
+      if(x.seq>m.legacyThrough||!visible(m,x)||!runs.has(x.runId)||x.seq>=(b.before??Infinity))continue
+      if(x.author!=='user'&&x.author!==m.id&&!asks.has(x.seq))continue
+      rows.push({seq:x.seq,at:x.at,name:x.name,text:x.text,mine:x.author==='user',requests:asks.get(x.seq),
+        files:(x.fileIds||[]).map(id=>r.files.find(f=>f.id===id&&visible(m,r.messages[f.seq-1]))?.name).filter(Boolean)})
+    }
+    return {etag,name:m.name,room:r.name,anchorId:r.anchorId,rows:rows.slice(-50),more:rows.length>50,legacy:true}
+  }
+  async function handleDissolve(s,r,ws,b){
+    check(!s.cleaning&&!pending(r)&&!s.live.size&&!s.driving&&!s.opening,'请先结束讨论及正在打开的会话')
+    s.cleaning=true
+    try{
+      const ids=await native.ownedSessions(r,store.cwd(ws),releasedSet)
+      const anchor=makeAnchorId(r.id)
+      const memberIds=ids.filter(id=>id!==anchor)
+      if(b.action==='dissolvePreview')return {ids,anchorId:anchor,memberIds,rev:r.rev}
+      check(b.rev===r.rev&&!closed,'群聊已变化，请重新确认')
+      if(b.action==='dissolveStart'){
+        const mode=b.mode??'delete'
+        check(['delete','show','archive'].includes(mode),'无效的成员私聊处理方式')
+        const expected=mode==='delete'?ids:ids.filter(id=>id===anchor)
+        check(b.confirmed===true&&JSON.stringify(expected)===JSON.stringify(b.ids),'删除范围变化，请重新确认')
+        if(mode!=='delete'&&memberIds.length){
+          const titles={}
+          for(const m of r.members){
+            if(m.sessionId&&memberIds.includes(m.sessionId))titles[m.sessionId]=`${m.name}（原「${r.name}」成员）`
+          }
+          const released=await native.releaseSessions?.({workspaceId:ws,cwd:store.cwd(ws),sessionIds:memberIds,titles})??memberIds
+          addReleased(released)
         }
-        check(r.dissolving&&!ids.length,'仍有群会话未删除，请重新进入管理继续解散')
-        const retained={...r,dissolved:true,dissolving:false,archived:true,members:[],messages:r.messages.filter(x=>x.channel==='public'),waits:[],invites:[],run:null}
-        store.save(ws,retained);Object.assign(r,retained);return {dissolved:true}
-      }finally{s.cleaning=false}
-    }
-    if(b.action==='get')return view(s,b.since)
-    check(!s.cleaning&&!r.dissolving,'正在解散，请从群管理继续完成清理')
-    if(b.action==='preview'){
+        r.dissolveMode=mode
+        r.dissolving=true;save(s);return {rev:r.rev,releasedSessions:[...releasedSet]}
+      }
+      check(r.dissolving&&!ids.length,'仍有群会话未删除，请重新进入管理继续解散')
+      const retained={...r,dissolved:true,dissolving:false,archived:true,members:[],deletedSessions:[],messages:r.messages.filter(x=>x.channel==='public'),waits:[],invites:[],run:null}
+      store.save(ws,retained);Object.assign(r,retained);return {dissolved:true,releasedSessions:[...releasedSet]}
+    }finally{s.cleaning=false}
+  }
+  const roomReadActions={
+    async recognize(s,r,ws,b){
+      check(b.rev===r.rev&&!r.archived&&!pending(r)&&!s.recognizing,'群聊已变化或正在识别')
+      const base=plan(r,{...b,action:'send',channel:'public',previewOnly:true})
+      const {smart,risk}=coverage(r,b,base)
+      check(smart,'无需智能识别')
+      const fallback=reason=>risk?{clarify:true,reason:`${reason}；${risk}`}:{fallback:true,reason,mode:base.mode,ids:base.ids,access:base.access}
+      const key=JSON.stringify([r.settings.routerModel,r.settings.routerEffort])
+      if(s.health?.key!==key)s.health={key,failures:0,until:0}
+      if(s.health.until>Date.now())return fallback('识别模型冷却中，稍后自动重试')
+      const controller=s.recognizing=new AbortController()
+      let timer
+      try{
+        const timeout=new Promise(resolve=>{timer=setTimeout(()=>{resolve({fallback:true,reason:'识别超时'});controller.abort()},12000)})
+        const proposal=await Promise.race([infer(native,r,b,base,controller.signal).catch(e=>({fallback:true,reason:e instanceof SyntaxError?'识别结果格式无效':'识别模型不可用'})),timeout])
+        check(!closed&&s.r.rev===b.rev&&rooms.get(r.id)===s&&!r.dissolving&&!r.dissolved,'群聊已变化，请核对后重新发送')
+        if(proposal.fallback){
+          if(++s.health.failures>=2)s.health.until=Date.now()+30000
+          return fallback(proposal.reason)
+        }
+        s.health.failures=0;s.health.until=0
+        if(proposal.clarify)return {clarify:true,reason:risk||'识别计划不明确或超出允许范围'}
+        plan(r,{...b,action:'send',previewOnly:true,[approved]:proposal})
+        const ticket=uuid()
+        s.proposal={ticket,key:intentKey(b),until:Date.now()+120000,proposal}
+        return {...proposal,ticket}
+      }finally{clearTimeout(timer);s.recognizing=null}
+    },
+    preview(s,r,ws,b){
       check(b.rev===r.rev,'群聊已更新，请刷新后重试')
-      const {mode,ids,access,carry,text}=plan(r,{...b,action:'send',channel:'public',previewOnly:true})
-      return {mode,ids,access,carry,messageLimit:fileMode(text,r)}
-    }
-    if(b.action==='pastSessions'){
+      const intent=speech(r,b.text)
+      if(b.intentOnly||!['start','talk'].includes(intent.kind))return {kind:intent.kind,memberId:intent.id}
+      const base=plan(r,{...(intent.kind==='start'?collected(r,b):b),action:'send',channel:'public',previewOnly:true})
+      const {mode,ids,access,carry,text,finalId,rounds}=base
+      const {smart,risk}=coverage(r,b,base)
+      check(!risk||smart,`${risk}，请明确成员或手动选择交流方式`)
+      return {mode,ids,access,carry,finalId,smart:!!smart,risk,rounds:rounds?Math.min(rounds,r.settings.rounds||Infinity):0,messageLimit:fileMode(text,r)}
+    },
+    async pastSessions(s,r,ws,b){
       const m=member(r,b.id,true),generation=m.generation
-      if(generation<=1)return []
-      const rows=await native.pastSessions({workspaceId:ws,cwd:store.cwd(ws),roomId:r.id,memberId:m.id,generation})
+      if(!m.removed&&generation<=1)return []
+      const rows=await native.pastSessions({workspaceId:ws,cwd:store.cwd(ws),roomId:r.id,memberId:m.id,generation,includeCurrent:!!m.removed})
       check(!closed&&rooms.get(r.id)===s&&!r.dissolving&&!r.dissolved&&generation===m.generation,'群聊或成员会话已变化，请刷新')
       const byId=new Map((m.pastSessions||[]).map(x=>[x.id,{...x,status:'missing'}]))
-      for(const row of rows)byId.set(row.id,{...byId.get(row.id),...row})
+      for(const row of rows)byId.set(row.id,{...(row.generation===m.generation?{name:m.name,model:m.model}:{}),...byId.get(row.id),...row})
       return [...byId.values()].sort((a,b)=>b.generation-a.generation)
-    }
-    if(b.action==='privateSession'){
+    },
+    async privateSession(s,r,ws,b){
       const m=member(r,b.id)
-      check(!r.archived && r.anchorId===`relay-room-nav-${r.id}`,'群聊已归档或尚未绑定')
+      check(!r.archived && r.anchorId===makeAnchorId(r.id),'群聊已归档或尚未绑定')
       return {sessionId:await bind(s,m)}
-    }
-    if(b.action==='link'){await link(s);return view(s)}
-    if(b.action==='heartbeat'){s.beat=Date.now();return true}
-    if(b.action==='verifyOutput'){
+    },
+    async link(s){await link(s);return view(s)},
+    heartbeat(s){s.beat=Date.now();return true},
+    async verifyOutput(s,r,ws,b){
       const row=shared(r,b.seq)
       check(row.output&&(b.index==null||Number.isSafeInteger(b.index))&&await native.verifyOutput(row.output,row.turn,b.index),'原生记录已变化或不可用，请回到成员会话核对')
       return true
-    }
-    if(b.action==='generatedImage'){
+    },
+    generatedImage(s,r,ws,b){
       const row=shared(r,b.seq)
-      check(r.members.some(m=>m.id===row.author)&&row.turn!=null,'仅预览成员已发布的图片')
+      check(row.author!=='user'&&row.author!=='system'&&row.turn!=null,'仅预览成员已发布的图片')
       return store.generatedImage(row.text,b.offset)
-    }
-    if(b.action==='resolveReferences'){
+    },
+    resolveReferences(s,r,ws,b){
       check(Array.isArray(b.items)&&b.items.length<=8,'一次最多选择 8 个文件')
       return store.references(ws,b.items.map(x=>x.name),true,b.items).map(f=>f.path)
-    }
-    if(b.action==='referencePath'){
+    },
+    referencePath(s,r,ws,b){
       const f=r.files.find(x=>x.id===b.id&&x.kind==='reference');check(f,'文件引用不可用')
       const [current]=store.references(ws,[f.path]);return path.join(store.cwd(ws),current.path)
-    }
-    if(b.action==='download'){const f=r.files.find(x=>x.id===b.id);check(f,'文件不存在');return {name:f.name,base64:store.getFile(ws,r.id,f).toString('base64')}}
-    if(b.action==='export'){
+    },
+    download(s,r,ws,b){const f=r.files.find(x=>x.id===b.id);check(f,'文件不存在');return {name:f.name,base64:store.getFile(ws,r.id,f).toString('base64')}},
+    export(s,r,ws){
       const content=r.messages.filter(x=>x.channel==='public').map(x=>`### #${x.seq} ${x.name} · ${new Date(x.at).toISOString()}\n\n${x.text}`).join('\n\n')
       return {path:store.exportFile(ws,r.id,`chat-${Date.now()}.md`,content)}
+    },
+  }
+  async function rpc(b){
+    check(!closed,'插件已停用')
+    const ws=b.workspaceId
+    if(Object.hasOwn(globalActions,b.action))return globalActions[b.action](b,ws)
+    const s=open(ws,b.roomId),r=s.r
+    check(!r.dissolved,'此群已解散')
+    if(b.action==='memberSessions'){
+      const m=member(r,b.id,true)
+      const ids=await native.memberOwnedSessions?.({roomId:r.id,memberId:m.id,generation:m.generation,cwd:store.cwd(ws),exclude:releasedSet})??[]
+      return {ids,rev:r.rev,busy:ids.some(id=>native.busy?.(id))}
     }
+    if(b.action==='dissolvePreview'||b.action==='dissolveStart'||b.action==='dissolveFinish')return handleDissolve(s,r,ws,b)
+    if(b.action==='get')return view(s,b.since)
+    check(!s.cleaning&&!r.dissolving,'正在解散，请从群管理继续完成清理')
+    if(Object.hasOwn(roomReadActions,b.action))return roomReadActions[b.action](s,r,ws,b)
+    check(b.action==='quickImport'||Object.hasOwn(mutateHandlers,b.action),'未知操作，请重载插件或刷新页面后重试')
     const op=str(b.opId,128)
+    if(b.action==='quickImport'){
+      if(r.ops.includes(op)){
+        const found=r.members.find(x=>!x.removed&&x.importedFrom?.opId===op)||r.members.findLast(x=>!x.removed&&x.importedFrom?.sessionId===b.sourceSessionId)
+        return {room:view(s),member:found?{id:found.id,name:found.name,provider:found.provider,model:found.model,effort:found.effort||''}:null}
+      }
+      check(!r.archived&&r.anchorId===makeAnchorId(r.id),'群聊已归档或尚未绑定')
+      check(typeof native.forkMemberSession==='function','当前环境不支持导入对话分支')
+      const sourceSessionId=str(b.sourceSessionId,128)
+      const info=native.inspectImportSource?await native.inspectImportSource(sourceSessionId):null
+      const id=uuid(),sessionId=makeDmId(r.id,id,1)
+      const initialName=uniqueMemberName(r,b.name||info?.title||info?.model?.model||'分支成员')
+      s.opening=(s.opening||0)+1
+      try{
+        const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{name:initialName,provider:b.provider||info?.model?.provider||'',model:b.model||info?.model?.model||'',effort:b.effort??info?.model?.effort??''},title:`私聊 · ${initialName} ｜ ${r.name}`})
+        check(!closed&&rooms.get(r.id)===s&&!r.archived&&!r.dissolving&&!r.dissolved,'群聊状态已变化，请重试')
+        if(r.ops.includes(op)){
+          const found=r.members.find(x=>!x.removed&&x.importedFrom?.opId===op)||r.members.findLast(x=>!x.removed&&x.importedFrom?.sessionId===sourceSessionId)
+          return {room:view(s),member:found?{id:found.id,name:found.name,provider:found.provider,model:found.model,effort:found.effort||''}:null}
+        }
+        const finalName=uniqueMemberName(r,initialName)
+        const added=addMember(r,{id,member:{name:finalName,provider:forked.provider,model:forked.model,effort:forked.effort||''},history:'none',shareGoal:true,shareGoalHistory:false,imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||'',opId:op}})
+        r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
+        return {room:view(s),member:{id:added.id,name:added.name,provider:added.provider,model:added.model,effort:added.effort||''}}
+      }finally{s.opening--}
+    }
     if(r.ops.includes(op))return view(s)
+    if(b.action==='add'&&b.sourceSessionId){
+      check(b.rev===r.rev,'群聊已更新，请刷新后重试')
+      check(!r.archived&&r.anchorId===makeAnchorId(r.id)&&!b.restoreId,'群聊已归档、未绑定或不支持与重新加入同时导入分支')
+      check(typeof native.forkMemberSession==='function','当前环境不支持导入对话分支')
+      const sourceSessionId=str(b.sourceSessionId,128)
+      const id=uuid(),sessionId=makeDmId(r.id,id,1)
+      const draftMember={...(b.member||{}),provider:b.member?.provider||'',model:b.member?.model||''}
+      addMember(structuredClone(r),{...b,id,member:draftMember})
+      s.opening=(s.opening||0)+1
+      try{
+        const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:draftMember,title:`私聊 · ${str(draftMember.name,32)} ｜ ${r.name}`})
+        check(!closed&&rooms.get(r.id)===s&&!r.archived&&!r.dissolving&&!r.dissolved&&b.rev===r.rev,'群聊状态已变化，请刷新后重试')
+        addMember(r,{...b,id,member:{...draftMember,provider:forked.provider,model:forked.model,effort:forked.effort||''},imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}})
+        r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
+        return view(s)
+      }finally{s.opening--}
+    }
+    if(b.ticket){
+      const p=s.proposal
+      check(b.action==='send'&&p&&p.ticket===b.ticket&&p.key===intentKey(b)&&p.until>Date.now()&&b.rev===r.rev,'识别计划已过期或内容已更改，请重新发送')
+      const proposal=b.order?{...p.proposal,stages:reorder(p.proposal.stages,b.order)}:p.proposal
+      b={...b,[approved]:proposal};s.proposal=null
+    }
     check(b.rev===r.rev || (b.action==='control'&&['stop','respond','opinion','supplement'].includes(b.command)&&b.runId&&b.runId===r.run?.id),'群聊已更新，请刷新后重试')
+    let deleteTarget=null,deleteSessionIds=[]
+    if(b.action==='deleteMember'){
+      const m=member(r,b.id,true)
+      check(m.removed,'仅可删除已移出的历史成员')
+      const mode=b.sessionAction??'none'
+      check(['none','delete','show','archive'].includes(mode),'无效的私聊处理方式')
+      deleteSessionIds=await native.memberOwnedSessions?.({roomId:r.id,memberId:m.id,generation:m.generation,cwd:store.cwd(ws),exclude:releasedSet})??[]
+      check(!closed&&rooms.get(r.id)===s&&!r.dissolving&&!r.dissolved&&b.rev===r.rev,'群聊已更新，请刷新后重试')
+      if(mode==='none')check(!deleteSessionIds.length,'该历史成员仍有未处理的私聊会话，请刷新后重试')
+      if(mode==='delete')check(!deleteSessionIds.some(id=>native.busy?.(id)),'该成员私聊正在运行或排队中，请先停止后再删除')
+      deleteTarget={id:m.id,name:m.name,sessionId:m.sessionId,mode}
+    }
     const before=structuredClone(r)
     try{
-        mutate(s,b);r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
+        mutate(s,b)
+        if(deleteTarget?.mode==='delete'&&deleteSessionIds.length){
+          r.deletedSessions=[...new Set([...(r.deletedSessions||[]),...deleteSessionIds])]
+        }
+        r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
         if(b.action==='control'&&['resume','implement','pause'].includes(b.command))s.idleToken=null
     }catch(e){
       // Preserve references held by in-flight turns while rolling back rejected edits.
@@ -1045,9 +1353,147 @@ export function createEngine(store,native,ensure){
       Object.assign(r,before);throw e
     }
     if(r.name!==before.name)await link(s)
-    s.beat=Date.now();s.wake?.();schedule(s);return view(s)
+    if(b.action==='settings'&&b.patch?.archived!==undefined&&r.anchorId===makeAnchorId(r.id)){
+      await native.setSessionArchived?.(r.anchorId,!!r.archived)
+    }
+    let handledSessions=[]
+    if(b.action==='member'&&b.patch?.removed&&['show','archive'].includes(b.patch.sessionAction)){
+      const m=member(r,b.id,true)
+      const ids=await native.memberOwnedSessions?.({roomId:r.id,memberId:m.id,generation:m.generation,cwd:store.cwd(ws),exclude:releasedSet})??[]
+      if(ids.length){
+        const titles={[m.sessionId]:`${m.name}（原「${r.name}」成员）`}
+        const released=await native.releaseSessions?.({workspaceId:ws,cwd:store.cwd(ws),sessionIds:ids,titles})??ids
+        addReleased(released)
+        handledSessions=released
+        m.sessionReleased=true;save(s)
+      }
+    }else if(b.action==='member'&&b.patch?.removed&&b.patch.sessionAction==='delete'){
+      const m=member(r,b.id,true)
+      m.sessionReleased=true;save(s)
+    }else if(deleteTarget&&['show','archive'].includes(deleteTarget.mode)&&deleteSessionIds.length){
+      const titles={[deleteTarget.sessionId]:`${deleteTarget.name}（原「${r.name}」成员）`}
+      const released=await native.releaseSessions?.({workspaceId:ws,cwd:store.cwd(ws),sessionIds:deleteSessionIds,titles})??deleteSessionIds
+      addReleased(released)
+      handledSessions=released
+    }
+    s.beat=Date.now();s.wake?.();schedule(s);return handledSessions.length?{...view(s),releasedSessions:[...releasedSet],handledSessions}:view(s)
   }
-  async function dispose(){closed=true;for(const s of rooms.values())if(pending(s.r)){stop(s);try{save(s)}catch{}}
+  async function dispose(){closed=true;for(const s of rooms.values())s.recognizing?.abort();for(const s of rooms.values())if(pending(s.r)){stop(s);try{save(s)}catch{}}
     await Promise.allSettled([...jobs]);await native.dispose();store.dispose()}
-  return {rpc,privateTool,dispose}
+  const proposals=new Map()
+  async function launch({workspaceId,sessionId,text,turn,validate,input={}}){
+    validate()
+    const catalog=await native.models()
+    validate()
+    const ws=store.list().find(w=>w.id===workspaceId)
+    check(ws&&!ws.error,ws?.error||'工作区不可用')
+    const scope=workspaceId+':'+sessionId
+    const opId=str(`launch:${sessionId}:${number(turn,0,Number.MAX_SAFE_INTEGER)}`,128)
+    if(input.action==='catalog'){
+      check(/群|模型|成员|模板|relay room/iu.test(text),'请明确要求查询群聊、模板或模型')
+      return {models:catalog,templates:store.templates?.({mode:'list'})??[],rooms:!ws.enabled?[]:ws.rooms.map(({id,name})=>{
+        const r=rooms.get(id)?.r??store.load(workspaceId,id)
+        return {id,name,archived:r.archived,status:r.run?.status,members:r.members.filter(m=>!m.removed).map(({name,model,provider})=>({name,model,provider}))}
+      })}
+    }
+    let parsed,selectedMode
+    if(input.action){
+      const confirmed=input.action==='confirm'
+      if(confirmed){
+        const saved=proposals.get(scope)
+        check(saved&&saved.until>Date.now()&&text.trim()===saved.phrase&&turn>saved.turn,'需要本人在本会话回复有效确认短语')
+        proposals.delete(scope);input=saved.input
+      }
+      const {action,roomId}=input
+      check(['create','send','add','remove','results','pause','resume','stop'].includes(action),'无效群聊操作')
+      const r=action==='create'?null:ws.enabled&&ws.rooms.some(x=>x.id===roomId)&&open(workspaceId,roomId).r
+      check(action==='create'||r&&!r.dissolved&&!r.dissolving,'当前工作区未找到此群')
+      if(confirmed&&r)check(input.runId===r.run?.id&&input.roster===JSON.stringify(r.members.map(m=>[m.id,m.name,m.epoch,m.removed,m.muted])),'参与者或讨论已改变，请重新确认')
+      const members=(input.members||[]).map(({name,provider,model})=>{
+        check(catalog.some(x=>x.provider===provider&&x.model===model),'请从 catalog 选择实际可用模型')
+        return {name:str(name,32),provider,model}
+      })
+      const targets=(input.targets||[]).map(n=>resolve(r,str(n,32)).name)
+      if(action==='add')check(members.length===1,'一次添加一位成员')
+      if(action==='remove')check(targets.length===1,'一次移出一位成员')
+      if(action==='send'||action==='create'){
+        const topic=str(input.topic,16000)
+        const intent=speech(r||{members:[]},topic)
+        check(intent.kind==='talk'&&!intent.directed,'请将参与者放在名单中，主题仅包含公开正文')
+        selectedMode=input.mode||((r?targets:members).length===1?'once':'discuss')
+        check(['once','sequence','parallel','discuss','refine','collab'].includes(selectedMode),'请选择明确的交流方式')
+        if(r)check(targets.length,'请明确传入参与成员昵称')
+        else {parsed={name:str(input.name||topic.slice(0,32),80),members,topic};createRoom(workspaceId,parsed)}
+      }
+      if(!confirmed){
+        check(!/^(?:不要|别|如果|假设|举例)/u.test(text.trim()),'没有明确操作授权')
+        const phrase='确认群聊操作 '+uuid().slice(0,8)
+        for(const [k,v] of proposals)if(v.until<Date.now())proposals.delete(k)
+        proposals.set(scope,{phrase,turn,until:Date.now()+300000,input:{action,roomId,name:parsed?.name,members,targets,topic:input.topic,mode:selectedMode,runId:r?.run?.id,roster:r?JSON.stringify(r.members.map(m=>[m.id,m.name,m.epoch,m.removed,m.muted])):undefined}})
+        return {status:'尚未执行，请展示完整计划，5 分钟内本人回复确认短语',action,room:r?.name||parsed?.name,members,targets,publicText:input.topic,mode:selectedMode,phrase}
+      }
+      if(r){
+        if(action==='results')return {room:r.name,status:r.run?.status,publicReplies:r.messages.filter(m=>m.channel==='public'&&m.author!=='system'&&m.author!=='user'&&(!r.run||m.runId===r.run.id)).slice(-10).map(m=>({seq:m.seq,name:m.name,text:m.text.slice(0,2000)}))}
+        const op=action==='send'?{action,text:input.topic,targets,mode:selectedMode,toolPolicy:'chat'}:action==='add'?{action,member:members[0]}:action==='remove'?{action:'member',id:resolve(r,targets[0]).id,patch:{removed:true}}:{action:'control',command:action,runId:r.run?.id}
+        const result=await rpc({...op,workspaceId,roomId,rev:r.rev,opId})
+        return {action,roomId,name:r.name,status:result.run?.status,applied:true}
+      }
+    }else parsed=launchRequest(text,catalog)
+    if(parsed.needsTopic)return parsed
+    if(parsed.missing)return {status:'尚未建群，请用 catalog 核对配置，再用 create 提交拟选模型和主题供本人确认',unresolved:parsed.missing}
+    const {members,name,topic}=parsed
+    const draft=createRoom(workspaceId,{name,members})
+    const payload={action:'send',workspaceId,text:topic,targets:members.map(m=>m.name),mode:selectedMode||(members.length>1?'discuss':'once'),toolPolicy:'chat'}
+    plan(draft,payload)
+    if(!ws.enabled)await rpc({action:'enable',workspaceId,enabled:true})
+    validate()
+    const room=await rpc({action:'create',workspaceId,name,members,opId})
+    const result={roomId:room.id,sessionId:room.anchorId,name:room.name,members:room.members.map(({name,provider,model})=>({name,provider,model}))}
+    if(!room.anchorId||room.linkError)return {...result,status:'群已创建，入口绑定失败，未发起讨论',error:room.linkError}
+    if(room.messages.length||room.run)return {...result,status:'此轮已建群，不重复发送'}
+    try{
+      validate()
+      const sent=await rpc({...payload,roomId:room.id,rev:room.rev,opId:'first:'+room.id})
+      return {...result,status:'已发布主题并提交讨论，成员回复请在工作区群聊查看',runId:sent.run?.id,topic}
+    }catch(e){return {...result,status:'群已创建，首次发送未确认，请检查群聊，勿重复建群',error:e.message}}
+  }
+  async function templateTool({input={}}){
+    check(!closed,'插件已停用')
+    check(typeof store.templates==='function','当前环境不支持模板管理')
+    const action=input.action
+    check(['list','save','delete','reset'].includes(action),'无效模板操作，可选 list / save / delete / reset')
+    if(action==='list'){
+      const catalog=await native.models()
+      return {templates:store.templates({mode:'list'}),models:catalog}
+    }
+    if(action==='save'){
+      check(input.template&&typeof input.template==='object','请提供 template 对象')
+      const catalog=await native.models()
+      const members=(Array.isArray(input.template.members)?input.template.members:[]).map(m=>{
+        const provider=typeof m?.provider==='string'?m.provider.trim():''
+        const model=typeof m?.model==='string'?m.model.trim():''
+        const effort=typeof m?.effort==='string'?m.effort.trim():''
+        check(Boolean(provider)===Boolean(model),'提供方和模型须同时提供或同时留空')
+        if(model){
+          const found=catalog.find(x=>x.provider===provider&&x.model===model)
+          check(found,`模型 ${provider}/${model} 不可用，请先用 action=list 查看可用模型`)
+          if(effort)check(found.efforts?.includes(effort),`模型 ${model} 不支持推理强度 ${effort}`)
+        }
+        return {name:m?.name,provider,model,effort:model?effort:'',hint:m?.hint??''}
+      })
+      const templates=store.templates({mode:'save',template:{...input.template,members}})
+      const saved=input.template.id?templates.find(x=>x.id===input.template.id):templates[0]
+      return {saved,templates,status:'已保存群聊模板，可在 Relay Room「从模板 / 已有群建群」中直接使用或修改'}
+    }
+    if(action==='delete'){
+      const id=str(input.id,64)
+      const before=store.templates({mode:'list'})
+      check(before.some(x=>x.id===id),'未找到指定模板')
+      const templates=store.templates({mode:'delete',id})
+      return {deleted:id,templates,status:'已删除群聊模板'}
+    }
+    const templates=store.templates({mode:'reset'})
+    return {templates,status:'已恢复默认群聊模板'}
+  }
+  return {rpc,privateTool,launch,templateTool,isReleased,dispose}
 }

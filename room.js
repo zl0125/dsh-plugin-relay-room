@@ -1,4 +1,5 @@
 import { randomUUID as uuid } from 'node:crypto'
+import { dmId } from './protocol.js'
 
 export function check(ok, message) { if (!ok) throw Error(message) }
 export function str(value, max=500, optional=false) {
@@ -12,6 +13,7 @@ export function number(value, min, max) {
 const modes=['auto','once','sequence','parallel','discuss','refine','collab']
 export const syncLimits={min:256,max:256000,recent:1000}
 export const defaults = { defaultMode:'auto', defaultPolicy:'project', notice:'', description:'', subject:'', rounds:0, budget:0, minutes:15, background:true, syncTokens:16000, recent:20, syncMode:'delta',adaptive:true,reserve:8192, hidePrivateSessions:true,privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
+Object.assign(defaults,{routing:'hybrid',routerModel:'',routerEffort:'',routerHistory:false})
 export function createRoom(workspaceId,b) {
   const room={workspaceId,id:uuid(),name:str(b.name,80),rev:0,archived:false,settings:{...defaults},members:[],messages:[],files:[],pins:[],revisions:[],adopted:null,waits:[],outcomes:[],invites:[],run:null,ops:[],audit:[],createdAt:Date.now()}
   check(Array.isArray(b.members) && b.members.length,'至少选择一位成员')
@@ -53,14 +55,36 @@ export function ranges(input,limit) {
   })
   return ranges
 }
+export function uniqueMemberName(r,hint='') {
+  const cleaned=String(hint||'').replace(/[^\p{L}\p{N}_-]+/gu,'').slice(0,24)
+  const base=cleaned&&!/^(all|user|system)$/i.test(cleaned)?cleaned:'分支成员'
+  const taken=name=>r.members.some(x=>x.handle.toLowerCase()===name.toLowerCase())
+  if(!taken(base))return base
+  for(let i=2;i<1000;i++){
+    const suffix='_'+i,candidate=base.slice(0,32-suffix.length)+suffix
+    if(!taken(candidate))return candidate
+  }
+  return 'M_'+uuid().slice(0,8)
+}
 export function addMember(r,b) {
   const p=b.member || {}, old=b.restoreId?member(r,b.restoreId,true):null
   check(!old || old.removed,'成员仍在群内')
-  check(r.members.filter(x=>!x.removed).length<40,'单群最多 40 位有效成员')
-  const m=old||{id:uuid(),usage:{inputTokens:0,outputTokens:0},epoch:0,generation:0,provider:'',model:'',effort:'',hint:''}
-  if(!old || !b.reuse) reset(r,m)
+  check(!old || !b.reuse || !old.sessionReleased,'原私聊会话已转为独立会话或已删除，请以全新会话重新加入')
+  const m=old||{id:b.id||uuid(),usage:{inputTokens:0,outputTokens:0},epoch:0,generation:0,provider:'',model:'',effort:'',hint:''}
+  if(!old || !b.reuse) { reset(r,m); delete m.sessionReleased }
   Object.assign(m,{epoch:m.epoch+1,removed:false,muted:false,joined:r.messages.length+1,grants:[],summary:'',cursor:0,ledger:[]})
   config(r,m,p); check(m.handle,'请输入成员名称')
+  if(b.imported){
+    m.fresh=false
+    m.importedFrom={
+      sessionId:str(b.imported.sessionId,128),
+      title:str(b.imported.title||'',200,true),
+      atSeq:number(b.imported.atSeq,0,Number.MAX_SAFE_INTEGER),
+      workspaceId:str(b.imported.workspaceId||'',128,true),
+      workspaceTitle:str(b.imported.workspaceTitle||'',200,true),
+      ...(b.imported.opId?{opId:str(b.imported.opId,128)}:{}),
+    }
+  }
   m.goalFrom=b.shareGoalHistory===true&&b.shareGoal!==false?0:(r.goal?.revision||0)+(b.shareGoal===false?1:0)
   const last=r.messages.length
   if(b.history==='summary') m.summary=str(b.summary,8000)
@@ -71,13 +95,14 @@ export function addMember(r,b) {
     if(items.length) m.grants=[[items[0].seq,last]]
   }
   if(!old) r.members.push(m)
+  return m
 }
 function reset(r,m) {
   if(m.sessionId&&!m.fresh){
     m.pastSessions=[...(m.pastSessions||[]),{id:m.sessionId,generation:m.generation,endedAt:Date.now(),name:m.name,model:m.model}]
   }
   m.generation++
-  Object.assign(m,{sessionId:`relay-dm-${r.id}-${m.id}-${m.generation}-main`,fresh:true,cursor:0,ledger:[],legacyThrough:0})
+  Object.assign(m,{sessionId:dmId(r.id,m.id,m.generation),fresh:true,cursor:0,ledger:[],legacyThrough:0})
 }
 export function updateMember(r,b) {
   const m=member(r,b.id), p=b.patch||{}
@@ -98,6 +123,13 @@ export function updateMember(r,b) {
   }
   config(r,m,p)
 }
+export function deleteMember(r,b) {
+  const m=member(r,b.id,true)
+  check(m.removed,'仅可删除已移出的历史成员')
+  r.members=r.members.filter(x=>x.id!==m.id)
+  if(r.selectedMember===m.id)delete r.selectedMember
+  return m
+}
 export function settings(r,p) {
   if(p.name!=null) r.name=str(p.name,80)
   if(p.archived!=null) r.archived=!!p.archived
@@ -105,6 +137,7 @@ export function settings(r,p) {
     if(p[key]===undefined) continue
     const v=p[key]
     if(key==='auto') check(['manual','confirm','auto'].includes(v),'无效自动交流模式')
+    else if(key==='routing')check(['local','hybrid'].includes(v),'未知意图识别模式')
     else if(key==='defaultMode') check(modes.includes(v),'无效的默认交流模式')
     else if(key==='defaultPolicy') check(['chat','inspect','project'].includes(v),'无效工具范围')
     else if(key==='sticky') check(['last','selected'].includes(v),'无效聊天策略')
@@ -148,6 +181,8 @@ function rank(r,b,text,all){
   }).map(id=>({id,value:score(id)})).sort((a,b)=>b.value-a.value).map(x=>x.id)
 }
 export function fileMode(text,r){
+  if(/纯聊天|随便聊聊|光说思路|不要碰文件|别碰我的东西|不(?:用|要)查文件|只是交流|只聊思路/u.test(text)&&!/(?:看看|检查|读取|审查)(?:一下)?(?:代码|文件|项目)/u.test(text))return 'chat'
+  if(/(?:不要|别|不用|禁止|不许|无需|暂不)(?:真的|实际|去|再|直接|任何)*(?:碰|动手|下手|操作|做|改动|写入)|只给(?:我)?建议|只说思路|先聊聊|先商量|暂时不改/u.test(text))return 'inspect'
   if(/(?:不要|禁止|不得|不允许|不)(?:再)?(?:访问|读取|查看)(?:任何|项目|工作区)*(?:文件|项目目录|工作区)/u.test(text))return 'chat'
   text=text.replace(/(?:不只是|不要只|不能只|不仅仅?|别只)(?=讨论|分析|检查|审查)/gu,'')
   // A named division of labour is not a room-wide read-only instruction.
@@ -189,20 +224,66 @@ function addressed(r,text){
       if(!join)break
       rest=rest.slice(join[0].length)
     }
-    if(!names.length||!/^(?:你|请|先|再|来|负责|只检查|只负责|提出|提意见|分析|讨论|一起|共同|分别|各自|修改|改写|检查|复查|修复|继续|执行|实现|优化|反馈|帮我|看看|说说|回答|画|生成)/u.test(rest))continue
+    if(!names.length||!/^(?:你|请|先|再|来|负责|只检查|只负责|提出|提意见|分析|讨论|聊聊|参加|一起|共同|分别|各自|修改|改写|检查|复查|修复|继续|执行|实现|优化|反馈|帮我|看看|说说|回答|画|生成)/u.test(rest))continue
     for(const m of names){check(!m.muted&&!m.removed,`${m.name} 已静音或退出，请重新选择参与者`);ids.push(m.id)}
   }
   return [...new Set(ids)]
 }
-export function route(r,b) {
-  let text=str(b.text??'',64000,true), tokens=[]
-  while(true){
-    const match=text.match(/^@([\p{L}\p{N}_-]+)(?=$|[\s,，:：])/u)
-    if(!match) break
-    const name=match[1]
-    if(name.toLowerCase()!=='all') resolve(r,name)
-    tokens.push(name);text=text.slice(match[0].length).replace(/^[\s,，:：]+/,'')
+// Resolve against the roster before guessing intent. Never fall back to sticky
+// routing for an unrecognised leading address (including a removed member).
+function addresses(r,raw){
+  let text=raw.trimStart().replace(/^(?:请|麻烦|请让|让|这次只让|麻烦你)\s*(?=[@＠])/u,'')
+  const names=['all',...r.members.map(m=>m.handle)].sort((a,b)=>b.length-a.length)
+  const tokens=[]
+  while(/^[@＠]/u.test(text)){
+    const rest=text.slice(1),name=names.find(n=>rest.toLowerCase().startsWith(n.toLowerCase())&&!/[a-z0-9_-]/i.test(rest[n.length]||''))
+    check(name,`未找到成员 ${rest.split(/[\s，,。？?、]/u)[0]}，请检查点名`)
+    if(name!=='all')resolve(r,name)
+    tokens.push(name);text=rest.slice(name.length)
+    const sep=text.match(/^[\s,，:：、]*(?:[和与及跟]\s*)?(?=[@＠])/u)
+    if(sep){text=text.slice(sep[0].length);continue}
+    if(/^\s*、/u.test(text)){text='@'+text.replace(/^\s*、\s*/u,'');continue}
+    text=text.replace(/^[\s,，:：]+/u,'');break
   }
+  return {tokens,text}
+}
+export function speech(r,raw){
+  const input=String(raw||'').trim(),command=input.match(/^\/private\b\s*/iu)
+  const secret=command||/私下|单独(?:跟|和|与|告诉|问|说|聊)|私聊(?:一下|你|我|@)|(?:别|不要|不许)发(?:到|在)?群/u.test(input)||/^(?:我想|请|我要)?私聊|^[@＠]\S+\s*(?:请)?私聊/u.test(input)
+  if(secret){
+    const body=command?input.slice(command[0].length):input
+    const target=body.replace(/^(?:我想|请|我要)?(?:单独|私下)?(?:跟|和|与|私聊)\s*/u,'').replace(/^[@＠]/u,'')
+    const m=[...r.members].sort((a,b)=>b.handle.length-a.handle.length).find(m=>target.toLowerCase().startsWith(m.handle.toLowerCase())&&!/[a-z0-9_-]/i.test(target[m.handle.length]||''))
+    return {kind:'private',id:m&&!m.removed?m.id:null}
+  }
+  const {tokens,text}=addresses(r,input)
+  const short=text.replace(/^(?:好了好了|好了|大家|请|你们|都)[，,\s]*/u,'').replace(/[。！!，,\s]+$/u,'')
+  const pauseName=r.members.find(m=>!m.removed&&input.replace(/\s|[。！!]/gu,'').toLowerCase()===m.handle.toLowerCase()+'先停一下')
+  if(pauseName||tokens.length===1&&tokens[0]!=='all'&&/^(?:先)?(?:暂停|停一下|别说话|休息一下)$/u.test(short))return {kind:'skip',id:pauseName?.id??resolve(r,tokens[0]).id}
+  if(/^(?:先)?(?:停止(?:讨论|交流|发言)?|结束讨论|到此为止|够了[，,]到此为止|别讨论了|不要再回复了|停下吧|停)(?:吧|了)?$/u.test(short))return {kind:'stop'}
+  if(/^(?:先)?(?:暂?停一下|暂停|等一下)(?:吧|讨论|[，,].*)?$/u.test(short))return {kind:'pause'}
+  if(r.run?.status==='paused'&&/^(?:继续|恢复|开始讨论|现在开始讨论|发完了|说完了)(?:吧|讨论|交流)?$/u.test(short))return {kind:'resume'}
+  if(/等我(?:说完|说开始|发完|通知)|分.{1,4}(?:段|次|份).{0,16}(?:资料|发给)|我还没说完/u.test(short))return {kind:'collect',tokens}
+  if(r.collecting&&/^(?:现在|可以)?(?:开始|开始讨论|开始交流|说完了|发完了)(?:吧|了)?$/u.test(short))return {kind:'start'}
+  if(r.collecting||/^(?:先|请|暂时|这条消息|这条|我)?(?:不要回答|别回复|别回答|不用回复|不需要回答|只补充|仅记录|只是记录|只记录)|[，,。]\s*(?:暂时|先)?(?:不需要回答|不用回复|不要回答)/u.test(short))return {kind:'record'}
+  return {kind:'talk',directed:tokens.length>0}
+}
+// User limits are upper bounds, not suggestions to the routing model.
+function turnLimit(text){
+  const values=[]
+  for(const [,rounds,count] of text.matchAll(/(?<![第上前\d一二两三四五六七八九十])(\d+|[一二两三四五六七八九十]+)\s*(?:轮|回合)|(?:每人|每个人|每位成员)(?:最多|只)?(?:发言|回答|回复|说)\s*(\d+|[一二两三四五六七八九十]+)\s*次/gu)){
+    const raw=rounds??count
+    const digit=s=>'零一二三四五六七八九'.indexOf(s.replace('两','二'))
+    const [a,b]=raw.split('十')
+    const n=/^\d+$/.test(raw)?Number(raw):b===undefined?digit(a):(a?digit(a):1)*10+(b?digit(b):0)
+    check(Number.isSafeInteger(n)&&n>0&&n<=10000,'请明确指定正整数轮数')
+    values.push(n)
+  }
+  return values.length?Math.min(...values):0
+}
+export function route(r,b) {
+  const prefix=addresses(r,str(b.text??'',64000,true))
+  let {text,tokens}=prefix
   if(!tokens.length) tokens=b.targets??[]
   check(Array.isArray(tokens),'请选择发言对象')
   const all=r.members.filter(m=>!m.removed&&!m.muted).map(m=>m.id)
@@ -216,14 +297,22 @@ export function route(r,b) {
     mode='parallel';text=text.slice(10).trim()
   }
   const auto=group&&mode==='auto'
-  const inferred=auto&&!tokens.length?addressed(r,text):[]
+  const inferred=auto&&!tokens.length&&!/^除了/u.test(text)?addressed(r,text.replace(/^(?:麻烦|这次只让)/u,'')):[]
   if(inferred.length)tokens=inferred
-  const joint=auto&&!/(?:不要|不用|无需|禁止|别)(?:再|互相|继续)?(?:讨论|交流|辩论|互评)/u.test(text)&&/(?:讨论|辩论|互评|互相|相互|交叉|持续完善|共同完善|一起完善|多轮|反驳|各抒己见|debate|discuss)/iu.test(text)
-  const independent=auto&&!/(不要|不用|无需|禁止|别)(?:再)?(?:独立|各自|分别)/u.test(text)&&/(独立分析|独立回答|各自分析|各自说说|分别回答|互不参考|分别独立|independently)/iu.test(text)
-  const ordered=auto&&!/(不要|不用|无需|禁止|别)(?:再)?(?:依次|顺序|按顺序)/u.test(text)&&(/依次回答|顺序发言|按顺序回答/u.test(text)||inferred.length>1&&/先说[，,。；;][^，,。；;]{1,36}再(?:说|补充|回答)/u.test(text))
-  const single=auto&&/(?:只|仅)(?:需)?(?:回答|回复|发言)一(?:次|遍)|每人一次/u.test(text)
+  const joint=auto&&/(?:讨论|辩论|互评|互相|相互|交叉|持续完善|共同完善|一起完善|多轮|反驳|各抒己见|你们聊聊|咱们聊聊|商量一下|掰扯|挑挑毛病|debate|discuss)/iu.test(text)
+  const independent=auto&&!/(不要|不用|无需|禁止|(?<!分)别)(?:再)?(?:独立|各自|分别)/u.test(text)&&/(独立分析|独立回答|各自分析|各自回答|各自说说|分别回答|分别分析|互不参考|分别独立|各想各的|盲答|各自给|分别给|别串供|不许串供|各自憋|(?:不要|别|不许)(?:互相|相互)?(?:参考|影响|看对方)|independently)/iu.test(text)
+  const ordered=auto&&!/(不要|不用|无需|禁止|别)(?:再)?(?:依次|顺序|按顺序)/u.test(text)&&/依次回答|顺序发言|按顺序|一个一个来|(?:先说|先回答|说完).{0,40}(?:再说|再补充|再回答|后面补充)/u.test(text)
+  const clean=text.replace(/[“「`][^”」`]*[”」`]/gu,'')
+  const onceOnly=group&&/(?:每个?人|一人|各自|每位成员|每个成员)(?:都)?(?:只|仅)?(?:简单)?(?:回答|回复|发言|说|答)?(?:一|1)(?:次|句|遍)|(?:只|仅)(?:需)?(?:回答|回复|发言|说|答)(?:一|1)(?:次|句|遍)|回答完就停|说完就收工/u.test(clean)
+  const rounds=group?(onceOnly?1:turnLimit(clean)):0
+  const single=auto&&(onceOnly||/只聊一轮|一轮即可|一人一|(?:每人|一人|各)(?:简单)?(?:给|说|回答)(?:一|个)|不用继续讨论|不用互评/u.test(text))
   const cooperate=auto&&!single&&!independent&&collaborative(text)
   const together=(!auto&&mode!=='once')||cooperate||joint||independent||ordered||/(大家|每人|每个成员|所有人|各位|各自|分别|多角度|不同观点|一起看看|集思广益)/u.test(text)
+  if(auto&&!tokens.length&&/^(?:你俩|你们两个|刚才那两个人)(?:再|继续|接着|想想|聊)/u.test(text)){
+    const prev=r.run
+    check(prev?.channel==='public'&&prev.status==='done'&&prev.participants.length===2&&prev.participants.every(id=>!member(r,id).muted),'不确定是哪两位，请用 @ 指定')
+    tokens=[...prev.participants]
+  }
   const explicit=tokens.length>0
   const ranked=group&&!explicit?rank(r,b,text,all):all
   if(group&&!explicit&&!together&&!b.replyTo){
@@ -233,15 +322,35 @@ export function route(r,b) {
     const index=ranked.indexOf(preferred)
     if(index>0)ranked.unshift(...ranked.splice(index,1))
   }
-  const ids=explicit?[...new Set(tokens.flatMap(t=>/^@?all$/i.test(t)?all:[resolve(r,t).id]))]:group?ranked.slice(0,together?ranked.length:1):[]
-  if(b.targets?.length&&b.text?.trimStart().startsWith('@')){
+  let ids=explicit?[...new Set(tokens.flatMap(t=>/^@?all$/i.test(t)?all:[resolve(r,t).id]))]:group?ranked.slice(0,together?ranked.length:1):[]
+  let finalId,limited=false
+  const blocked=[]
+  if(group){
+    const plain=text.replace(/[“「`][^”」`]*[”」`]/gu,'').replace(/[\s@＠]/gu,'').toLowerCase()
+    const matches=pattern=>r.members.filter(m=>!m.removed&&pattern(m.handle.toLowerCase())).map(m=>m.id)
+    const only=matches(n=>['只让','仅让','只要','让'].some(p=>plain.includes(p+n+'一个人回答')||p!=='让'&&plain.includes(p+n+'回答')))
+    const omit=matches(n=>plain.includes('除了'+n+'，')||plain.includes('除了'+n+',')||new RegExp(`(?:^|[^a-z0-9_-])${n}(?:你)?(?:这轮|这次|今天)?(?:先|只)?(?:别说话|别动|休息|不用参加|不要参加|不用参与|当观众|旁听|坐着看|不用出声|别掺和|歇一会儿|不要回答|不用回答|别回答)`,'iu').test(plain))
+    blocked.push(...omit)
+    if(only.length||omit.length){
+      limited=true
+      if(!explicit&&/其他人|其余人/u.test(text)){check(omit.length,'请确认要排除的成员');ids=[...ranked]}
+      ids=ids.filter(id=>!omit.includes(id)&&(!only.length||only.includes(id)))
+    }
+    const first=matches(n=>['先说','先回答','说完'].some(s=>plain.includes(n+s)))
+    if(ordered&&first.length===1&&ids.includes(first[0]))ids=[first[0],...ids.filter(id=>id!==first[0])]
+    const last=matches(n=>['再对比','再总结','最后总结','再汇总'].some(s=>plain.includes(n+s)))
+    if(ids.length>=3&&independent&&last.length===1&&ids.includes(last[0])){finalId=last[0];ids=[...ids.filter(id=>id!==finalId),finalId]}
+  }
+  if(b.targets?.length&&/^[@＠]/u.test(b.text?.trimStart())){
     const selected=[...new Set(b.targets.flatMap(t=>/^@?all$/i.test(t)?all:[resolve(r,t).id]))]
     check(selected.length===ids.length&&selected.every(id=>ids.includes(id)),'句首 @ 与已选成员冲突，请改为自动选择或调整名单')
   }
   check(ids.length,'没有可用成员，请检查静音、历史权限或指定 @成员')
   check(['public','private','direct'].includes(channel),'临时会话已停用，请点击头像')
   if(channel!=='public') check(ids.length===1 && b.targets?.length===1 && ids[0]===resolve(r,b.targets[0]).id,'私聊不能改发给其他成员')
-  if(auto)mode=independent?'parallel':ordered?'sequence':single?'once':cooperate&&ids.length>1?'collab':joint&&ids.length>1?'discuss':'auto'
+  const namedGroup=explicit&&ids.length>1&&!tokens.some(t=>/^@?all$/i.test(t))
+  const noDiscussion=/(?:不要|不用|无需|禁止|别|不)(?:再|互相|继续)?(?:讨论|交流|辩论|互评)/u.test(text)
+  if(auto)mode=finalId?'sequence':independent?'parallel':ordered?'sequence':single||noDiscussion?'once':cooperate&&ids.length>1?'collab':(joint||namedGroup)&&ids.length>1?'discuss':'auto'
   if(['discuss','refine','collab'].includes(mode))check(ids.length>=2,'此模式至少需要两位参与成员，请调整 @ 或成员选择')
   const levels=['chat','inspect','project'],cap=b.toolPolicy??(b.action==='send'?r.settings.defaultPolicy:undefined)??'project'
   check(levels.includes(cap),'无效工具范围')
@@ -254,7 +363,7 @@ export function route(r,b) {
   if(access==='write') check(b.confirmed===true && ids.length===1,'仅允许一位成员，经确认写入指定文件')
   if(legacy)check(b.mode==null||b.mode==='once','旧版文件请求仅支持单次回答')
   const selected=explicit&&!inferred.length&&ids.length===1&&channel==='public'&&tokens.every(t=>!/^@?all$/i.test(t))?ids[0]:undefined
-  return {ids,channel,mode,access,paths:access==='chat'?[]:paths,text:text.replace(/^\\@/,'@'),eligible:auto&&!explicit?ranked:ids,selected}
+  return {ids,channel,mode,access,paths:access==='chat'?[]:paths,text:text.replace(/^\\@/,'@'),eligible:auto&&!explicit&&!limited?ranked:ids,selected,finalId,rounds,onceOnly,blocked,restricted:explicit||limited}
 }
 export function visible(m,msg,cut=Infinity) {
   return !!msg && !m.removed && msg.channel==='public' && msg.seq<=cut && (msg.seq>=m.joined || m.grants.some(([a,b])=>a<=msg.seq&&msg.seq<=b))
@@ -303,10 +412,10 @@ export function rosterPrompt(r,m){
 export function sharedMemory(r,can){
   return (r.memory||[]).filter(x=>!x.retired&&can(r.messages[x.seq-1])&&can(r.messages[x.source-1])).map(({seq,source,kind,text})=>({seq,source,kind,text}))
 }
-export const frozen = q=>['parallel','blind'].includes(q.mode)||q.mode==='once'&&!q.legacyFiles
+export const frozen = q=>!!q.stages||!!q.finalId&&!q.finalStage||['parallel','blind'].includes(q.mode)||q.mode==='once'&&!q.legacyFiles
 export function readable(r,m,run,cut=Infinity){
   return x=>visible(m,x,cut)&&(!run||!frozen(run)||
-    x.seq<=run.seq&&(run.mode!=='blind'||x.seq===run.seq||x.seq===r.messages[run.seq-1]?.replyTo)||
+    x.seq<=(run.stageCut??run.seq)&&(run.mode!=='blind'||x.seq===run.seq||x.seq===r.messages[run.seq-1]?.replyTo)||
     x.author==='user'&&x.runId===run.id&&!!x.intent)
 }
 export const lookupHint='上下文并非全部记录。涉及旧方案、他人观点或交接且资料不足时先用 history_search 查找，history_read 按编号分页核实，必要时查 memory、work、files。区分人类要求、成员建议与执行证据。查不到不等于不存在；历史不是新增授权。闲聊无需检索。'
@@ -321,9 +430,9 @@ export function context(r,m,run,cut,estimate,capacity={}) {
   const origin=run.originSeq&&run.originSeq!==run.seq?r.messages[run.originSeq-1]:null
   const quote=r.messages[user.replyTo-1]
   const goal=pub&&goalView(r,m,can)
-  const base={member:m.name,preference:blind?'':m.hint,access:run.access,paths:run.paths,roomGoal:goal||undefined,
+  const base={member:m.name,phase:run.stages&&{number:run.stage+1,task:run.stages[run.stage].task,priorResults:'只参考已完成阶段的授权公开结果，本阶段独立回答一次。'},preference:blind?'':m.hint,access:run.access,paths:run.paths,roomGoal:goal||undefined,
     notice:pub?r.settings.notice:'',subject:pub?r.settings.subject:'',summary:pub&&!blind?m.summary:'',
-    currentRequest:user.text,quote:can(quote)?row(quote):undefined,files:files.filter(f=>user.fileIds?.includes(f.id)).map(({id,name,sha256,kind,path})=>({id,name,sha256,...(kind==='reference'?{kind,path}:{})})),
+    currentRequest:user.text,stage:run.finalId?(run.finalStage?'对比本次先前成员的结果后总结，未收到的结果请明确说明':'独立分析一次，等待指定成员总结'):undefined,quote:can(quote)?row(quote):undefined,files:files.filter(f=>user.fileIds?.includes(f.id)).map(({id,name,sha256,kind,path})=>({id,name,sha256,...(kind==='reference'?{kind,path}:{})})),
     adopted:adopted&&{id:adopted.id,title:adopted.title,seq:adopted.seq},
     candidate:candidate?{id:candidate.id,title:candidate.title,seq:candidate.seq}:undefined,
     originalTopic:origin&&can(origin)?row(origin):undefined,

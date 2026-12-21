@@ -1,0 +1,59 @@
+    const CLIENT_API_VERSION = 2;
+    const ANCHOR_PREFIX = 'relay-room-nav-';
+    const DM_PREFIX = 'relay-dm-';
+    const isRoom = id => /^relay-room-nav-[0-9a-f-]{36}$/i.test(id || '');
+    const DM_RE = /^relay-dm-([a-f0-9-]{36})-[a-f0-9-]{36}-\d+-(?:main|side2?)$/i;
+    const isDmId = id => typeof id === 'string' && DM_RE.test(id);
+    const dmRoomId = id => (typeof id === 'string' ? DM_RE.exec(id)?.[1] : null) || null;
+    const iconPaths = {
+      group:'M3 18l1-4a7 7 0 1 1 4 3z M14 19a6 6 0 0 0 4 .2l3 1-1-3a6 6 0 0 0-.4-7 M8 10h.1m3.5 0h.1',
+      createGroup:'M3 18l1-4a7 7 0 1 1 8.5 2.4L8 17z M17 13v8M13 17h8',
+      branch:'M6 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4M18 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4M6 15a2 2 0 1 0 0 4 2 2 0 0 0 0-4M6 9v6M18 10a5 5 0 0 1-5 5H8',
+      plus:'M5 12h14M12 5v14', menu:'M4 6h16M4 12h16M4 18h16', close:'M6 6l12 12M6 18L18 6',
+      settings:'M4 7h4m4 0h8M4 17h8m4 0h4M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+      search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',files:'M3 19V5h7l2 3h9v11z',
+      send:'M12 20V4m-7 7 7-7 7 7',refresh:'M20 10a8 8 0 1 0-.7 6M20 5v5h-5',
+      goal:'M21 12a9 9 0 1 1-9-9M17 12a5 5 0 1 1-5-5M12 12l9-9M17 3h4v4',run:'M3 12h5l3-8 4 16 2-8h4',back:'M15 5l-7 7 7 7',pin:'M7 3h10l-1 8 3 3H5l3-3zM12 14v7'
+    };
+    const icon = (name='group',size=17) => h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.75,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:iconPaths[name]}));
+    const div = (className,...children) => h('div',{className},...children);
+    const row = (...nodes) => div('row',...nodes), stack = (...nodes) => div('stack',...nodes), sub = (...nodes) => div('sub',...nodes);
+    const grow = () => div('grow'), title = text => h('h3',null,text);
+    const btn = (label,onClick,className='',disabled=false,props={}) => h('button',{type:'button',className,onClick,disabled,...props},Array.isArray(label)?React.Children.toArray(label):label);
+    const ib = (name,label,fn,cls='bare',disabled=false) => btn(icon(name),fn,cls,disabled,{title:label,'aria-label':label});
+    const field = (label,input) => h('label',{className:'field'},label,input);
+    const input = (value,fn,placeholder='',opts={}) => h('input',{value:value??'',placeholder,onChange:e=>fn(e.target.value),...opts});
+    const area = (value,fn,placeholder='',opts={}) => h('textarea',{value:value??'',placeholder,onChange:e=>fn(e.target.value),...opts});
+    const select = (value,choices,fn,name) => h('select',{value:value??'',onChange:e=>fn(e.target.value),'aria-label':name,title:name},choices.map(([v,l])=>h('option',{key:v,value:v},l)));
+    const check = (label,value,set) => h('label',{className:'check'},h('input',{type:'checkbox',checked:!!value,onChange:e=>set(e.target.checked)}),label);
+    const avatar = name => h('span',{className:'ava',style:{'--person':['var(--accent)','var(--dsw-alias-state-success-primary)','var(--dsw-alias-label-primary-bluish)'][(name?.codePointAt(0)||0)%3]}},Array.from(name||'?')[0]);
+    const toggle = (a,k)=>a.includes(k)?a.filter(v=>v!==k):[...a,k];
+    const keyOf = m=>`${m.provider}/${m.model}`;
+    const modelLabel=m=>`${m.model} · ${m.provider} · ${m.effort||'默认强度'}`;
+    const makeMember = (models,name,source)=>{const model=source||models.find(m=>m.default)||models[0];return {name,provider:model?.provider||'',model:model?.model||'',effort:model?.effort||'',hint:''}};
+    const memberName = list=>Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ').find(n=>!list.some(m=>m.name===n))||'AI'+(list.length+1);
+    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||''});
+    function editor(models,m,set,bound=false) {
+      const selected=models.find(x=>keyOf(x)===keyOf(m));
+      return stack(field('成员名',input(m.name,name=>set({...m,name}),'例如 A')),
+        !bound&&field('初始模型',select(keyOf(m),[...(!selected?[[keyOf(m),m.model?`${m.model}（当前不可用）`:'请选择模型']]:[]),...models.map(x=>[keyOf(x),`${x.model} · ${x.provider}`])],key=>{const x=models.find(v=>keyOf(v)===key);if(x)set({...m,model:x.model,provider:x.provider,effort:''})},'模型')),
+        !bound&&selected?.efforts?.length>0&&field('推理强度',select(m.effort,[['','自动'],...selected.efforts.map(x=>[x,x])],effort=>set({...m,effort}),'推理强度')),
+        h('details',null,h('summary',null,'补充提示（可选）'),area(m.hint,hint=>set({...m,hint}),'例如：多用实际案例说明')));
+    }
+    function Dialog({question,finish}) {
+      const node=ref(null);
+      const [choice,setChoice]=state(()=>question.choices?.[0]?.value??'');
+      effect(()=>{const box=node.current;box.showModal();return ()=>box.close()},[]);
+      if(question.choices){
+        const picked=question.choices.find(c=>c.value===choice)||question.choices[0];
+        return h('dialog',{ref:node,onCancel:e=>{e.preventDefault();finish(null)},'aria-label':question.title},
+          stack(
+            title(question.title),
+            question.detail&&div('',question.detail),
+            stack(...question.choices.map(c=>h('label',{key:c.value,className:'slab choiceCard'+(choice===c.value?' sel':'')},
+              h('div',{className:'line',style:{alignItems:'flex-start'}},h('input',{type:'radio',name:'rr-dialog-choice',checked:choice===c.value,onChange:()=>setChoice(c.value),style:{marginTop:3}}),
+                div('grow',h('strong',null,c.label),c.detail&&sub(c.detail)))))),
+            row(grow(),btn('取消',()=>finish(null)),btn(picked?.confirmLabel||'确认',()=>finish(choice),picked?.danger?'solid danger':'solid'))));
+      }
+      return h('dialog',{ref:node,onCancel:e=>{e.preventDefault();finish(false)},'aria-label':question.title},stack(title(question.title),div('',question.detail),row(grow(),btn('取消',()=>finish(false)),btn('确认',()=>finish(true),'solid'))));
+    }

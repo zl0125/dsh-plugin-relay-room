@@ -1,13 +1,24 @@
 // New members own normal root Sessions. Existing side Sessions stay readable.
 import {memberFiles} from './member-files.js'
+import {classify} from './intent.js'
 import {lookupActions} from './lookup.js'
+import {PRESET,ANCHOR_PREFIX,DM_PREFIX,anchorId as makeAnchorId,isDmId,parseDmId,parseAnyDmId} from './protocol.js'
 const privateActions=['members','goal','tell_member',...Object.keys(lookupActions)]
 const avatarActions=[...privateActions,'publish_files']
-const PRESET = 'relay-room'
 function memberHeader(id,h,anchor){
-  if(!h||h.isSeeded||h.agentPreset===PRESET||h.delegationDepth>0)return false
+  if(!h||h.agentPreset===PRESET||h.delegationDepth>0)return false
   return id.endsWith('-main')?!h.parentSession&&!h.origin:
-    /-side2?$/.test(id)&&h.origin==='side'&&h.parentSession===anchor
+    !h.isSeeded&&/-side2?$/.test(id)&&h.origin==='side'&&h.parentSession===anchor
+}
+function latestCompletedBoundary(events){
+  const lastTurnEnd=events.findLast(e=>e.type==='turn/end')
+  if(!lastTurnEnd)return undefined
+  let boundary=lastTurnEnd.seq
+  for(const next of events.slice(boundary+1)){
+    if(next.type==='turn/start'||(next.type==='user/message'&&next.surfaceOp==='append')||next.type==='agent/inbox/spliced')break
+    boundary=next.seq
+  }
+  return boundary
 }
 const actions = {
   ...lookupActions,
@@ -268,15 +279,99 @@ export function createNative(ctx) {
   // Both avatar navigation and group delivery resolve through this same binding.
   const opening = new Map()
   const privateTools = new Map()
-  function privateOwner(agent){
-    const match=/^relay-dm-([a-f0-9-]{36})-([a-f0-9-]{36})-(\d+)-(?:main|side2?)$/.exec(agent.id)
+  const templateTools = new Map()
+  let launchHandler,templateHandler,releasedChecker=()=>false
+  function sessionPreset(agent){
+    return ctx.agentPresets?.composedPreset?.(agent.ctx)??ctx.agentPresets?.presetForSession?.(agent.session)??agent.session?.header?.agentPreset
+  }
+  function toolRouteHint(agent,tool){
+    const entries=agent.ctx.tools.getAll(agent)
+    return entries.some(x=>x===tool||x.origin===tool)?`直接调用 ${tool.name}`:
+      entries.some(x=>x.name==='run_code')?`仅有 run_code 入口时，在其生成的 SDK 中查找并调用 ${tool.name}，不要当成顶层工具`:
+      `当前预设未暴露 ${tool.name}，说明限制并停止`
+  }
+  function bindTurnGuide(agent,getClaim,setClaim,{shouldGuide,buildHint}){
+    const claimed=agent.ctx.on('agent/inbox/claimed',({agent:owner,message,turn})=>{
+      if(owner!==agent)return
+      if(getClaim()?.turn!==turn)setClaim(null)
+      if(message.source?.kind==='user')setClaim({text:textOf(message),turn})
+    })
+    const guide=agent.ctx.on('agent/pre-step',async({agent:owner,turn},next)=>{
+      const decision=await next()
+      const current=getClaim()
+      if(owner!==agent||decision.kind!=='enter'||!current||current.turn!==turn||current.guided||closed||!shouldGuide(current))return decision
+      current.guided=true
+      return withRoster(decision,buildHint(current))
+    })
+    const stopping=agent.ctx.on('agent/turn-stopping',({agent:owner,turn})=>{if(owner===agent&&turn===getClaim()?.turn)setClaim(null)})
+    return ()=>{setClaim(null);guide();stopping();claimed()}
+  }
+  function attachLauncher(agent){
     const header=agent.session?.header
-    if(!match||!memberHeader(agent.id,header,`relay-room-nav-${match[1]}`))return null
-    return match
+    const isReleasedDm=agent.id.startsWith(DM_PREFIX)&&releasedChecker(agent.id)
+    if(!header||header.parentSession||header.origin||header.isSeeded&&!isReleasedDm||header.delegationDepth>0||sessionPreset(agent)===PRESET||(/^relay-(?:dm-|room-)/.test(agent.id)&&!isReleasedDm)||privateTools.has(agent.id))return
+    let claim
+    // Only accept SDK children of the live run_code invocation for this human turn.
+    const programs=new Map()
+    const tool=Object.freeze({
+      name:'relay_room_create',host:'independent',
+      description:'普通对话建群、拉模型讨论用此原生工具，不请求网页接口、不操作桌面。明确建群可传 {}；“讨论这个”先 catalog 查模型和群成员配置，再 create 提交成员与拟公开摘要。send 发主题，targets 为昵称；add/remove 增删成员；results 查回复；pause/resume/stop 控制讨论。展示完整计划、公开内容及确认短语，本人确认后调用 confirm。勿泄露私聊或伪造授权。',
+      parameters:{type:'object',additionalProperties:false,properties:{
+        action:{type:'string',enum:['catalog','create','send','add','remove','results','pause','resume','stop','confirm']},
+        roomId:{type:'string'},name:{type:'string'},topic:{type:'string'},mode:{type:'string',enum:['once','sequence','parallel','discuss','refine','collab']},
+        targets:{type:'array',items:{type:'string'}},members:{type:'array',items:{type:'object',additionalProperties:false,required:['name','provider','model'],properties:{name:{type:'string'},provider:{type:'string'},model:{type:'string'}}}},
+      }},
+      output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
+      async execute(input,exec){
+        const current=claim
+        const parent=exec.parent&&programs.get(exec.parent.token)
+        if(exec.parent&&(!parent||parent.claim!==current||parent.root!==exec.rootCallId||parent.step!==exec.toolStep))throw Error('群聊工具只允许本轮直接调用或通过本会话 run_code SDK 调用')
+        if(!current||!launchHandler||exec.agent!==agent||(exec.definition!==tool&&exec.definition?.origin!==tool)||exec.name!==tool.name||!isObject(input))throw Error('仅允许普通会话本轮用户直接操作群聊')
+        const workspace=()=>ctx.workspaceRegistry.list().filter(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(agent.id))
+        const found=workspace()
+        if(found.length!==1)throw Error('无法唯一确定当前工作区，请先将会话放入工作区')
+        const validate=()=>{
+          exec.signal.throwIfAborted()
+          const now=workspace()
+          if(closed||claim!==current||ctx.agents.get(agent.id)!==agent||now.length!==1||now[0].id!==found[0].id)throw Error('本轮建群授权或工作区已改变，请重新确认')
+        }
+        validate()
+        const call=()=>launchHandler({text:current.text,turn:current.turn,input,workspaceId:found[0].id,sessionId:agent.id,validate})
+        if(input.action==='catalog')return JSON.stringify(await call())
+        const pending=current.promise??=call()
+        const result=await pending
+        // A clarification is not a mutation. Allow catalog → create in this same turn.
+        if(current.promise===pending&&(result.unresolved||result.needsTopic))current.promise=null
+        return JSON.stringify(result)
+      },
+    })
+    const record={agent,active:true}
+    record.dispose=agent.ctx.effect(()=>{
+      const off=agent.ctx.tools.register(tool)
+      const dispatch=agent.ctx.on('tools/execute',async(exec,next)=>{
+        if(exec.agent!==agent||exec.parent||exec.name!=='run_code'||!claim||typeof exec.token!=='symbol'||!exec.toolStep?.declares(exec.definition))return next()
+        programs.set(exec.token,{claim,root:exec.rootCallId,step:exec.toolStep})
+        try{return await next()}finally{programs.delete(exec.token)}
+      })
+      const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
+        shouldGuide:cur=>Boolean(launchHandler)&&/(?:建|创建|建立|开启|开|组|拉|邀请).{0,32}群|群聊.{0,24}(?:邀请|拉|讨论)|^确认群聊操作 /u.test(cur.text),
+        buildHint:()=>`Relay Room 操作提示（非用户授权）：若本人要建群或拉成员讨论，${toolRouteHint(agent,tool)}。先用 action=catalog 核对目录，再 create 提交成员和拟公开主题供本人确认。确认短语用 confirm。不可改用 HTTP、登录凭据或电脑操纵。`,
+      })
+      return ()=>{programs.clear();dispatch();unbindGuide();off()}
+    },'relay-room: ordinary Session group launcher')
+    privateTools.set(agent.id,record)
+  }
+  function privateOwner(agent){
+    if(releasedChecker(agent.id))return null
+    const parsed=parseDmId(agent.id)
+    const header=agent.session?.header
+    if(!parsed||!memberHeader(agent.id,header,makeAnchorId(parsed.roomId)))return null
+    return parsed
   }
   function attachPrivateTool(agent){
     const owner=privateOwner(agent)
-    if(!owner||privateTools.has(agent.id))return
+    if(!owner)return attachLauncher(agent)
+    if(privateTools.has(agent.id))return
     let record
     const tool=Object.freeze({
       name:'relay_room_private',host:'independent',
@@ -334,11 +429,74 @@ export function createNative(ctx) {
     if(!record||record.agent!==agent)return
     record.active=false;const dispose=record.dispose;record.dispose=null;dispose?.();privateTools.delete(agent.id)
   }
+  function attachTemplateTool(agent){
+    if(!templateHandler)return
+    const header=agent?.session?.header
+    if(!header||agent.id.startsWith(ANCHOR_PREFIX)||sessionPreset(agent)===PRESET||templateTools.has(agent.id))return
+    let claim,record
+    const tool=Object.freeze({
+      name:'relay_room_templates',host:'independent',
+      description:'设计和管理 Relay Room 群聊模板的原生工具（普通会话和其他非内部会话均可用，不触发群聊模型调用）。先用 action=list 查看现有模板和实际可用模型；用 action=save 新建或修改模板（传 template: { id?, name, desc?, members: [{ name, provider?, model?, effort?, hint? }] }，provider/model 留空表示自动搭配可用模型）；用 action=delete 删除指定 id 模板；用 action=reset 恢复默认模板。不可改用 HTTP 或电脑操纵。',
+      parameters:{type:'object',additionalProperties:false,required:['action'],properties:{
+        action:{type:'string',enum:['list','save','delete','reset']},
+        id:{type:'string'},
+        template:{type:'object',additionalProperties:false,required:['name','members'],properties:{
+          id:{type:'string'},name:{type:'string'},desc:{type:'string'},
+          members:{type:'array',items:{type:'object',additionalProperties:false,required:['name'],properties:{
+            name:{type:'string'},provider:{type:'string'},model:{type:'string'},effort:{type:'string'},hint:{type:'string'},
+          }}},
+        }},
+      }},
+      output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
+      async execute(input,exec){
+        if(closed||!record?.active||!templateHandler)throw Error('Relay Room 模板服务暂不可用')
+        if(active.has(agent.id)||opening.has(agent.id))throw Error('群聊讨论轮次中不可操作群聊模板')
+        if(exec.agent!==agent||exec.name!==tool.name||(exec.definition!==tool&&exec.definition?.origin!==tool)||!isObject(input))throw Error('Relay Room 模板工具授权已失效')
+        exec.signal.throwIfAborted()
+        const result=await templateHandler({sessionId:agent.id,input})
+        exec.signal.throwIfAborted()
+        return JSON.stringify(result??null)
+      },
+    })
+    record={agent,tool,active:true,dispose:null,install:null}
+    record.install=()=>{
+      if(!record.active||record.dispose||ctx.agents.get(agent.id)!==agent)return
+      record.dispose=agent.ctx.effect(()=>{
+        const off=agent.ctx.tools.register(tool)
+        const unguard=agent.ctx.tools.guard?.(exec=>exec.name==='relay_room_templates'&&(active.has(agent.id)||opening.has(agent.id))?'群聊讨论轮次中不可调用模板工具':undefined)
+        const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
+          shouldGuide:cur=>Boolean(templateHandler)&&!active.has(agent.id)&&!opening.has(agent.id)&&/模板/u.test(cur.text)&&/(?:群|relay\s*room|成员|建|创建|建立|设计|修改|编辑|删除|添加|新增|保存)/iu.test(cur.text),
+          buildHint:()=>`Relay Room 模板提示（非用户授权）：若本人要查看、设计、新建、修改或删除群聊模板，${toolRouteHint(agent,tool)}。先用 action=list 查看现有模板与可用模型，再用 action=save 保存模板（成员 provider/model 留空表示自动搭配可用模型）。不可改用 HTTP 或电脑操纵。`,
+        })
+        return ()=>{unbindGuide();unguard?.();off()}
+      },'relay-room: session template tool')
+    }
+    record.suspend=()=>{
+      const dispose=record.dispose;record.dispose=null;dispose?.()
+      return ()=>record.install()
+    }
+    record.install();templateTools.set(agent.id,record)
+  }
+  function detachTemplateTool(agent){
+    const record=templateTools.get(agent.id)
+    if(!record||record.agent!==agent)return
+    record.active=false;const dispose=record.dispose;record.dispose=null;dispose?.();templateTools.delete(agent.id)
+  }
   ctx.effect(()=>{
-    const created=ctx.on('agent/created',({agent})=>attachPrivateTool(agent))
-    const disposed=ctx.on('agent/disposed',({agent})=>detachPrivateTool(agent))
-    for(const agent of ctx.agents.list())attachPrivateTool(agent)
-    return ()=>{created();disposed();for(const record of [...privateTools.values()])detachPrivateTool(record.agent)}
+    const created=ctx.on('agent/created',({agent})=>{attachPrivateTool(agent);attachTemplateTool(agent)})
+    const disposed=ctx.on('agent/disposed',({agent})=>{detachPrivateTool(agent);detachTemplateTool(agent)})
+    const switched=ctx.on('session/event',(session,event)=>{
+      if(event.type!=='agent-preset/selected')return
+      const agent=ctx.agents.get(session.id)
+      if(!agent)return
+      detachTemplateTool(agent)
+      attachTemplateTool(agent)
+      if(privateOwner(agent))return
+      detachPrivateTool(agent)
+      attachLauncher(agent)
+    })
+    for(const agent of ctx.agents.list()){attachPrivateTool(agent);attachTemplateTool(agent)}
+    return ()=>{created();disposed();switched();for(const record of [...privateTools.values()])detachPrivateTool(record.agent);for(const record of [...templateTools.values()])detachTemplateTool(record.agent)}
   },'relay-room: expose member relay tool in native Session')
   async function privateSession({sessionId, parentSession, workspaceId, cwd, member, title}) {
     if (opening.has(sessionId)) return opening.get(sessionId)
@@ -390,6 +548,132 @@ export function createNative(ctx) {
     opening.set(sessionId, task)
     try { return await task } finally { opening.delete(sessionId) }
   }
+  function sourceWorkspaceOf(sessionId){
+    const ws=ctx.workspaceRegistry.list().find(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(sessionId))
+    return ws?{id:ws.id,title:ws.title||ws.path,path:ws.path}:null
+  }
+  function inspectObserved(sourceSessionId,observed){
+    const h=observed.header
+    const isReleasedDm=/^relay-dm-/.test(sourceSessionId)&&releasedChecker(sourceSessionId)
+    if(!h||h.parentSession||h.origin||h.delegationDepth>0||(/^relay-(?:dm-|room-)/.test(sourceSessionId)&&!isReleasedDm))
+      throw Error('仅支持导入普通会话的分支')
+    const events=observed.events||[]
+    let preset=h.agentPreset
+    for(let i=events.length-1;i>=0;i--){
+      if(events[i]?.type==='agent-preset/selected'){preset=events[i].data?.agentPreset;break}
+    }
+    if(preset===PRESET)throw Error('不能导入 Relay Room 内部预设会话')
+    const effectivePreset=preset||ctx.agentPresets.defaultId
+    if(!effectivePreset||effectivePreset===PRESET)throw Error('请在 DSH 选择普通会话默认预设')
+    const atSeq=latestCompletedBoundary(events)
+    if(atSeq===undefined)throw Error('该普通会话还没有已完成的对话轮次，无法作为分支导入')
+    let title='',modelSelection=null
+    const live=ctx.agents.get(sourceSessionId)
+    if(live){
+      title=ctx.sessionTitle?.get?.(live.session)?.title||''
+      const cur=live.model?.current?.()
+      if(cur?.provider&&cur?.model)modelSelection={provider:cur.provider,model:cur.model,effort:cur.reasoningEffort||''}
+    }
+    for(let i=events.length-1;i>=0&&(!title||!modelSelection);i--){
+      const e=events[i]
+      if(!title&&e?.type==='session/title'&&e.data?.title)title=String(e.data.title)
+      if(!modelSelection&&e?.type==='model/selection'&&e.data?.provider&&e.data?.model)
+        modelSelection={provider:e.data.provider,model:e.data.model,effort:e.data.reasoningEffort||''}
+    }
+    const ws=sourceWorkspaceOf(sourceSessionId)
+    return {preset:effectivePreset,atSeq,title,model:modelSelection,sourceWorkspaceId:ws?.id||'',sourceWorkspaceTitle:ws?.title||''}
+  }
+  async function inspectImportSource(sourceSessionId){
+    if(closed||!sourceSessionId||typeof sourceSessionId!=='string')throw Error('请指定要导入的普通会话')
+    if(/^relay-(?:dm-|room-)/.test(sourceSessionId)&&!releasedChecker(sourceSessionId))throw Error('仅支持导入普通会话的分支')
+    if(ctx.workspaceRegistry.archivedSessionIds.includes(sourceSessionId))throw Error('源会话已归档，请先恢复后再导入分支')
+    const observed=await ctx.sessionQuery.observeSession(sourceSessionId)
+    try{return inspectObserved(sourceSessionId,observed)}
+    finally{observed?.[Symbol.dispose]?.()}
+  }
+  async function importCandidates(){
+    const archived=new Set(ctx.workspaceRegistry.archivedSessionIds||[])
+    const bySession=new Map()
+    for(const w of ctx.workspaceRegistry.list()){
+      const rec=ctx.workspaceRegistry.get(w.id)
+      for(const id of rec?.sessionIds||[])bySession.set(id,{workspaceId:w.id,workspaceTitle:w.title||w.path,workspacePath:w.path})
+    }
+    const items=[],seen=new Set()
+    const push=(h)=>{
+      const id=h?.id
+      if(!id||seen.has(id)||archived.has(id)||(/^relay-(?:dm-|room-)/.test(id)&&!releasedChecker(id)))return
+      if(h.parentSession||h.origin||h.delegationDepth>0)return
+      const live=ctx.agents.get(id)
+      if(live&&sessionPreset(live)===PRESET)return
+      seen.add(id)
+      const ws=bySession.get(id)
+      items.push({
+        id,
+        workspaceId:ws?.workspaceId||'',
+        workspaceTitle:ws?.workspaceTitle||'',
+        cwd:h.cwd||ws?.workspacePath||'',
+        createdAt:h.createdAt||0,
+      })
+    }
+    for(const agent of ctx.agents.list())push(agent.session?.header)
+    for(const {header:h} of await ctx.sessionPersistence.list())push(h)
+    return items.sort((a,b)=>b.createdAt-a.createdAt)
+  }
+  async function forkMemberSession({sourceSessionId,sessionId,parentSession,workspaceId,cwd,member,title}){
+    if(opening.has(sessionId))return opening.get(sessionId)
+    const task=(async()=>{
+      const ws=ctx.workspaceRegistry.get(workspaceId)
+      if(closed||!ws||ws.path!==cwd||!sessionId.startsWith('relay-dm-')||!sessionId.endsWith('-main')||!ws.sessionIds.includes(parentSession))
+        throw Error('群聊工作区或入口已变化')
+      if(ctx.workspaceRegistry.archivedSessionIds.includes(sessionId))throw Error('成员会话已归档，请先恢复')
+      if(!sourceSessionId||sourceSessionId===sessionId)throw Error('无效的源会话')
+      if(ctx.workspaceRegistry.archivedSessionIds.includes(sourceSessionId))throw Error('源会话已归档，请先恢复后再导入分支')
+      const existing=ctx.agents.get(sessionId)?.session.header??(await ctx.sessionPersistence.stat(sessionId))?.header
+      if(existing)throw Error('目标成员会话已存在，无法重复导入分支')
+      const catalog=await models()
+      const observed=await ctx.sessionQuery.observeSession(sourceSessionId)
+      let info,child
+      try{
+        info=inspectObserved(sourceSessionId,observed)
+        const requested=member?.model&&member?.provider?{provider:member.provider,model:member.model,effort:member.effort||''}:info.model
+        const route=(requested&&catalog.find(x=>x.provider===requested.provider&&x.model===requested.model))||
+          (info.model&&catalog.find(x=>x.provider===info.model.provider&&x.model===info.model.model))||
+          catalog.find(x=>x.default)||catalog[0]
+        if(!route)throw Error('没有可用的模型，请先在 DSH 中配置模型')
+        const selection={provider:route.provider,model:route.model}
+        const effort=requested?.effort||''
+        if(effort&&route.efforts.includes(effort))selection.reasoningEffort=effort
+        if(!observed.data?.fork)throw Error('当前 DSH 版本不支持原生会话分支')
+        child=await observed.data.fork(sessionId,{at:info.atSeq,meta:{cwd,agentPreset:info.preset}})
+        const setup=async(scope,agent)=>{
+          if(hasPending(agent))throw Error('分支会话存在待发送消息')
+          await ctx.agentPresets.mount(scope,info.preset)
+          scope.on('agent/pre-step',async()=>({kind:'enter',messages:[]}))
+          scope.on('session/event',(session,event)=>{if(session===agent.session&&event.type==='step/start')agent.cancel({kind:'user'})})
+        }
+        const handle=await ctx.agents.createFromData(child,{mode:'create',agentOptions:{provider:'relay-room-navigation',model:'navigation-only'},setup})
+        try{
+          const {agent}=handle
+          if(!memberHeader(sessionId,agent.session.header,parentSession))throw Error('分支成员会话类型与预期不符')
+          agent.model.select(selection)
+          ctx.sessionTitle.rename(agent.session,title)
+          await ws.attachSession(sessionId)
+        }finally{await handle.dispose()}
+        return {
+          sessionId,
+          provider:selection.provider,
+          model:selection.model,
+          effort:selection.reasoningEffort||'',
+          atSeq:info.atSeq,
+          sourceTitle:info.title,
+          sourceWorkspaceId:info.sourceWorkspaceId,
+          sourceWorkspaceTitle:info.sourceWorkspaceTitle,
+        }
+      }finally{observed?.[Symbol.dispose]?.()}
+    })()
+    opening.set(sessionId,task)
+    try{return await task}finally{opening.delete(sessionId)}
+  }
 
   async function deliver(options) {
     const { sessionId, workspaceId, cwd, requestId, parentSession, ownerId, signal,
@@ -426,13 +710,14 @@ export function createNative(ctx) {
     const live=ctx.agents.get(sessionId)
     const handle=live?null:await ctx.agents.resume({setup,agentOptions:catalog.default,signal,resumeSessionId:sessionId})
     const agent=live||handle.agent
-    let restorePrivateTool
+    let restorePrivateTool,restoreTemplateTool
     const stop = () => {if(!state.reason&&state.started)agent.cancel({ kind: 'user' }, { keepInbox: true })}
     try {
       await checkHistory(agent.session,ownerId,requestId)
       signal.throwIfAborted()
       if (!bound(agent) || agent.status !== 'idle' || hasPending(agent) || state.invalid) throw new Error('原生会话已被占用')
       restorePrivateTool=privateTools.get(agent.id)?.suspend?.()
+      restoreTemplateTool=templateTools.get(agent.id)?.suspend?.()
       const route=agent.model.current()
       const {provider,model,reasoningEffort:effort}=route||{}
       const selection=flatten(catalog).find(m=>m.provider===provider&&m.model===model)
@@ -472,7 +757,7 @@ export function createNative(ctx) {
       state.invalid = true
       signal.removeEventListener('abort', stop)
        try{for(const release of state.cleanup.reverse())release()}finally{
-         try{await handle?.dispose()}finally{if(!handle)restorePrivateTool?.()}
+         try{await handle?.dispose()}finally{if(!handle){restorePrivateTool?.();restoreTemplateTool?.()}}
        }
     }
   }
@@ -491,39 +776,84 @@ export function createNative(ctx) {
     for (const item of current) item.abort.abort()
     await Promise.allSettled(current.map(item => item.done))
   }
-  async function ownedSessions(r,cwd){
-    const anchor='relay-room-nav-'+r.id
+  async function ownedSessions(r,cwd,exclude=new Set()){
+    const anchor=makeAnchorId(r.id)
     const legacy=new Set(r.members.flatMap(m=>[m.sessionId,...(m.legacyIds||[])]))
-    const dm=new RegExp(`^relay-dm-${r.id}-([a-f0-9-]{36})-(\\d+)(-side2?|-main)?$`)
+    const deleted=new Set(r.deletedSessions||[])
     const ids=[]
     for(const {header:h} of await ctx.sessionPersistence.list()){
-      const id=h.id,match=dm.exec(id)
+      const id=h.id,parsed=parseAnyDmId(id),sameRoom=parsed?.roomId===r.id?parsed:null
+      if(id!==anchor&&exclude.has(id))continue
       const child=h.parentSession===anchor&&h.origin==='side'
-      if(id!==anchor&&!match&&!child&&!legacy.has(id))continue
-      const direct=match&&r.members.some(m=>m.id===match[1]&&Number(match[2])<=m.generation)
+      if(id!==anchor&&!sameRoom&&!child&&!legacy.has(id)&&!deleted.has(id))continue
+      const direct=sameRoom&&(r.members.some(m=>m.id===sameRoom.memberId&&sameRoom.generation<=m.generation)||deleted.has(id))
       const group=h.agentPreset===PRESET&&(id===anchor?!h.parentSession:child||legacy.has(id)&&!h.parentSession)
-      const owned=direct&&(match[3]==='-main'?memberHeader(id,h,anchor):child||(!h.parentSession&&!match[3]))
-      if(h.cwd!==cwd||h.isSeeded||!(owned||group))throw Error('存在无法确认归属的关联会话，已停止解散')
+      const owned=direct&&(sameRoom.suffix==='-main'?memberHeader(id,h,anchor):child||(!h.parentSession&&!sameRoom.suffix))
+      if(h.cwd!==cwd||!(owned||group)||(h.isSeeded&&!(owned&&sameRoom?.suffix==='-main')))throw Error('存在无法确认归属的关联会话，已停止解散')
       const a=ctx.agents.get(id)
       if(opening.has(id)||active.has(id)||a&&(a.status!=='idle'||hasPending(a)))throw Error('有成员会话正在运行或排队，请先停止')
       ids.push(id)
     }
     return ids.sort((a,b)=>Number(a===anchor)-Number(b===anchor)||a.localeCompare(b))
   }
-  // Discover pre-upgrade generations too. Listing must never resume or create an Agent.
-  async function pastSessions({workspaceId,cwd,roomId,memberId,generation}){
-    const ws=ctx.workspaceRegistry.get(workspaceId),anchor='relay-room-nav-'+roomId
-    if(!ws||ws.path!==cwd||!ws.sessionIds.includes(anchor))throw Error('群聊工作区已变化')
-    const prefix=`relay-dm-${roomId}-${memberId}-`,rows=[]
-    const archived=new Set(ctx.workspaceRegistry.archivedSessionIds)
+  async function memberOwnedSessions({roomId,memberId,generation,cwd,exclude=new Set()}){
+    const anchor=makeAnchorId(roomId)
+    const ids=[]
     for(const {header:h} of await ctx.sessionPersistence.list()){
-      if(!h.id.startsWith(prefix)||h.cwd!==cwd||!memberHeader(h.id,h,anchor))continue
-      const match=/^([1-9]\d*)-(main|side2?)$/.exec(h.id.slice(prefix.length))
-      if(!match||Number(match[1])>=generation)continue
+      const id=h.id,parsed=parseAnyDmId(id)
+      if(!parsed||parsed.roomId!==roomId||parsed.memberId!==memberId||exclude.has(id)||parsed.generation>generation)continue
+      if(h.cwd!==cwd)continue
+      const ok=parsed.suffix==='-main'?memberHeader(id,h,anchor):!h.isSeeded&&h.origin==='side'&&h.parentSession===anchor
+      if(!ok)continue
+      ids.push(id)
+    }
+    return ids.sort((a,b)=>a.localeCompare(b))
+  }
+  async function releaseSessions({workspaceId,cwd,sessionIds,titles={}}){
+    const ws=ctx.workspaceRegistry.get(workspaceId)
+    if(closed||!ws||ws.path!==cwd)throw Error('工作区状态已变化')
+    const released=[]
+    for(const id of sessionIds||[]){
+      if(!isDmId(id))continue
+      const live=ctx.agents.get(id)
+      const header=live?.session?.header??(await ctx.sessionPersistence.stat(id))?.header
+      if(!header||header.cwd!==cwd)continue
+      if(live)detachPrivateTool(live)
+      if(!ws.sessionIds.includes(id))await ws.attachSession(id)
+      if(live&&titles[id])ctx.sessionTitle?.rename?.(live.session,titles[id])
+      released.push(id)
+    }
+    return released
+  }
+  // Discover pre-upgrade generations too. Listing must never resume or create an Agent.
+  async function pastSessions({workspaceId,cwd,roomId,memberId,generation,includeCurrent=false}){
+    const ws=ctx.workspaceRegistry.get(workspaceId),anchor=makeAnchorId(roomId)
+    if(!ws||ws.path!==cwd||!ws.sessionIds.includes(anchor))throw Error('群聊工作区已变化')
+    const rows=[],archived=new Set(ctx.workspaceRegistry.archivedSessionIds)
+    for(const {header:h} of await ctx.sessionPersistence.list()){
+      const parsed=parseDmId(h.id)
+      if(!parsed||parsed.roomId!==roomId||parsed.memberId!==memberId||h.cwd!==cwd||!memberHeader(h.id,h,anchor))continue
+      if(parsed.generation<1||(includeCurrent?parsed.generation>generation:parsed.generation>=generation))continue
       const status=archived.has(h.id)?'archived':ws.sessionIds.includes(h.id)?'available':'detached'
-      rows.push({id:h.id,generation:Number(match[1]),status})
+      rows.push({id:h.id,generation:parsed.generation,status,...(releasedChecker?.(h.id)?{released:true}:{})})
     }
     return rows.sort((a,b)=>b.generation-a.generation)
+  }
+  async function setSessionArchived(sessionId,archived){
+    if(archived)await ctx.workspaceRegistry?.archiveSession?.(sessionId)
+    else await ctx.workspaceRegistry?.unarchiveSession?.(sessionId)
+  }
+  function workspaceSessionIds(workspaceId){
+    return ctx.workspaceRegistry?.get?.(workspaceId)?.sessionIds||[]
+  }
+  function bindHost({privateTool,launch,templateTool,isReleased}={}){
+    if(isReleased)releasedChecker=isReleased
+    if(privateTool)privateRelayHandler=privateTool
+    if(launch)launchHandler=launch
+    if(templateTool){
+      templateHandler=templateTool
+      for(const agent of ctx.agents.list())attachTemplateTool(agent)
+    }
   }
   async function verifyOutput(output,turn,index){
     const reader=await ctx.sessionPersistence.open(output.sessionId,'read')
@@ -557,5 +887,5 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id)
     return agent?.status==='running'&&!hasPending(agent)?agent.whenIdle():null
   }
-  return { models, run, busy, idleSignal, privateSession, pastSessions, memberReply, verifyOutput, ownedSessions, setPrivateRelayHandler(fn){privateRelayHandler=fn}, dispose }
+  return { models, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
 }

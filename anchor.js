@@ -1,10 +1,10 @@
 // A native Workspace row is backed by a real Session, not by a participant.
 // rc.2's sessionListMetadata only clears `blank` on turn/start. The native
 // driver explicitly supports completing a first turn with zero entered steps.
-const prefix = 'relay-room-nav-'
-const preset = 'relay-room'
-const isAnchor = session => session.header.agentPreset === preset &&
-  /^relay-room-nav-[0-9a-f-]{36}$/i.test(session.id) && !session.header.parentSession && !session.header.isSeeded
+import { PRESET, anchorId, isAnchorId, isUuid } from './protocol.js'
+
+const isAnchor = session => session.header.agentPreset === PRESET &&
+  isAnchorId(session.id) && !session.header.parentSession && !session.header.isSeeded
 
 export function createAnchor(ctx) {
   const pending = new Map()
@@ -35,7 +35,7 @@ export function createAnchor(ctx) {
       if (stored && (!isAnchor({id: sessionId,header: stored.header}) || stored.header.cwd !== cwd)) throw Error('群聊导航标识冲突')
       const setup = async (scope, agent) => {
         check(agent)
-        await ctx.agentPresets.mount(scope, preset)
+        await ctx.agentPresets.mount(scope, PRESET)
         scope.tools.restrict({allow:[]})
         scope.tools.guard(()=> '导航会话不执行工具')
         // Never allow a provider call, even if another pre-step listener rewrites the decision.
@@ -45,7 +45,7 @@ export function createAnchor(ctx) {
       }
       const agentOptions = {provider:'relay-room-navigation',model:'navigation-only'}
       handle = stored ? await ctx.agents.resume({resumeSessionId:sessionId,agentOptions,setup}) :
-        await ctx.agents.create({sessionId,meta:{cwd,agentPreset:preset},agentOptions,setup})
+        await ctx.agents.create({sessionId,meta:{cwd,agentPreset:PRESET},agentOptions,setup})
     }
     const agent = active || handle.agent
     try {
@@ -69,8 +69,8 @@ export function createAnchor(ctx) {
     }
   }
   return async function ensure(room,cwd) {
-    const id = prefix + room.id
-    if (!/^[0-9a-f-]{36}$/i.test(room.id) || (room.anchorId && room.anchorId !== id)) throw Error('无效群聊导航标识')
+    const id = anchorId(room.id)
+    if (!isUuid(room.id) || (room.anchorId && room.anchorId !== id)) throw Error('无效群聊导航标识')
     const previous=pending.get(id)
     if(previous && previous.name===room.name && previous.cwd===cwd) return previous.promise
     const promise=(previous?.promise ?? Promise.resolve()).then(()=>upsert(room,cwd,id))
