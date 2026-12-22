@@ -5,6 +5,7 @@ import {lookup,lookupActions} from './lookup.js'
 import {bounded,infer,manualPlan} from './intent.js'
 import {anchorId as makeAnchorId,dmId as makeDmId,isDmId,parseDmId} from './protocol.js'
 const approved=Symbol('server-approved route')
+const launchAuth=Symbol('confirmed ordinary session operation')
 const posted=Symbol('persisted public input')
 function userRow(r,b,text,fields){
   return b[posted]?Object.assign(b[posted],fields):broadcast(r,text,fields)
@@ -1246,18 +1247,28 @@ export function createEngine(store,native,ensure){
           prepared.push({...item,provider:item.provider||info?.model?.provider||'',model:item.model||info?.model?.model||'',effort:item.effort??info?.model?.effort??''})
         }else prepared.push(item)
       }
-      const r=createRoom(ws,{...b,members:prepared});if(b.opId)r.ops.push(str(b.opId,128));store.save(ws,r);const s=slot(r);await link(s)
+      const r=createRoom(ws,{...b,members:prepared})
+      if(b[launchAuth]&&b.settings)settings(r,b.settings)
+      b[launchAuth]?.()
+      for(const {index} of imports)r.members[index].fresh=false // never replace an interrupted fork with a blank Session
+      if(b.opId)r.ops.push(str(b.opId,128));store.save(ws,r);const s=slot(r);await link(s)
       if(imports.length){
         check(r.anchorId&&!r.linkError,r.linkError||'群聊入口绑定失败，未能导入分支')
         s.opening=(s.opening||0)+1
         try{
           for(const {index,sourceSessionId} of imports){
             const m=r.members[index]
-            const forked=await native.forkMemberSession({sourceSessionId,sessionId:m.sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{...m},title:`私聊 · ${m.name} ｜ ${r.name}`})
+            b[launchAuth]?.()
+            const forked=await native.forkMemberSession({sourceSessionId,sessionId:m.sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{...m},title:`私聊 · ${m.name} ｜ ${r.name}`,boundary:b[launchAuth]?specs[index].boundary:undefined,validate:b[launchAuth]})
             m.fresh=false;m.provider=forked.provider;m.model=forked.model;m.effort=forked.effort||''
             m.importedFrom={sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}
+            save(s)
           }
+        }catch(err){
+          const failed=imports.map(x=>r.members[x.index]).filter(m=>!m.importedFrom)
+          for(const m of failed)m.removed=true
           save(s)
+          throw Error(`群「${r.name}」已创建 (${r.id})；已导入：${r.members.filter(m=>m.importedFrom).map(m=>m.name).join('、')||'无'}；未完成：${failed.map(m=>m.name).join('、')}。未发起讨论，请检查已有群，不要重复建群。${err.message}`)
         }finally{s.opening--}
       }
       return view(s)
@@ -1462,7 +1473,7 @@ export function createEngine(store,native,ensure){
       addMember(structuredClone(r),{...b,id,member:draftMember})
       s.opening=(s.opening||0)+1
       try{
-        const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:draftMember,title:`私聊 · ${str(draftMember.name,32)} ｜ ${r.name}`})
+        const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:draftMember,title:`私聊 · ${str(draftMember.name,32)} ｜ ${r.name}`,boundary:b[launchAuth]?draftMember.boundary:undefined,validate:b[launchAuth]})
         check(!closed&&rooms.get(r.id)===s&&!r.archived&&!r.dissolving&&!r.dissolved&&b.rev===r.rev,'群聊状态已变化，请刷新后重试')
         addMember(r,{...b,id,member:{...draftMember,provider:forked.provider,model:forked.model,effort:forked.effort||''},imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}})
         r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
@@ -1539,75 +1550,221 @@ export function createEngine(store,native,ensure){
   async function dispose(){closed=true;for(const s of rooms.values()){s.recognizing?.abort();s.dispatch?.abort()}for(const s of rooms.values())if(pending(s.r)){stop(s);try{save(s)}catch{}}
     await Promise.allSettled([...jobs]);await native.dispose();store.dispose()}
   const proposals=new Map()
+  const visibleConfig=m=>{
+    const live=m.sessionId&&native.memberRoute?.(m.sessionId)
+    return {name:m.name,provider:live?.provider??m.provider,model:live?.model??m.model,effort:live?live.reasoningEffort||'':m.effort||'',hint:m.hint||''}
+  }
+  const memberOptions=['name','provider','model','effort','hint','muted','canInvite','allowInvites','canDirect']
+  function checkedRoute(m,catalog){
+    const route=catalog.find(x=>x.provider===m.provider&&x.model===m.model)
+    check(route,'请从 catalog 选择实际可用模型')
+    check(!m.effort||route.efforts?.includes(m.effort),'所选模型不支持该推理强度')
+  }
+  async function resolveMembers(input,sessionId,r,catalog,validate,lookup){
+    check(!(input.templateId&&input.reuseRoomId),'模板和复用群只能选择一种')
+    let specs=[]
+    if(input.templateId){
+      const tpl=store.templates?.({mode:'list'})?.find(t=>t.id===input.templateId)
+      check(tpl,'模板不可用');specs=tpl.members.map(visibleConfig)
+    }else if(input.reuseRoomId)specs=lookup(input.reuseRoomId).members.filter(m=>!m.removed).map(visibleConfig)
+    const replaced=new Set(),baseCount=specs.length
+    for(const item of input.members||[]){
+      check(item&&Object.keys(item).every(k=>[...memberOptions,'source','sourceSessionId','replace'].includes(k)),'成员字段无效')
+      if(!item.replace){specs.push(item);continue}
+      const i=specs.findIndex((m,j)=>j<baseCount&&m.name===item.replace)
+      check(i>=0&&!replaced.has(i),'找不到可替换的成员或重复指定');replaced.add(i)
+      const {replace,...patch}=item
+      const branch=patch.sourceSessionId||['current','session'].includes(patch.source)
+      specs[i]={...(branch?{name:replace,hint:specs[i].hint}:specs[i]),...(patch.model?{effort:''}:{}),...patch}
+    }
+    const sources=new Map(),taken={members:[...(r?.members||[])]},out=[]
+    for(const [i,spec] of specs.entries()){
+      const source=spec.source??(spec.sourceSessionId?'session':'new')
+      check(['new','current','session'].includes(source)&&(!spec.sourceSessionId||source==='session'),'成员来源冲突')
+      const id=source==='current'?sessionId:source==='session'?str(spec.sourceSessionId,128):null
+      if(id&&!sources.has(id)){
+        check(native.inspectImportSource&&native.forkMemberSession,'当前环境不支持原生分支')
+        sources.set(id,await native.inspectImportSource(id));validate()
+      }
+      const info=sources.get(id)
+      if(id)check(info&&Number.isSafeInteger(info.atSeq),'来源会话没有安全分支点')
+      check(!!spec.model===!!spec.provider,'提供方和模型须成对指定')
+      const route=spec.model?spec:info?.model||catalog[i%catalog.length]
+      check(route,'没有可用模型')
+      const name=spec.name?str(spec.name,32):uniqueMemberName(taken,info?.title||route.model)
+      const m={name:taken.members.some(x=>x.handle.toLowerCase()===name.toLowerCase())?uniqueMemberName(taken,name):name,
+        source,provider:route.provider,model:route.model,effort:spec.effort??(info?.model?.model===route.model&&info.model.provider===route.provider?info.model.effort:'')??'',hint:spec.hint??''}
+      for(const key of memberOptions.slice(5))if(spec[key]!==undefined){check(typeof spec[key]==='boolean','成员权限须为开关');m[key]=spec[key]}
+      if(info)Object.assign(m,{sourceSessionId:id,sourceTitle:info.title,sourceWorkspaceTitle:info.sourceWorkspaceTitle,boundary:{atSeq:info.atSeq,preset:info.preset,sourceWorkspaceId:info.sourceWorkspaceId}})
+      checkedRoute(m,catalog);taken.members.push({handle:m.name});out.push(m)
+    }
+    return out
+  }
   async function launch({workspaceId,sessionId,text,turn,validate,input={}}){
     validate()
     const catalog=await native.models()
     validate()
-    const ws=store.list().find(w=>w.id===workspaceId)
+    const scope=JSON.stringify([workspaceId,sessionId])
+    const confirmed=input.action==='confirm'
+    const previous=proposals.get(scope)
+    if(previous&&turn>previous.turn&&text.trim()!==previous.phrase)proposals.delete(scope)
+    if(!confirmed&&!['catalog','sessions','inspect_session','room_info'].includes(input.action))proposals.delete(scope)
+    if(confirmed){
+      const saved=proposals.get(scope)
+      check(saved&&saved.until>Date.now()&&text.trim()===saved.phrase&&turn>saved.turn,'需要本人在本会话回复有效确认短语')
+      proposals.delete(scope);input=saved.input
+    }
+    const origin=workspaceId,workspaces=store.list()
+    workspaceId=input.workspaceId||origin
+    const ws=workspaces.find(w=>w.id===workspaceId)
     check(ws&&!ws.error,ws?.error||'工作区不可用')
-    const scope=workspaceId+':'+sessionId
-    const opId=str(`launch:${sessionId}:${number(turn,0,Number.MAX_SAFE_INTEGER)}`,128)
-    if(input.action==='catalog'){
-      check(/群|模型|成员|模板|relay room/iu.test(text),'请明确要求查询群聊、模板或模型')
-      return {models:catalog,templates:store.templates?.({mode:'list'})??[],rooms:!ws.enabled?[]:ws.rooms.map(({id,name})=>{
+    const opId=str('launch:'+sessionId+':'+number(turn,0,Number.MAX_SAFE_INTEGER),128)
+    const lookup=id=>{
+      const room=ws.enabled&&ws.rooms.some(x=>x.id===id)&&open(workspaceId,id).r
+      check(room&&!room.dissolved&&!room.dissolving,'当前工作区未找到此群');return room
+    }
+    const {action,roomId}=input
+    if(['catalog','sessions','inspect_session','room_info'].includes(action)){
+      check(/群|模型|成员|模板|会话|分支|对话|relay room|session|group/iu.test(text),'请明确要求查询群聊、会话、模板或模型')
+      if(workspaceId!==origin)check(/跨|其他|其它|别的|工作区|workspace/iu.test(text)||ws.title&&text.includes(ws.title),'请明确授权查询其他工作区')
+      if(action==='catalog')return {workspaceId,workspaces:workspaces.map(({id,title})=>({id,title})),models:catalog,templates:store.templates?.({mode:'list'})??[],rooms:!ws.enabled?[]:ws.rooms.map(({id,name})=>{
         const r=rooms.get(id)?.r??store.load(workspaceId,id)
-        return {id,name,archived:r.archived,status:r.run?.status,members:r.members.filter(m=>!m.removed).map(({name,model,provider})=>({name,model,provider}))}
+        return {id,name,archived:r.archived,status:r.run?.status,members:r.members.filter(m=>!m.removed).map(m=>{const {name,provider,model,effort}=visibleConfig(m);return {name,provider,model,effort}})}
       })}
+      if(action==='room_info'){
+        const r=lookup(roomId)
+        return {roomId,name:r.name,settings:r.settings,members:directory(r).map(x=>({...x,...visibleConfig(member(r,x.id))}))}
+      }
+      const id=input.sourceSessionId||sessionId
+      if(action==='inspect_session'){
+        const info=await native.inspectImportSource(id);validate()
+        check(id===sessionId||info.sourceWorkspaceId===workspaceId,'请明确指定来源工作区')
+        return {id,...info}
+      }
+      const offset=number(input.offset??0,0,Number.MAX_SAFE_INTEGER),query=str(input.query??'',160,true).toLowerCase()
+      const list=(await native.importCandidates()).filter(x=>x.workspaceId===workspaceId),items=[]
+      let next=offset
+      while(next<list.length&&next-offset<40&&items.length<12){
+        validate();const item=list[next++]
+        try{
+          const info=await native.inspectImportSource(item.id)
+          if(info.sourceWorkspaceId!==workspaceId||![info.title,item.id,info.model?.model].some(v=>String(v||'').toLowerCase().includes(query)))continue
+          items.push({id:item.id,current:item.id===sessionId,createdAt:item.createdAt,...info})
+        }catch{/* blank, deleted or unavailable */}
+      }
+      validate();return {workspaceId,items,nextOffset:next<list.length?next:null}
     }
     let parsed,selectedMode
-    if(input.action){
-      const confirmed=input.action==='confirm'
-      if(confirmed){
-        const saved=proposals.get(scope)
-        check(saved&&saved.until>Date.now()&&text.trim()===saved.phrase&&turn>saved.turn,'需要本人在本会话回复有效确认短语')
-        proposals.delete(scope);input=saved.input
+    if(action){
+      check(['create','send','add','remove','results','pause','resume','stop','update_member','grant','settings'].includes(action),'无效群聊操作')
+      const r=action==='create'?null:lookup(roomId)
+      if(!confirmed&&workspaceId!==origin)check(/跨|其他|其它|别的|工作区|workspace/iu.test(text)||ws.title&&text.includes(ws.title),'请明确指定目标工作区')
+      const stamp=()=>r?JSON.stringify([['pause','stop','resume','results'].includes(action)?null:r.rev,r.run?.id,r.members.map(m=>[m.id,m.epoch,m.generation,m.removed,m.muted,visibleConfig(m)])]):null
+      if(confirmed)check(input.stamp===stamp()&&input.path===store.cwd(workspaceId),'参与者、工作区或讨论已改变，请重新确认')
+      if(!confirmed){
+        check(!input.members&&!input.templateId&&!input.reuseRoomId||['create','add'].includes(action),'请将成员配置用于 create 或 add，修改单人使用 update_member 和 patch')
+        check(!input.sourceSessionId,'请在 members 内指定分支来源')
+        check(!input.topic||['create','send'].includes(action),'主题仅适用于建群或群消息')
       }
-      const {action,roomId}=input
-      check(['create','send','add','remove','results','pause','resume','stop'].includes(action),'无效群聊操作')
-      const r=action==='create'?null:ws.enabled&&ws.rooms.some(x=>x.id===roomId)&&open(workspaceId,roomId).r
-      check(action==='create'||r&&!r.dissolved&&!r.dissolving,'当前工作区未找到此群')
-      if(confirmed&&r)check(input.runId===r.run?.id&&input.roster===JSON.stringify(r.members.map(m=>[m.id,m.name,m.epoch,m.removed,m.muted])),'参与者或讨论已改变，请重新确认')
-      const members=(input.members||[]).map(({name,provider,model})=>{
-        check(catalog.some(x=>x.provider===provider&&x.model===model),'请从 catalog 选择实际可用模型')
-        return {name:str(name,32),provider,model}
-      })
-      const targets=(input.targets||[]).map(n=>resolve(r,str(n,32)).name)
-      if(action==='add')check(members.length===1,'一次添加一位成员')
-      if(action==='remove')check(targets.length===1,'一次移出一位成员')
-      if(action==='send'||action==='create'){
-        const topic=str(input.topic,16000)
-        const intent=speech(r||{members:[]},topic)
-        check(intent.kind==='talk'&&!intent.directed,'请将参与者放在名单中，主题仅包含公开正文')
-        selectedMode=input.mode||((r?targets:members).length===1?'once':'discuss')
-        check(['once','sequence','parallel','discuss','refine','collab'].includes(selectedMode),'请选择明确的交流方式')
-        if(r)check(targets.length,'请明确传入参与成员昵称')
-        else {parsed={name:str(input.name||topic.slice(0,32),80),members,topic};createRoom(workspaceId,parsed)}
+      const targets=(input.targets||[]).map(n=>r?resolve(r,str(n,32)).name:str(n,32))
+      const members=confirmed?input.members:['create','add'].includes(action)?await resolveMembers(input,sessionId,r,catalog,validate,lookup):[]
+      validate()
+      for(const m of members){
+        checkedRoute(m,catalog)
+        if(!confirmed&&m.sourceSessionId&&m.sourceSessionId!==sessionId&&m.boundary.sourceWorkspaceId!==origin)check(/跨|其他|其它|别的|工作区|workspace/iu.test(text)||m.sourceWorkspaceTitle&&text.includes(m.sourceWorkspaceTitle),'请明确授权跨工作区导入')
+        if(confirmed&&m.sourceSessionId){
+          const info=await native.inspectImportSource(m.sourceSessionId);validate()
+          check(info.atSeq>=m.boundary.atSeq&&info.sourceWorkspaceId===m.boundary.sourceWorkspaceId&&info.preset===m.boundary.preset,'来源分支已变化，请重新确认')
+        }
       }
+      const config=input.settings||{}
+      if(input.settings){
+        check(['settings','create'].includes(action)&&Object.keys(config).every(k=>['description','notice','subject','rounds','budget','background','hidePrivateSessions','privateLookup','liveUpdates','historyIndex','adaptive','syncTokens','recent','reserve','syncMode','auto','sticky','pinned','muted','defaultPolicy','routerModel','routerEffort'].includes(k)||k==='name'&&r),'不支持的群设置')
+        if(config.routerModel)check(catalog.some(x=>JSON.stringify([x.provider,x.model])===config.routerModel&&(!config.routerEffort||x.efforts?.includes(config.routerEffort))),'识别模型或强度不可用')
+      }
+      let op,topic
+      if(action==='add'){
+        check(members.length===1,'一次添加一位成员')
+        const {history='none',ranges,count,summary,shareGoal,shareGoalHistory}=input
+        check(['none','all','summary','recent','selected'].includes(history),'无效历史范围')
+        op={action,member:members[0],sourceSessionId:members[0].sourceSessionId,history,ranges,count,summary,shareGoal,shareGoalHistory}
+        addMember(structuredClone(r),op)
+      }else if(['remove','grant','update_member'].includes(action)){
+        check(targets.length===1,'请指定一位成员')
+        const m=resolve(r,targets[0]),id=m.id
+        if(action==='grant'){
+          ranges(input.ranges,r.messages.length);op={action,id,ranges:input.ranges}
+        }else{
+          const patch=action==='remove'?{removed:true}:{...input.patch}
+          if(action==='update_member'){
+            check(Object.keys(patch).length&&Object.keys(patch).every(k=>memberOptions.includes(k)&&patch[k]!=null),'无效成员配置，不能重置或删除会话')
+            check(!pending(r)||Object.keys(patch).every(k=>k==='muted'),'请先停止讨论再修改成员')
+            if('muted' in patch)check(typeof patch.muted==='boolean','静音须为开关')
+            if(['model','provider','effort'].some(k=>k in patch)){
+              check(('provider' in patch)===('model' in patch),'模型与提供方须成对指定')
+              const live=visibleConfig(m)
+              Object.assign(patch,{provider:patch.provider??live.provider,model:patch.model??live.model,effort:patch.effort??''})
+              checkedRoute(patch,catalog)
+            }
+          }
+          op={action:'member',id,patch};updateMember(structuredClone(r),op)
+        }
+      }else if(action==='settings'){
+        check(Object.keys(config).length,'请输入群设置');settings(structuredClone(r),config);op={action,patch:config}
+      }else if(action==='send'||action==='create'){
+        topic=action==='create'&&!input.topic?.trim()?undefined:str(input.topic,16000)
+        if(!r){
+          check(members.length,'请至少选择一名成员')
+          parsed={name:str(input.name||topic?.slice(0,32)||'AI 群聊',80),members,topic,targets,settings:config}
+          const draft=createRoom(workspaceId,parsed);settings(draft,config)
+          for(const n of targets)resolve(draft,n)
+        }
+        if(topic){
+          check(!privateAddress(r||{members:[]},topic),'禁止发布私聊')
+          if(!targets.length&&r&&input.mode&&input.mode!=='auto')targets.push(...r.members.filter(m=>!m.removed&&!m.muted).map(m=>m.name))
+          selectedMode=input.mode||(targets.length||!native.classify?((targets.length||members.length)===1?'once':'discuss'):'auto')
+          check(['auto','once','sequence','parallel','discuss','refine','collab'].includes(selectedMode),'请选择明确的交流方式')
+          if(selectedMode==='auto')check(!targets.length&&!!native.classify,'自动识别需要可用的识别服务且不指定名单')
+          else check((targets.length||!r&&members.filter(m=>!m.muted).length)>=(multi(selectedMode)?2:1),'参与成员不足')
+          op={action:selectedMode==='auto'?'post':'send',manual:selectedMode!=='auto',text:topic,targets,mode:selectedMode,toolPolicy:'chat'}
+        }
+      }else op={action:'control',command:action,runId:r.run?.id}
       if(!confirmed){
         check(!/^(?:不要|别|如果|假设|举例)/u.test(text.trim()),'没有明确操作授权')
         const phrase='确认群聊操作 '+uuid().slice(0,8)
         for(const [k,v] of proposals)if(v.until<Date.now())proposals.delete(k)
-        proposals.set(scope,{phrase,turn,until:Date.now()+300000,input:{action,roomId,name:parsed?.name,members,targets,topic:input.topic,mode:selectedMode,runId:r?.run?.id,roster:r?JSON.stringify(r.members.map(m=>[m.id,m.name,m.epoch,m.removed,m.muted])):undefined}})
-        return {status:'尚未执行，请展示完整计划，5 分钟内本人回复确认短语',action,room:r?.name||parsed?.name,members,targets,publicText:input.topic,mode:selectedMode,phrase}
+        const data={...input,workspaceId,path:store.cwd(workspaceId),name:parsed?.name,members,targets,topic,mode:selectedMode,stamp:stamp()}
+        proposals.set(scope,{phrase,turn,until:Date.now()+300000,input:structuredClone(data)})
+        return {status:'尚未执行。展示全部配置、来源与分支点、权限及公开正文，5 分钟内本人回复确认短语。分支继承历史但不自动广播，跨模型时可能将历史发送给新提供方。',action,workspaceId,workspace:ws.title,roomId,room:r?.name||parsed?.name,members,targets,publicText:topic,mode:selectedMode,settings:input.settings,operation:r?op:undefined,startsDiscussion:!!topic,phrase}
       }
       if(r){
+        check(input.stamp===stamp(),'群聊状态已变化，请重新确认')
         if(action==='results')return {room:r.name,status:r.run?.status,publicReplies:r.messages.filter(m=>m.channel==='public'&&m.author!=='system'&&m.author!=='user'&&(!r.run||m.runId===r.run.id)).slice(-10).map(m=>({seq:m.seq,name:m.name,text:m.text.slice(0,2000)}))}
-        const op=action==='send'?{action,manual:true,text:input.topic,targets,mode:selectedMode,toolPolicy:'chat'}:action==='add'?{action,member:members[0]}:action==='remove'?{action:'member',id:resolve(r,targets[0]).id,patch:{removed:true}}:{action:'control',command:action,runId:r.run?.id}
-        const result=await rpc({...op,workspaceId,roomId,rev:r.rev,opId})
+        const rev=r.rev
+        if(action==='update_member'&&op.patch.model&&!member(r,op.id).fresh){
+          check(!r.archived&&!r.dissolving&&native.selectMemberModel,'无法安全切换原生模型')
+          await native.selectMemberModel(r,member(r,op.id),op.patch,()=>{validate();check(input.stamp===stamp(),'群聊已变化')})
+        }
+        validate()
+        const result=await rpc({...op,workspaceId,roomId,rev,opId,[launchAuth]:validate})
         return {action,roomId,name:r.name,status:result.run?.status,applied:true}
       }
-    }else parsed=launchRequest(text,catalog)
+    }else{
+      check(!Object.keys(input).length,'请指定 action');parsed=launchRequest(text,catalog)
+    }
     if(parsed.needsTopic)return parsed
     if(parsed.missing)return {status:'尚未建群，请用 catalog 核对配置，再用 create 提交拟选模型和主题供本人确认',unresolved:parsed.missing}
     const {members,name,topic}=parsed
     const draft=createRoom(workspaceId,{name,members})
-    const payload={action:'send',manual:true,workspaceId,text:topic,targets:members.map(m=>m.name),mode:selectedMode||(members.length>1?'discuss':'once'),toolPolicy:'chat'}
-    plan(draft,payload)
+    const payload={action:selectedMode==='auto'?'post':'send',manual:selectedMode!=='auto',workspaceId,text:topic,targets:parsed.targets?.length?parsed.targets:members.filter(m=>!m.muted).map(m=>m.name),mode:selectedMode||(members.length>1?'discuss':'once'),toolPolicy:'chat'}
+    if(topic&&selectedMode!=='auto')manualPlan(draft,payload)
+    validate()
     if(!ws.enabled)await rpc({action:'enable',workspaceId,enabled:true})
     validate()
-    const room=await rpc({action:'create',workspaceId,name,members,opId})
-    const result={roomId:room.id,sessionId:room.anchorId,name:room.name,members:room.members.map(({name,provider,model})=>({name,provider,model}))}
+    const room=await rpc({action:'create',workspaceId,name,members,settings:parsed.settings,opId,[launchAuth]:validate})
+    const result={workspaceId,roomId:room.id,sessionId:room.anchorId,name:room.name,members:room.members.map(({name,provider,model,effort,importedFrom})=>({name,provider,model,effort,branchAt:importedFrom?.atSeq}))}
     if(!room.anchorId||room.linkError)return {...result,status:'群已创建，入口绑定失败，未发起讨论',error:room.linkError}
+    if(!topic)return {...result,status:'群已创建，未发布主题，未启动讨论'}
     if(room.messages.length||room.run)return {...result,status:'此轮已建群，不重复发送'}
     try{
       validate()

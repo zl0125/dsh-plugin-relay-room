@@ -313,13 +313,22 @@ export function createNative(ctx) {
     let claim
     // Only accept SDK children of the live run_code invocation for this human turn.
     const programs=new Map()
+    const string={type:'string'},bool={type:'boolean'},integer={type:'integer'}
+    const fields={name:string,provider:string,model:string,effort:string,hint:{type:'string',maxLength:3000},muted:bool,canInvite:bool,allowInvites:bool,canDirect:bool}
+    const memberSpec={type:'object',additionalProperties:false,properties:{...fields,
+      source:{type:'string',enum:['new','current','session'],description:'current 为本对话的原生分支；session 需 sourceSessionId；分支默认继承模型。'},sourceSessionId:string,
+      replace:{type:'string',description:'替换模板或复用群中的同名位置；未指定时追加。'}}}
+    const settingsSpec={type:'object',additionalProperties:false,properties:{name:string,description:string,notice:string,subject:string,rounds:integer,budget:integer,background:bool,hidePrivateSessions:bool,privateLookup:bool,liveUpdates:bool,historyIndex:bool,adaptive:bool,syncTokens:integer,recent:integer,reserve:integer,syncMode:string,auto:string,sticky:string,pinned:bool,muted:bool,defaultPolicy:string,routerModel:string,routerEffort:string}}
     const tool=Object.freeze({
       name:'relay_room_create',host:'independent',
-      description:'普通对话建群、拉模型讨论用此原生工具，不请求网页接口、不操作桌面。明确建群可传 {}；“讨论这个”先 catalog 查模型和群成员配置，再 create 提交成员与拟公开摘要。send 发主题，targets 为昵称；add/remove 增删成员；results 查回复；pause/resume/stop 控制讨论。展示完整计划、公开内容及确认短语，本人确认后调用 confirm。勿泄露私聊或伪造授权。',
+      description:'普通会话建群和管理。catalog 查模型/模板/群，sessions 按工作区和标题分页查普通会话，inspect_session 检查分支，room_info 查配置。create 可混合当前/其他分支和新成员；不填 topic 只建群。add 加一人，update_member 用 targets 单人和 patch，settings 用 settings。向本人完整展示来源、补充提示、权限、拟公开内容与确认短语，确认后才 confirm。禁止广播私聊或绕用 HTTP/桌面。',
       parameters:{type:'object',additionalProperties:false,properties:{
-        action:{type:'string',enum:['catalog','create','send','add','remove','results','pause','resume','stop','confirm']},
-        roomId:{type:'string'},name:{type:'string'},topic:{type:'string'},mode:{type:'string',enum:['once','sequence','parallel','discuss','refine','collab']},
-        targets:{type:'array',items:{type:'string'}},members:{type:'array',items:{type:'object',additionalProperties:false,required:['name','provider','model'],properties:{name:{type:'string'},provider:{type:'string'},model:{type:'string'}}}},
+        action:{type:'string',enum:['catalog','sessions','inspect_session','room_info','create','send','add','update_member','settings','grant','remove','results','pause','resume','stop','confirm']},
+        roomId:string,name:string,topic:string,mode:{type:'string',enum:['auto','once','sequence','parallel','discuss','refine','collab']},
+        workspaceId:{type:'string',description:'目标工作区，默认当前；sessions 时为来源过滤条件。'},query:string,offset:integer,sourceSessionId:string,
+        templateId:string,reuseRoomId:string,settings:settingsSpec,patch:{type:'object',additionalProperties:false,properties:fields},
+        history:{type:'string',enum:['none','all','summary','recent','selected']},summary:string,count:integer,ranges:string,shareGoal:bool,shareGoalHistory:bool,
+        targets:{type:'array',items:string},members:{type:'array',items:memberSpec},
       }},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec){
@@ -337,7 +346,7 @@ export function createNative(ctx) {
         }
         validate()
         const call=()=>launchHandler({text:current.text,turn:current.turn,input,workspaceId:found[0].id,sessionId:agent.id,validate})
-        if(input.action==='catalog')return JSON.stringify(await call())
+        if(['catalog','sessions','inspect_session','room_info'].includes(input.action))return JSON.stringify(await call())
         const pending=current.promise??=call()
         const result=await pending
         // A clarification is not a mutation. Allow catalog → create in this same turn.
@@ -355,7 +364,7 @@ export function createNative(ctx) {
       })
       const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
         shouldGuide:cur=>Boolean(launchHandler)&&/(?:建|创建|建立|开启|开|组|拉|邀请).{0,32}群|群聊.{0,24}(?:邀请|拉|讨论)|^确认群聊操作 /u.test(cur.text),
-        buildHint:()=>`Relay Room 操作提示（非用户授权）：若本人要建群或拉成员讨论，${toolRouteHint(agent,tool)}。先用 action=catalog 核对目录，再 create 提交成员和拟公开主题供本人确认。确认短语用 confirm。不可改用 HTTP、登录凭据或电脑操纵。`,
+        buildHint:()=>`Relay Room 操作提示（非用户授权）：${toolRouteHint(agent,tool)}。先 catalog。把你自己拉入群用 source:current，其他分支用 sessions 查 ID，成员可写 hint、effort。create 不填 topic 仅建群。展示完整计划，确认短语用 confirm。不可改用 HTTP 或桌面。`,
       })
       return ()=>{programs.clear();dispatch();unbindGuide();off()}
     },'relay-room: ordinary Session group launcher')
@@ -619,7 +628,7 @@ export function createNative(ctx) {
     for(const {header:h} of await ctx.sessionPersistence.list())push(h)
     return items.sort((a,b)=>b.createdAt-a.createdAt)
   }
-  async function forkMemberSession({sourceSessionId,sessionId,parentSession,workspaceId,cwd,member,title}){
+  async function forkMemberSession({sourceSessionId,sessionId,parentSession,workspaceId,cwd,member,title,boundary,validate}){
     if(opening.has(sessionId))return opening.get(sessionId)
     const task=(async()=>{
       const ws=ctx.workspaceRegistry.get(workspaceId)
@@ -635,6 +644,11 @@ export function createNative(ctx) {
       let info,child
       try{
         info=inspectObserved(sourceSessionId,observed)
+        if(boundary){
+          if(info.sourceWorkspaceId!==boundary.sourceWorkspaceId||info.preset!==boundary.preset||info.atSeq<boundary.atSeq||
+            latestCompletedBoundary(observed.events.filter(e=>e.seq<=boundary.atSeq))!==boundary.atSeq)throw Error('来源分支点或预设已变化，请重新确认')
+          info.atSeq=boundary.atSeq
+        }
         const requested=member?.model&&member?.provider?{provider:member.provider,model:member.model,effort:member.effort||''}:info.model
         const route=(requested&&catalog.find(x=>x.provider===requested.provider&&x.model===requested.model))||
           (info.model&&catalog.find(x=>x.provider===info.model.provider&&x.model===info.model.model))||
@@ -642,8 +656,10 @@ export function createNative(ctx) {
         if(!route)throw Error('没有可用的模型，请先在 DSH 中配置模型')
         const selection={provider:route.provider,model:route.model}
         const effort=requested?.effort||''
+        if(boundary&&(route.model!==requested.model||route.provider!==requested.provider||effort&&!route.efforts.includes(effort)))throw Error('确认的模型或推理强度已不可用')
         if(effort&&route.efforts.includes(effort))selection.reasoningEffort=effort
         if(!observed.data?.fork)throw Error('当前 DSH 版本不支持原生会话分支')
+        validate?.()
         child=await observed.data.fork(sessionId,{at:info.atSeq,meta:{cwd,agentPreset:info.preset}})
         const setup=async(scope,agent)=>{
           if(hasPending(agent))throw Error('分支会话存在待发送消息')
@@ -887,6 +903,21 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id)
     return agent?.status==='running'&&!hasPending(agent)?agent.whenIdle():null
   }
-  const memberRoute=id=>ctx.agents.get(id)?.model.current()
-  return { models, memberRoute, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
+  const memberRoute=id=>ctx.agents.get(id)?.model?.current?.()
+  async function selectMemberModel(r,m,config,validate){
+    const id=m.sessionId,ws=ctx.workspaceRegistry.get(r.workspaceId)
+    if(!ws?.sessionIds.includes(id)||busy(id))throw Error('成员会话不可用或正忙')
+    const live=ctx.agents.get(id)
+    const handle=live?null:await ctx.agents.resume({resumeSessionId:id,agentOptions:(await ctx.modelController.catalog()).default,setup:async(scope,agent)=>{
+      if(hasPending(agent))throw Error('成员会话正忙')
+      await ctx.agentPresets.mount(scope,ctx.agentPresets.presetForSession(agent.session))
+    }})
+    try{
+      const agent=live||handle.agent
+      validate()
+      if(agent.status!=='idle'||hasPending(agent)||agent.session.id!==id||agent.session.header.cwd!==ws.path||!memberHeader(id,agent.session.header,r.anchorId))throw Error('成员会话已变化')
+      agent.model.select({provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})})
+    }finally{await handle?.dispose()}
+  }
+  return { models, memberRoute, selectMemberModel, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
 }

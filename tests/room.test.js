@@ -1181,6 +1181,28 @@ test('ordinary structured plans require a separate human confirmation bound to s
   const remove=await call({action:'remove',roomId:room.id,targets:['B']})
   await call({action:'confirm'},remove.phrase);assert.equal(room.members[1].removed,true)
 })
+test('confirmed auto launch posts once, limits public disclosure and never substitutes a failed fork',async t=>{
+  const saved=[],inputs=[],selected=[];let turn=0
+  const store={list:()=>[{id:'w',enabled:true,rooms:saved}],save(ws,r){if(!saved.includes(r))saved.push(r);r.rev++},cwd:()=>'/test',dispose(){}}
+  const native={models:async()=>[{provider:'p',model:'m',efforts:['low','high'],default:true}],
+    inspectImportSource:async id=>({title:'内部来源',sourceWorkspaceId:'w',atSeq:5,preset:'standard',model:{provider:'p',model:'m',effort:'low'}}),
+    async forkMemberSession({member}){if(member.name==='坏')throw Error('mock failure');return {...member,atSeq:5}},
+    async selectMemberModel(r,m,config,validate){validate();selected.push([m.name,config.effort])},
+    async classify(input){inputs.push(input);return {answer:{action:'record'}}},dispose(){}}
+  const api=createEngine(store,native,async r=>'relay-room-nav-'+r.id);t.after(()=>api.dispose())
+  const call=(input,text='以我的会话分支建群')=>api.launch({sessionId:'root',workspaceId:'w',input,text,turn:++turn,validate(){}})
+  const confirm=p=>call({action:'confirm'},p.phrase)
+  const config={action:'create',name:'自动讨论',topic:'仅公开这句',members:[{source:'current',name:'A',hint:'机密提示'}]}
+  const plan=await call(config);assert.equal(plan.mode,'auto');assert.equal(saved.length,0)
+  const {roomId}=await confirm(plan);await new Promise(ok=>setImmediate(ok))
+  assert.equal(saved[0].messages.length,1);assert.equal(inputs[0].text,config.topic);assert.doesNotMatch(JSON.stringify(inputs),/机密提示|内部来源/)
+  await confirm(await call({action:'update_member',roomId,targets:['A'],patch:{effort:'high'}}))
+  assert.deepEqual(selected,[['A','high']]);assert.equal(saved[0].members[0].effort,'high')
+  const plan2=await call({...config,members:[...config.members,{source:'current',name:'坏'}]})
+  await assert.rejects(confirm(plan2),/已导入：A；未完成：坏/)
+  assert.equal(saved[1].members[1].removed,true);assert.equal(saved[1].messages.length,0);assert.equal(inputs.length,1)
+  const invalidated=await call(config);await call(config);await assert.rejects(confirm(invalidated),/有效确认/)
+})
 test('ordinary human Session creates one workspace group, posts only its topic and starts chat-only turns',async t=>{
   const events=new Map(),tools=[],runs=[],saved=new Map();let enabled=false
   const agent={id:'ordinary',session:{header:{}},ctx:{effect(fn){return fn()},on(n,f){events.set(n,f);return ()=>events.delete(n)},tools:{register(tool){tools.push(tool);return ()=>tools.splice(tools.indexOf(tool),1)}}}}
@@ -1192,6 +1214,8 @@ test('ordinary human Session creates one workspace group, posts only its topic a
     {models:async()=>models.map(model=>({model,provider:'test'})),async run(o){runs.push(o);return {text:'[PASS]'}},dispose(){}},async r=>'relay-room-nav-'+r.id)
   native.setLaunchHandler(api.launch);t.after(()=>api.dispose())
   const tool=tools.find(x=>x.name==='relay_room_create');assert.ok(tool)
+  const fields=tool.parameters.properties.members.items.properties
+  assert.ok(fields.hint&&fields.effort&&fields.sourceSessionId&&fields.source.enum.includes('current'))
   agent.ctx.tools.getAll=()=>tools
   const invoke=(input={})=>tool.execute(input,{agent,name:tool.name,definition:tool,signal:new AbortController().signal})
   let turn=0
@@ -1401,6 +1425,43 @@ test('cross-workspace ordinary session branch import creates native forked membe
   assert.equal(owned.includes('src-ordinary'),false)
   const idx1=await api.rpc({action:'roomIndex'})
   assert.ok(idx1.stamp.includes(room.id+'=跨区分支群@0'))
+  let turn=0
+  const call=(input,text='建群，使用当前会话分支和其他工作区的会话')=>api.launch({sessionId:'src-ordinary',workspaceId:'ws-b',turn:++turn,input,text,validate(){}})
+  const confirm=plan=>call({action:'confirm'},plan.phrase)
+  store.list=()=>[{id:'ws-b',title:'项目B',enabled:true,rooms:[]},{id:'ws-a',title:'项目A',enabled:true,rooms:[...savedRooms.values()].map(({id,name})=>({id,name}))}]
+  store.templates=()=>[{id:'review',members:[{name:'设计',hint:'解释历史决策'},{name:'新成员',hint:'独立评审'}]}]
+  const found=await call({action:'sessions',query:'架构'})
+  assert.deepEqual(found.items.map(x=>x.id),['src-ordinary']);assert.equal(found.items[0].current,true)
+  assert.equal((await call({action:'inspect_session'})).atSeq,4)
+  const create={action:'create',name:'混合群',workspaceId:'ws-a',templateId:'review',settings:{defaultPolicy:'chat'},members:[
+    {replace:'设计',source:'current',canDirect:false},
+    {source:'session',sourceSessionId:'src-ordinary',name:'设计',provider:'p',model:'m-default',effort:'low',hint:'复查',muted:true}]}
+  const proposed=await call(create)
+  assert.equal(proposed.startsDiscussion,false);assert.equal(proposed.members[0].boundary.atSeq,4)
+  assert.equal(proposed.members[2].name,'设计_2');assert.equal(savedRooms.size,1)
+  observedLogs.get('src-ordinary').events.push({seq:6,type:'turn/end',data:{turn:2}},{seq:7,type:'turn/start',data:{turn:3}})
+  const built=await confirm(proposed),mixed=savedRooms.get(built.roomId)
+  assert.equal(mixed.workspaceId,'ws-a');assert.equal(mixed.messages.length,0);assert.equal(mixed.settings.defaultPolicy,'chat')
+  assert.deepEqual(mixed.members.map(m=>m.hint),['解释历史决策','独立评审','复查'])
+  assert.equal(mixed.members[0].canDirect,false);assert.equal(mixed.members[0].effort,'high');assert.equal(mixed.members[2].muted,true)
+  assert.deepEqual(forkedCalls.slice(-2).map(x=>x.at),[4,4]);assert.equal(new Set(mixed.members.map(m=>m.sessionId)).size,3)
+  assert.deepEqual(selectedModels.slice(-2).map(x=>x.sel.reasoningEffort),['high','low'])
+  await assert.rejects(confirm(proposed),/本人/)
+  const target={workspaceId:'ws-a',roomId:mixed.id}
+  await confirm(await call({...target,action:'add',members:[{name:'维护',source:'current',hint:'只审查',canInvite:false}]}))
+  const imported=savedRooms.get(mixed.id).members.at(-1)
+  assert.equal(imported.importedFrom.atSeq,6);assert.equal(imported.hint,'只审查');assert.equal(imported.canInvite,false)
+  await confirm(await call({...target,action:'update_member',targets:['维护'],patch:{hint:'更新提示',allowInvites:false}}))
+  const updated=await call({...target,action:'room_info'})
+  assert.equal(updated.members.at(-1).hint,'更新提示');assert.equal(updated.members.at(-1).allowInvites,false)
+  await confirm(await call({...target,action:'settings',settings:{budget:6}}));assert.equal(savedRooms.get(mixed.id).settings.budget,6)
+  const reused=await confirm(await call({workspaceId:'ws-a',action:'create',name:'复用群',reuseRoomId:mixed.id}))
+  assert.ok(savedRooms.get(reused.roomId).members.every(m=>m.fresh&&!m.importedFrom))
+  assert.equal(savedRooms.get(reused.roomId).members.at(-1).hint,'更新提示')
+  await assert.rejects(call({...create,members:[{source:'current',effort:'unknown'}]}),/推理强度/)
+  await assert.rejects(call({...target,action:'update_member',targets:['维护'],patch:{reset:true}}),/无效成员配置/)
+  const stale=await call(create);ctx.workspaceRegistry.archivedSessionIds.push('src-ordinary')
+  await assert.rejects(confirm(stale),/归档/);assert.equal(savedRooms.size,3)
 })
 test('client context menus expose workspace create, collapsible session branch import, icons and live refresh',async t=>{
   const fs=await import('node:fs')
@@ -1408,6 +1469,7 @@ test('client context menus expose workspace create, collapsible session branch i
   const code=fs.readFileSync(new URL('../client.js',import.meta.url),'utf8')
   let pluginExport
   const sandbox={
+    MutationObserver:class{observe(){} disconnect(){}},
     window:{addEventListener(){},removeEventListener(){},__ModuleLoader__:{load(def){pluginExport=def.factory(id=>{
       if(id==='react')return {createElement:(type,props,...children)=>({type,props,children}),Fragment:'Fragment',Children:{toArray:a=>a},useState:v=>[typeof v==='function'?v():v,()=>{}],useEffect:()=>{},useRef:v=>({current:v})}
       if(id==='@deepseek-ai/dsh-client-ui-chat/client')return {MarkdownText:()=>null}
@@ -1452,7 +1514,7 @@ test('client context menus expose workspace create, collapsible session branch i
     sidebarRightTabs:{register:()=>()=>{}},
     sidebarRight:{mounted:{getSnapshot:()=>'ord-1'},openTab(){}},
     contextMenus:{
-      active:{getSnapshot:()=>null},
+      active:{getSnapshot:()=>null,subscribe:()=>()=>{}},
       register(def){menus.set(def.target,def);return ()=>menus.delete(def.target)},
       notify(text,ok,action){notices.push({text,ok,action})},
       close(){},
