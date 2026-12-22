@@ -12,6 +12,33 @@ import {createStore} from '../store.js'
 import {createRoom,route,visible,addMember,broadcast,context,recordSync,settings} from '../room.js'
 
 const initial={name:'test',members:[{name:'A'},{name:'B'}]}
+test('session delete menu keeps one ordinary action and routes only room anchors to dissolution',async()=>{
+  const src=fs.readFileSync(new URL('../client/runtime.js',import.meta.url),'utf8')
+  const code=src.slice(src.indexOf('const sessionDelete='),src.indexOf('const events=new Map(),pendingActions'))
+  let target,watch,sync,rows,dispose
+  const providers=[],actions=[],handlers={}
+  const ctx={effect:fn=>{dispose=fn()},slots:{inject(){}},locale:{resolveText:x=>x.zh},contextMenus:{
+    active:{getSnapshot:()=>target,subscribe:fn=>{watch=fn;return ()=>{}}},register:p=>providers.push(p),close(){}
+  }}
+  const doc={body:{},querySelectorAll:()=>[{querySelectorAll:()=>rows}]}
+  const win={addEventListener:(k,f)=>handlers[k]=f,removeEventListener:k=>delete handlers[k]}
+  const sid='relay-room-nav-'+crypto.randomUUID()
+  Function('ctx','document','window','MutationObserver','isRoom','go','panel',code)(ctx,doc,win,class{constructor(fn){sync=fn}observe(){}disconnect(){}},id=>id===sid,async x=>actions.push(x),'rr')
+  const row=textContent=>({textContent,style:{display:''},matches:()=>false,closest(){return this},previousElementSibling:{getAttribute:()=> 'separator',style:{display:''}}})
+  const shown=()=>rows.filter(x=>!x.style.display).map(x=>x.textContent)
+  for(const kind of ['session','sessionHeader'])for(const sessionId of ['ordinary','relay-dm-123',sid]){
+    target={kind,value:{sessionId}}
+    const items=providers.find(p=>p.target===kind).resolve(target.value)
+    rows=[row('归档会话'),row('删除会话'),row('删除会话…'),...items.map(x=>row(x.label))]
+    watch();rows.push(row('删除会话'));sync();sync()
+    assert.deepEqual(shown(),['归档会话',sessionId===sid?'删除群聊':'删除会话'])
+    assert.equal(rows[2].previousElementSibling.style.display,'none')
+    if(sessionId===sid){await items[0].run();assert.deepEqual(actions.at(-1),{sessionId:sid,dissolve:true})}
+    else assert.equal(items.length,0)
+  }
+  target={kind:'workspace'};watch();assert.equal(shown().length,rows.length)
+  dispose();assert.deepEqual(handlers,{})
+})
 test('context budget survives save, incremental delivery retries holes without leaking private messages',async t=>{
   const {r,req,end,runs}=await setup(t,()=> 'own-answer')
   const old='需要核对'.repeat(10000)

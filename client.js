@@ -385,24 +385,60 @@ window.__ModuleLoader__.load({
             if(openManager(id)){links.forEach(fn=>fn(id,next));return}
           }
         }
-        // rc.2 has no override hook for another provider's action. Redirect
-        // activation only for the captured workspace menu, never the active chat.
+        // The host combines independent providers and exposes no action filter.
+        // Keep the original session handler; never reuse it for a room anchor.
+        const sessionDelete=item=>/^(删除会话|Delete session|Delete conversation|Удалить сессию)$/iu.test(item.textContent.trim().replace(/(?:…|\.\.\.)$/,'').trim());
+        const sessionTarget=()=>{
+          const t=ctx.contextMenus.active.getSnapshot();
+          return ['session','sessionHeader'].includes(t?.kind)?t.value?.sessionId:null;
+        };
+        for(const target of ['session','sessionHeader'])ctx.effect(()=>ctx.contextMenus.register({
+          id:panel+'.delete.'+target,target,order:700,
+          resolve:({sessionId})=>isRoom(sessionId)?[{
+            id:'relay-room-delete',label:ctx.locale.resolveText({zh:'删除群聊',en:'Delete group chat'}),
+            danger:true,afterContent:true,separatorBefore:true,icon:{key:'relay-room.delete'},
+            failureLabel:'无法打开群聊解散确认',run:()=>go({sessionId,dissolve:true})
+          }]:[]
+        }));
+        ctx.effect(()=>ctx.slots.inject('contextMenu.icon',()=>ctx.slots.register({name:'contextMenu.icon',key:'relay-room.delete'},()=>
+          h('svg',{width:15,height:15,viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',strokeLinecap:'round','aria-hidden':true},h('path',{d:'M2 4h12M6 4V2h4v2M4 4l.6 10h6.8L12 4M7 7v4m2-4v4'})))));
         ctx.effect(()=>{
+          const hidden=new Map();
+          const restore=node=>{node.style.display=hidden.get(node);hidden.delete(node)};
+          function sync(){
+            const sid=sessionTarget(),next=new Set();
+            if(sid)for(const menu of document.querySelectorAll('[data-context-menu][role="menu"]:not([aria-hidden="true"]):not([data-menu-phase="dismiss"]):not([data-menu-phase="replace"])')){
+              const rows=[...menu.querySelectorAll('button[role="menuitem"]')].filter(sessionDelete);
+              const keep=isRoom(sid)?null:rows.find(x=>!x.matches(':disabled,[aria-disabled="true"]'))||rows[0];
+              for(const item of rows)if(item!==keep){
+                next.add(item);
+                const prev=item.previousElementSibling;
+                if(prev?.getAttribute('role')==='separator')next.add(prev);
+              }
+            }
+            for(const node of hidden.keys())if(!next.has(node))restore(node);
+            for(const node of next)if(!hidden.has(node)){hidden.set(node,node.style.display);node.style.display='none'}
+          }
+          const observer=new MutationObserver(sync);
+          function watch(){
+            observer.disconnect();
+            if(sessionTarget())observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['disabled','aria-disabled','aria-hidden','data-menu-phase']});
+            sync();
+          }
+          const unsubscribe=ctx.contextMenus.active.subscribe(watch);watch();
           function redirect(e){
-            const target=ctx.contextMenus.active.getSnapshot();
-            const sid=target?.value?.sessionId;
-            if(target?.kind!=='session'||!isRoom(sid))return;
+            const sid=sessionTarget();
+            if(!isRoom(sid))return;
             if(e.type==='keydown'&&(!['Enter',' '].includes(e.key)||e.isComposing))return;
             const item=e.target?.closest?.('[role="menuitem"]');
             if(!item?.closest('[data-context-menu]')||item.matches(':disabled,[aria-disabled="true"]'))return;
-            const label=item.textContent.trim().replace(/(?:…|\.\.\.)$/,'').trim();
-            if(!/^(删除会话|Delete session|Delete conversation|Удалить сессию)$/iu.test(label))return;
+            if(!sessionDelete(item))return;
             e.preventDefault();e.stopImmediatePropagation();ctx.contextMenus.close();
             go({sessionId:sid,dissolve:true}).catch(err=>ctx.contextMenus.notify(err.message));
           }
           const types=['click','keydown'];
           for(const type of types)window.addEventListener(type,redirect,true);
-          return ()=>{for(const type of types)window.removeEventListener(type,redirect,true)};
+          return ()=>{unsubscribe();observer.disconnect();for(const node of hidden.keys())restore(node);for(const type of types)window.removeEventListener(type,redirect,true)};
         },'relay-room: workspace delete redirects to disband preview');
         const events=new Map(),pendingActions=new Map();
         const dmPending=new Map();
