@@ -6,8 +6,8 @@
           const labels=labelsByLanguage[ctx.locale.resolveText({zh:'zh',en:'en'})]||labelsByLanguage.en;
           return div('rrMarkdown',h(MarkdownText,{text:String(text??''),streaming,labels}));
         }
-        async function rpc(body) {
-          const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        async function rpc(body,signal) {
+          const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
           const out=await res.json();
           const mismatch=out.apiVersion!=null&&out.apiVersion!==CLIENT_API_VERSION;
           if(!res.ok||out.error){
@@ -618,6 +618,7 @@
           if(!entry||(entry.room&&r.rev<entry.room.rev))return;
           entry.room=r;
           for(const sub of entry.subs)sub.onRoom(r);
+          if(entry.timer&&r.messages?.some(x=>x.delivery?.state==='queued'))entry.visible();
         }
         function subscribeRoom(workspaceId,roomId,subscriber){
           const key=`${workspaceId}:${roomId}`;
@@ -638,7 +639,7 @@
                   if(!entry.ended)for(const s of entry.subs)s.onError?.(e);
                 }finally{entry.fetching=false}
               }
-              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:4000);
+              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)||entry.room?.messages?.some(x=>['queued','recognizing'].includes(x.delivery?.state))?650:4000);
             };
             entry.visible=()=>{if(!document.hidden&&entry.timer!=null){clearTimeout(entry.timer);tick()}};
             document.addEventListener('visibilitychange',entry.visible);

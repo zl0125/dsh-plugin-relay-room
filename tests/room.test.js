@@ -829,6 +829,26 @@ test('native adapter reuses an idle avatar, follows native selection and release
   assert.ok(toolActions[1].includes('members')&&toolActions[1].includes('tell_member'))
   agent.status='running';await assert.rejects(api.run({...input,requestId:'two'}),/占用/);assert.equal(turns,2)
   agent.status='idle';await assert.rejects(api.run({...input,requestId:'three'}),/外部输入/)
+  let cancelled=0
+  agent.cancel=(reason,options)=>{assert.equal(reason.kind,'user');assert.ok(options.keepInbox);cancelled++}
+  for(const privateStarted of [false,true]){
+    const controller=new AbortController()
+    agent.status='idle'
+    agent.whenIdle=async function(){
+      this.status='running'
+      const messages=[this.msg],turn=++turns
+      await events.get('agent/pre-step')({messages,turn,modelSelection:route},async()=>({kind:'enter',messages}))
+      const emit=events.get('session/event')
+      emit(session,{type:'user/message',data:this.msg,seq:1})
+      if(privateStarted){
+        emit(session,{type:'turn/end',data:{turn,reason:{kind:'completed'}}})
+        emit(session,{type:'user/message',data:{source:{kind:'user'}}})
+      }
+      controller.abort();this.status='idle'
+    }
+    await assert.rejects(api.run({...input,requestId:'cancel-'+privateStarted,signal:controller.signal}),{name:'AbortError'})
+    assert.equal(cancelled,1)
+  }
   assert.deepEqual(tools.map(x=>x.name),['relay_room_private']);assert.equal(guards,1);assert.equal(events.size,3)
   await api.dispose();pluginCleanup?.();assert.equal(tools.length,0)
 })
@@ -876,7 +896,7 @@ test('one open avatar and group turns refresh the same directory without waking 
   await native.dispose()
 })
 
-test('hybrid routing sends no drafts, filters history, validates and binds staged proposals',async t=>{
+test('AI routing sends no drafts, filters history, validates and binds staged proposals',async t=>{
   const calls=[],turns=[]
   let answer={mode:'sequence',members:['A','B'],access:'inspect',stages:[{members:['A','B'],task:'独立分析'},{members:['B'],task:'综合意见'}]}
   const llm={async *stream(options){calls.push(options);yield {type:'text-delta',text:JSON.stringify(answer)};yield {type:'finish',reason:{kind:'stop'}}}}
@@ -887,8 +907,9 @@ test('hybrid routing sends no drafts, filters history, validates and binds stage
   r=await req('opinion',{text:'before C'})
   r=await req('add',{member:{name:'C'}})
   r=await req('opinion',{text:'shared note'})
-  r=await req('settings',{patch:{routerHistory:true,routerEffort:'low',defaultPolicy:'chat'}})
-  for(const text of ['@A 你好','@A @B 讨论一下','停止讨论','/private @A 私聊内容'])assert.ok(!(await req('preview',{text})).smart)
+  r=await req('settings',{patch:{routerEffort:'low',defaultPolicy:'chat'}})
+  for(const text of ['@A 你好','@A @B 讨论一下','停止讨论','继续'])assert.ok((await req('preview',{text})).smart)
+  assert.equal((await req('preview',{text:'/private @A 私聊内容'})).kind,'private')
   const draft={text:'先各自憋个答案，最后让他总结',mode:'auto'}
   assert.ok((await req('preview',draft)).smart);assert.equal(calls.length,0)
   const ai=await req('recognize',draft);assert.equal(ai.access,'chat');assert.equal(turns.length,0)
@@ -898,30 +919,210 @@ test('hybrid routing sends no drafts, filters history, validates and binds stage
   await assert.rejects(req('send',{...draft,ticket:ai.ticket,order:[1,1]}),/阶段顺序/)
   r=await req('send',{...draft,ticket:ai.ticket});await new Promise(ok=>setImmediate(ok));r=await req('get')
   assert.equal(r.run.status,'done');assert.equal(turns.length,3);assert.match(turns[2].prompt,/reply-1/);assert.equal(r.run.access,'chat')
-  for(answer of [{mode:'once',members:['C']},{mode:'once',members:['A'],access:'project'},{clarify:true}])assert.ok((await req('recognize',{...draft,text:'@A @B 刚才反对的先说'})).clarify)
+  answer={clarify:true};assert.ok((await req('recognize',draft)).clarify)
+  answer={mode:'once',members:['missing']};assert.ok((await req('recognize',draft)).manual)
   const stream=llm.stream
   for(let i=0;i<7;i++)broadcast(r,'recent '+i,{author:r.members[0].id,name:'A'})
   answer={mode:'sequence',members:['A','B'],stages:[{members:['B'],task:'回答'},{members:['A'],task:'复查'}]}
   const next=await req('recognize',draft)
   const context=JSON.parse(calls.at(-1).messages[0].content[0].text).history
-  assert.ok(context.some(x=>x.name==='你'));assert.ok(context.length<=6)
+  assert.ok(context.some(x=>x.name==='你'));assert.ok(context.reduce((n,x)=>n+x.text.length,0)<=2200)
   r=await req('send',{...draft,ticket:next.ticket,order:[1,0]});await new Promise(ok=>setImmediate(ok));r=await req('get')
   assert.equal(turns.at(-2).sessionId,r.members[0].sessionId);assert.equal(turns.at(-1).sessionId,r.members[1].sessionId)
   const retry={text:'@A @B 根据刚才的意见互相讨论',mode:'auto'}
   llm.stream=()=>{throw Error('offline')}
-  const local=await req('recognize',retry);assert.equal(local.fallback,true);assert.equal(local.mode,'discuss');assert.deepEqual(local.ids,r.members.slice(0,2).map(m=>m.id))
+  assert.ok((await req('recognize',retry)).manual)
   llm.stream=async function*(){yield {type:'text-delta',text:'invalid JSON'};yield {type:'finish',reason:{kind:'stop'}}}
-  assert.ok((await req('recognize',retry)).fallback)
+  assert.ok((await req('recognize',retry)).manual)
+  await assert.rejects(req('send',retry),/智能识别/)
+  r=await req('send',{manual:true,text:'@A 继续讨论',mode:'once',targets:['A']});await new Promise(ok=>setImmediate(ok));r=await req('get')
+  assert.deepEqual(r.run.participants,[r.members[0].id]);assert.equal(r.run.mode,'once')
   llm.stream=stream;answer={mode:'parallel',members:['A','B']}
-  const now=Date.now
-  assert.match((await req('recognize',retry)).reason,/冷却/)
-  const risky={text:'@A @B 你们两个先不要回答，让另外那个刚才负责总结的人说一下。',mode:'auto'}
-  assert.ok((await req('recognize',risky)).clarify)
-  await assert.rejects(req('send',risky),/被点名者/)
-  try{Date.now=()=>now()+31000;assert.ok((await req('recognize',retry)).ticket)}finally{Date.now=now}
-  r=await req('settings',{patch:{routerModel:'missing'}});assert.ok((await req('recognize',retry)).fallback)
-  r=await req('settings',{patch:{routing:'local'}});assert.equal((await req('preview',retry)).smart,false)
-  await assert.rejects(req('preview',draft),/阶段/)
+  r=await req('settings',{patch:{routerModel:'missing',routing:'local'}})
+  assert.ok((await req('recognize',retry)).ticket)
+  assert.equal((await req('preview',retry)).smart,true)
+})
+
+test('router preserves the original brief, corrections and pending work outside recent replies without private text',async()=>{
+  const {infer}=await import('../intent.js')
+  const r=createRoom('w',initial),[a,b]=r.members
+  r.settings.routerHistory=false
+  const origin=broadcast(r,'优化 PPT，先讨论',{author:'user',name:'你'})
+  broadcast(r,'限制为五分钟',{author:'user',name:'你'})
+  for(let i=0;i<24;i++)broadcast(r,'第'+i+'轮'+'内容'.repeat(500),{author:a.id,name:a.name,runId:'old'})
+  broadcast(r,'私聊内容不可见',{author:b.id,channel:'private'})
+  r.run={id:'old',channel:'public',status:'stopped',mode:'discuss',seq:origin.seq,participants:[a.id,b.id],completed:[a.id],remaining:[b.id],queue:[]}
+  r.waits.push({runId:'old',memberId:a.id,target:b.id,status:'waiting',after:2,label:'设计稿'})
+  let input
+  const native={models:async()=>[{provider:'p',model:'m',default:true,efforts:['high','low']}],classify:async(x,route)=>{input=x;assert.equal(route.reasoningEffort,'low');return {answer:{mode:'discuss',members:['A','B'],continueRun:true}}}}
+  const text='继续讨论ppt优化'
+  const result=await infer(native,r,{text},{text,access:'project'},new AbortController().signal)
+  assert.equal(result.continueId,'old');assert.equal(input.current.pending[0].label,'设计稿')
+  assert.deepEqual(input.current.unfinished,['B']);assert.deepEqual(input.current.completed,['A'])
+  assert.match(JSON.stringify(input),/优化 PPT/);assert.match(JSON.stringify(input),/限制为五分钟/)
+  assert.match(JSON.stringify(input),/第23轮/);assert.doesNotMatch(JSON.stringify(input),/私聊内容不可见/)
+  assert.ok(input.history.reduce((n,x)=>n+x.text.length,0)<=2200)
+})
+
+test('bounded recognition releases stalled calls and forwards cancellation',async()=>{
+  const {bounded}=await import('../intent.js')
+  let child
+  await assert.rejects(bounded(new AbortController().signal,5,signal=>{child=signal;return new Promise(()=>{})}),/超时/)
+  assert.ok(child.aborted)
+})
+
+test('manual delivery honors selection order and one-message policy without changing defaults',async t=>{
+  let r
+  const calls=[]
+  const api=createEngine({save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){}},{classify(){throw Error('unexpected')},async run(o){calls.push(o);return {text:'answer'}},dispose(){}})
+  t.after(()=>api.dispose())
+  await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const req=(action,data)=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,action,opId:crypto.randomUUID(),...data})
+  await req('send',{text:'@B @A 讨论',manual:true,mode:'sequence',targets:['b','a'],toolPolicy:'chat'})
+  await new Promise(ok=>setImmediate(ok))
+  assert.deepEqual(calls.map(o=>o.sessionId),r.members.map(m=>m.sessionId).reverse())
+  assert.ok(calls.every(o=>o.mode==='chat'));assert.equal(r.settings.defaultPolicy,'project')
+  await req('opinion',{manual:true,text:'继续'})
+  assert.equal(r.messages.at(-1).intent,'opinion');assert.equal(calls.length,2)
+  await assert.rejects(req('send',{text:'下一条'}),/智能识别/)
+})
+
+async function postedRoom(t){
+  let r
+  const calls=[],requests=[]
+  const store={save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){},load:()=>structuredClone(r)}
+  const native={models:async()=>[{provider:'p',model:'m',default:true}],classify:(input,route,signal)=>new Promise(resolve=>requests.push({input,signal,answer:answer=>resolve({answer})})),async run(o){calls.push(o);return {text:'reply'}},dispose(){}}
+  const api=createEngine(store,native)
+  t.after(()=>api.dispose())
+  await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const req=(action,data)=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,action,opId:crypto.randomUUID(),...data})
+  return {r,calls,requests,req,store,native,tick:()=>new Promise(ok=>setImmediate(ok))}
+}
+test('public post is saved before AI, serializes consecutive inputs and reuses both original rows',async t=>{
+  const {r,calls,requests,req,tick}=await postedRoom(t)
+  const rev=r.rev,opId=crypto.randomUUID()
+  await req('post',{text:'继续讨论ppt优化',rev,opId})
+  await req('post',{text:'继续讨论ppt优化',rev,opId})
+  await req('post',{text:'五分钟以内',rev});await tick()
+  assert.equal(r.messages.length,2);assert.equal(requests.length,1);assert.equal(calls.length,0)
+  assert.equal(r.messages[1].delivery.state,'queued');assert.ok(!visible(r.members[0],r.messages[0]))
+  requests[0].answer({mode:'once',members:['A']});await tick()
+  assert.equal(calls.length,0);assert.equal(r.run.seq,1);assert.equal(requests.length,2)
+  assert.ok(!visible(r.members[0],r.messages[1]))
+  requests[1].answer({action:'record'});await tick()
+  assert.equal(calls.length,1)
+  assert.equal(r.messages.filter(x=>x.author==='user').length,2)
+  assert.equal(r.messages[1].delivery.state,'applied');assert.ok(visible(r.members[0],r.messages[0]))
+})
+test('post failure, retry, cancellation and manual dispatch do not duplicate or revive a message',async t=>{
+  const {r,calls,requests,req,tick}=await postedRoom(t)
+  await assert.rejects(req('post',{text:'私下告诉 A 不要发到群'}),/私聊/)
+  await req('post',{text:'请帮忙',toolPolicy:'chat'});await tick()
+  requests[0].answer({});await tick();assert.equal(r.messages[0].delivery.state,'failed')
+  await req('delivery',{seq:1,attempt:1,command:'retry'});await tick()
+  await assert.rejects(req('delivery',{seq:1,attempt:1,command:'retry'}),/状态已变化/)
+  await req('delivery',{seq:1,attempt:2,command:'cancel'});await tick()
+  assert.ok(requests[1].signal.aborted);requests[1].answer({mode:'once',members:['B']});await tick()
+  assert.equal(calls.length,0);assert.equal(r.messages.length,1)
+  await req('delivery',{seq:1,attempt:2,command:'manual',mode:'once',targets:['A']});await tick()
+  assert.equal(calls.length,1);assert.equal(r.run.seq,1);assert.equal(r.messages.length,2)
+  await assert.rejects(req('delivery',{seq:1,attempt:2,command:'retry'}),/已处理/)
+})
+test('project posts wait for approval and restart does not replay uncertain requests',async t=>{
+  const {r,calls,requests,req,tick,store,native}=await postedRoom(t)
+  await req('post',{text:'请修改代码'});await tick();requests[0].answer({mode:'once',members:['A'],access:'project'});await tick()
+  assert.equal(calls.length,0);assert.equal(r.messages[0].delivery.state,'approval')
+  const recovered=createEngine({...store,save(ws,x){x.rev++}},native);t.after(()=>recovered.dispose())
+  const view=await recovered.rpc({workspaceId:'w',roomId:r.id,action:'get'})
+  assert.equal(view.messages[0].delivery.state,'failed');assert.equal(requests.length,1)
+  await req('delivery',{seq:1,attempt:1,command:'approve'});await tick()
+  assert.equal(calls.length,1);assert.equal(r.run.seq,1)
+})
+
+test('later stop suppresses unscheduled speakers and keeps subsequent messages queued',async t=>{
+  const {r,calls,requests,req,tick}=await postedRoom(t)
+  for(const text of ['讨论','停一下','等我补充'])await req('post',{text})
+  await tick();requests[0].answer({mode:'discuss',members:['A','B']});await tick()
+  assert.equal(calls.length,0);assert.equal(requests[1].input.current.status,'running')
+  requests[1].answer({action:'stop'});await tick()
+  assert.equal(r.run.status,'stopped');assert.equal(requests[2].input.text,'等我补充')
+  requests[2].answer({action:'collect'});await tick()
+  assert.equal(calls.length,0);assert.equal(r.messages.length,3);assert.ok(r.collecting)
+})
+test('post rolled back on failed persistence never starts recognition',async t=>{
+  const {r,store,req,tick,requests}=await postedRoom(t)
+  const save=store.save;store.save=()=>{throw Error('disk full')}
+  await assert.rejects(req('post',{text:'失败草稿'}),/disk full/);store.save=save
+  await tick();assert.equal(r.messages.length,0);assert.equal(requests.length,0)
+})
+test('AI route tries member models in order once, default last, and cancels retry',async t=>{
+  const {infer}=await import('../intent.js')
+  const catalog=['default','B','A'].map(model=>({provider:'p',model,default:model==='default',efforts:model==='A'?['low']:[]}))
+  const r=createRoom('w',{name:'order',members:['A','A','B'].map((model,i)=>({name:'m'+i,model,provider:'p'}))})
+  const attempts=[],controller=new AbortController()
+  r.settings.routerEffort='low'
+  const native={models:async()=>catalog,async classify(payload,route){attempts.push(route);if(route.model==='A')throw Error('offline');return {answer:route.model==='B'?{}:{action:'record'}}}}
+  const ask=()=>infer(native,r,{text:'谢谢'},{access:'chat',text:'谢谢'},controller.signal)
+  assert.equal((await ask()).action,'record');assert.deepEqual(attempts.map(x=>x.model),['A','B','default'])
+  assert.equal(attempts[0].reasoningEffort,'low');assert.equal(attempts[1].reasoningEffort,undefined)
+  attempts.length=0
+  native.classify=async(_,route)=>{attempts.push(route.model);throw Error('offline')}
+  assert.equal((await ask()).manual,true);assert.deepEqual(attempts,['A','B','default'])
+  attempts.length=0;r.settings.routerModel=JSON.stringify(['p','B'])
+  native.classify=async(_,route)=>{attempts.push(route.model);controller.abort();throw Error('stop')}
+  await assert.rejects(ask(),{name:'AbortError'});assert.deepEqual(attempts,['B'])
+})
+
+test('stop while recognizing aborts only this room and prevents stale tickets',async t=>{
+  const requests=[]
+  const api=createEngine({save(ws,r){r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m',default:true}],classify:(input,route,signal)=>new Promise(resolve=>requests.push({signal,resolve})),dispose(){}})
+  t.after(()=>api.dispose())
+  const create=name=>api.rpc({...initial,name,workspaceId:'w',action:'create',opId:crypto.randomUUID()})
+  const a=await create('one'),b=await create('two')
+  const req=(room,action)=>api.rpc({action,workspaceId:'w',roomId:room.id,rev:room.rev,opId:crypto.randomUUID(),text:'继续',command:'stop'})
+  const first=req(a,'recognize'),second=req(b,'recognize')
+  await new Promise(ok=>setImmediate(ok));await req(a,'control')
+  await assert.rejects(first,{name:'AbortError'})
+  assert.ok(requests[0].signal.aborted);assert.ok(!requests[1].signal.aborted)
+  for(const request of requests)request.resolve({answer:{action:'record'}})
+  assert.ok((await second).ticket)
+})
+
+test('switching to manual while catalog is stalled releases the draft without stopping the discussion',async t=>{
+  let r,finish
+  const api=createEngine({save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){}},{models:()=>new Promise(()=>{}),classify(){throw Error('unexpected')},run:()=>new Promise(ok=>{finish=ok}),dispose(){}})
+  t.after(()=>{finish?.({text:'[PASS]'});return api.dispose()})
+  await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const req=(action,data)=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,action,opId:crypto.randomUUID(),...data})
+  await req('send',{text:'@A 先发言',manual:true,mode:'once',targets:['A'],toolPolicy:'chat'})
+  await new Promise(ok=>setImmediate(ok))
+  const job=req('recognize',{text:'继续讨论ppt优化',requestId:'current'})
+  assert.equal((await req('cancelRecognition',{requestId:'obsolete'})).cancelled,false)
+  assert.equal((await req('cancelRecognition',{requestId:'current'})).cancelled,true)
+  await assert.rejects(job,{name:'AbortError'})
+  assert.equal(r.run.status,'running');assert.equal(r.messages.length,1)
+  finish({text:'[PASS]'});await new Promise(ok=>setImmediate(ok))
+  assert.equal(r.run.status,'done')
+})
+
+test('stop retains unfinished speakers, suppresses late replies and lets AI choose different continuations',async t=>{
+  const calls=[],inputs=[];let answer={members:['A','B'],mode:'discuss'},release,r
+  const api=createEngine({save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m',default:true}],async classify(input){inputs.push(input);return {answer}},async run(o){calls.push(o);if(calls.length===2)return new Promise(ok=>{release=()=>ok({text:'late'})});return {text:calls.length===1?'first':'[PASS]'}},dispose(){}})
+  t.after(()=>api.dispose())
+  await api.rpc({...initial,workspaceId:'w',action:'create'})
+  const req=(action,params)=>api.rpc({action,workspaceId:'w',roomId:r.id,rev:r.rev,opId:crypto.randomUUID(),...params})
+  const send=async text=>{const ai=await req('recognize',{text});assert.ok(ai.ticket);return req('send',{text,ticket:ai.ticket})}
+  const tick=()=>new Promise(ok=>setImmediate(ok))
+  await send('一起讨论');await tick();assert.equal(calls.length,2);assert.equal(r.run.deadline,undefined)
+  await req('control',{command:'stop',runId:r.run.id});assert.ok(calls[1].signal.aborted);assert.equal(r.run.status,'stopping')
+  answer={members:['A','B'],first:['B'],mode:'discuss',continueRun:true}
+  const pending=send('继续');release();await pending;await tick()
+  assert.deepEqual(inputs[1].current.unfinished,['B']);assert.deepEqual(inputs[1].current.completed,['A'])
+  assert.equal(calls[2].sessionId,r.members[1].sessionId);assert.equal(r.messages.some(x=>x.text==='late'),false)
+  assert.equal(r.run.used,calls.length);assert.equal(r.run.status,'done')
+  answer={members:['A'],mode:'once',continueRun:true};await send('继续');await tick()
+  assert.deepEqual(r.run.participants,[r.members[0].id]);assert.equal(r.run.used,calls.length)
+  answer={action:'record'};const count=calls.length;await send('收到');await tick();assert.equal(calls.length,count)
 })
 test('local routing enforces short replies, observers and bounded discussions without an AI call',async t=>{
   const {r,req,end,runs}=await setup(t,(o,i)=>'reply'+i)
@@ -934,9 +1135,7 @@ test('local routing enforces short replies, observers and bounded discussions wi
   for(const [s,n] of [['只讨论两轮',2],['最多讨论10轮',3],['2轮以后结束',2]]){
     await req('send',{text:'@A @B '+s});await end();assert.equal(r.run.used,2*n);assert.equal(r.settings.rounds,3)
   }
-  const count=runs.length
-  for(const text of ['让上个月那个提出第三种方案的人继续刚才的工作，其他人先不要插嘴。','@A @B 如果你们意见一致就结束，否则让反对的那位再举一个反例。','@A @B 先各自想一个群名，等两人都交卷后再互评。'])await assert.rejects(req('send',{text}),/未发送/)
-  assert.equal(runs.length,count)
+
 })
 test('ordinary structured plans require a separate human confirmation bound to session and workspace',async t=>{
   let room

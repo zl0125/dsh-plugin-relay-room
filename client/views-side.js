@@ -196,7 +196,7 @@
             const [values,set]=state({}),[section,selectSection]=state('profile');
             const [ranges,setRanges]=state({});const val=n=>values[n]??(n==='name'?r.name:r.settings[n]);const update=n=>v=>set({...values,[n]:v});
             const routeKey=m=>JSON.stringify([m.provider,m.model]);
-            const router=models.find(m=>val('routerModel')?routeKey(m)===val('routerModel'):m.default);
+            const router=val('routerModel')?models.find(m=>routeKey(m)===val('routerModel')):members.map(member=>models.find(m=>routeKey(m)===routeKey(member))).find(Boolean)||models.find(m=>m.default);
             const num=(n,title,min,max)=>field(title,input(val(n),v=>update(n)(v===''?'':+v),'',{type:'number',min,max}));
             const recent=val('recent'),tokens=val('syncTokens'),mode=val('syncMode')??'delta',reserve=val('reserve')??8192;
             const limits=r.syncLimits,contextDirty=['recent','syncTokens','syncMode','adaptive','reserve'].some(k=>k in values);
@@ -230,24 +230,22 @@
             const pages={
               permissions:['权限',stack(sub('群聊与转达使用成员自己的 DSH 工具和权限，包括终端和生图。仅讨论或只读时限制为群工具。'),!r.archived&&row(btn('＋ 添加 / 导入分支成员',()=>view('add'),'bare accent',busy)),members.map(permissionCard),members.length===0&&sub('没有有效成员。'))],
               discussion:['协作',stack(
-                field('默认交流方式',select(val('defaultMode')??'auto',Object.entries(modes),update('defaultMode'),'默认交流方式')),
                 field('群消息默认工具范围',select(val('defaultPolicy')??'project',Object.entries(levels),update('defaultPolicy'),'群消息默认工具范围')),
                 sub('用于新交流和续聊。续聊默认取群默认与原主题中更严格的一项，不自动放宽。不会修改正在运行的批次、私聊或独立目标推进。'),
                 field('发言轮数上限',select(val('rounds')===0?'none':'limit',[['none','无上限'],['limit','指定轮数']],v=>update('rounds')(v==='none'?0:3),'发言轮数上限')),
                 val('rounds')!==0&&num('rounds','轮数',1,10000),
                 field('自动邀请成员',select(val('auto'),[['confirm','每次由我确认'],['manual','仅限人类召集'],['auto','权限允许时自动']],update('auto'),'自动邀请成员')),
-                num('budget','单次讨论总发言数上限（0 不限）',0,120),num('minutes','单次讨论时限 · 分钟',1,180),
+                num('budget','单次讨论总发言数上限（0 不限）',0,120),
                 check('允许离开页面后继续讨论',val('background'),update('background')),
-                sub(`每轮每人最多发言一次；无新观点或达到时限时结束。后台运行需 DSH 持续运行。当前：${states[r.run?.status]||'未开始'}`))],
+                sub(`每轮每人最多发言一次；不设话题时限；无新观点或达到自定义额度时结束。后台运行需 DSH 持续运行。当前：${states[r.run?.status]||'未开始'}`))],
               context:['高级',stack(
                 title('意图识别'),
-                choices({local:'仅正则',hybrid:'智能混合'},val('routing')==='local'?'local':'hybrid',update('routing')),
-                val('routing')==='local'?sub('仅使用本地正则、成员名单和群聊状态，不额外调用识别模型。成员正常回答仍会使用各自的模型。'):stack(
-                  field('识别模型',select(val('routerModel')||'',[['','跟随 DSH 默认模型'],...(!router&&val('routerModel')?[[val('routerModel'),'已选模型不可用 · 请重新选择']]:[]),...models.map(m=>[routeKey(m),`${m.model} · ${m.provider}`])],v=>set({...values,routerModel:v,routerEffort:''}),'识别模型')),
-                  !router&&sub('当前识别模型不可用，暂用本地正则。'),
+                stack(
+                  field('识别模型',select(val('routerModel')||'',[['','自动 · 按成员顺序 → DSH 默认模型'],...(!router&&val('routerModel')?[[val('routerModel'),'已选模型不可用 · 请重新选择']]:[]),...models.map(m=>[routeKey(m),`${m.model} · ${m.provider}`])],v=>set({...values,routerModel:v,routerEffort:''}),'识别模型')),
+                  !router&&sub('指定模型不可用，将按成员顺序尝试，再尝试 DSH 默认模型。'),
                   router&&(router.efforts?.length||val('routerEffort')?field('推理强度',select(val('routerEffort')||'',[['','模型默认'],...(val('routerEffort')&&!router.efforts?.includes(val('routerEffort'))?[[val('routerEffort'),'已选强度不可用 · 请重新选择']]:[]),...(router.efforts||[]).map(e=>[e,e])],update('routerEffort'),'推理强度')):sub('推理强度：该模型未提供可选等级，使用模型默认值。')),
-                  check('允许参考最近 6 条候选人共同可见的公开消息',!!val('routerHistory'),update('routerHistory')),
-                  sub('发送时才调用识别模型，可能产生费用。AI 计划需确认；不可用时回退本地规则，有歧义则保留草稿。连续失败两次后冷却 30 秒。手动模式和控制指令不调用。')),
+                  sub('自动参考共同可见的原始要求、最新补充、群目标、成员进展与待办，不读取私聊。'),
+                  sub('每条群消息发送时识别，可能产生费用。先尝试指定模型，再按群成员顺序去重尝试，最后使用 DSH 默认模型。均失败时保留草稿，可手动指定。')),
                 !limits&&div('hint','当前后台未报告新版预算范围。请在讨论结束后完整退出并重启 DSH，避免旧版 32,000 上限。'),
                 field('历史同步方式',select(mode,[['delta','智能增量 · 推荐'],['recent','最近消息'],['deep','深度回顾']],update('syncMode'),'历史同步方式')),
                 r.lookupEnabled&&stack(check('提供未同步消息索引',val('historyIndex')??true,update('historyIndex')),

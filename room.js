@@ -12,8 +12,8 @@ export function number(value, min, max) {
 }
 const modes=['auto','once','sequence','parallel','discuss','refine','collab']
 export const syncLimits={min:256,max:256000,recent:1000}
-export const defaults = { defaultMode:'auto', defaultPolicy:'project', notice:'', description:'', subject:'', rounds:0, budget:0, minutes:15, background:true, syncTokens:16000, recent:20, syncMode:'delta',adaptive:true,reserve:8192, hidePrivateSessions:true,privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
-Object.assign(defaults,{routing:'hybrid',routerModel:'',routerEffort:'',routerHistory:false})
+export const defaults = { defaultMode:'auto', defaultPolicy:'project', notice:'', description:'', subject:'', rounds:0, budget:0, background:true, syncTokens:16000, recent:20, syncMode:'delta',adaptive:true,reserve:8192, hidePrivateSessions:true,privateLookup:true,liveUpdates:true,historyIndex:true, auto:'auto', sticky:'selected', pinned:false, muted:false }
+Object.assign(defaults,{routerModel:'',routerEffort:''})
 export function createRoom(workspaceId,b) {
   const room={workspaceId,id:uuid(),name:str(b.name,80),rev:0,archived:false,settings:{...defaults},members:[],messages:[],files:[],pins:[],revisions:[],adopted:null,waits:[],outcomes:[],invites:[],run:null,ops:[],audit:[],createdAt:Date.now()}
   check(Array.isArray(b.members) && b.members.length,'至少选择一位成员')
@@ -137,13 +137,11 @@ export function settings(r,p) {
     if(p[key]===undefined) continue
     const v=p[key]
     if(key==='auto') check(['manual','confirm','auto'].includes(v),'无效自动交流模式')
-    else if(key==='routing')check(['local','hybrid'].includes(v),'未知意图识别模式')
     else if(key==='defaultMode') check(modes.includes(v),'无效的默认交流模式')
     else if(key==='defaultPolicy') check(['chat','inspect','project'].includes(v),'无效工具范围')
     else if(key==='sticky') check(['last','selected'].includes(v),'无效聊天策略')
     else if(key==='rounds') number(v,0,10000)
     else if(key==='budget') number(v,0,120)
-    else if(key==='minutes') number(v,1,180)
     else if(key==='recent') number(v,1,syncLimits.recent)
     else if(key==='syncTokens') number(v,syncLimits.min,syncLimits.max)
     else if(key==='syncMode') check(['delta','recent','deep'].includes(v),'未知历史同步方式')
@@ -247,7 +245,7 @@ function addresses(r,raw){
   }
   return {tokens,text}
 }
-export function speech(r,raw){
+export function privateAddress(r,raw){
   const input=String(raw||'').trim(),command=input.match(/^\/private\b\s*/iu)
   const secret=command||/私下|单独(?:跟|和|与|告诉|问|说|聊)|私聊(?:一下|你|我|@)|(?:别|不要|不许)发(?:到|在)?群/u.test(input)||/^(?:我想|请|我要)?私聊|^[@＠]\S+\s*(?:请)?私聊/u.test(input)
   if(secret){
@@ -256,6 +254,11 @@ export function speech(r,raw){
     const m=[...r.members].sort((a,b)=>b.handle.length-a.handle.length).find(m=>target.toLowerCase().startsWith(m.handle.toLowerCase())&&!/[a-z0-9_-]/i.test(target[m.handle.length]||''))
     return {kind:'private',id:m&&!m.removed?m.id:null}
   }
+}
+export function speech(r,raw){
+  const secret=privateAddress(r,raw)
+  if(secret)return secret
+  const input=String(raw||'').trim()
   const {tokens,text}=addresses(r,input)
   const short=text.replace(/^(?:好了好了|好了|大家|请|你们|都)[，,\s]*/u,'').replace(/[。！!，,\s]+$/u,'')
   const pauseName=r.members.find(m=>!m.removed&&input.replace(/\s|[。！!]/gu,'').toLowerCase()===m.handle.toLowerCase()+'先停一下')
@@ -366,7 +369,7 @@ export function route(r,b) {
   return {ids,channel,mode,access,paths:access==='chat'?[]:paths,text:text.replace(/^\\@/,'@'),eligible:auto&&!explicit&&!limited?ranked:ids,selected,finalId,rounds,onceOnly,blocked,restricted:explicit||limited}
 }
 export function visible(m,msg,cut=Infinity) {
-  return !!msg && !m.removed && msg.channel==='public' && msg.seq<=cut && (msg.seq>=m.joined || m.grants.some(([a,b])=>a<=msg.seq&&msg.seq<=b))
+  return !!msg && (!msg.delivery||msg.delivery.state==='applied') && !m.removed && msg.channel==='public' && msg.seq<=cut && (msg.seq>=m.joined || m.grants.some(([a,b])=>a<=msg.seq&&msg.seq<=b))
 }
 export function currentGoal(r,m){
   const g=r.goal

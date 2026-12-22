@@ -154,8 +154,8 @@ window.__ModuleLoader__.load({
           const labels=labelsByLanguage[ctx.locale.resolveText({zh:'zh',en:'en'})]||labelsByLanguage.en;
           return div('rrMarkdown',h(MarkdownText,{text:String(text??''),streaming,labels}));
         }
-        async function rpc(body) {
-          const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        async function rpc(body,signal) {
+          const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
           const out=await res.json();
           const mismatch=out.apiVersion!=null&&out.apiVersion!==CLIENT_API_VERSION;
           if(!res.ok||out.error){
@@ -766,6 +766,7 @@ window.__ModuleLoader__.load({
           if(!entry||(entry.room&&r.rev<entry.room.rev))return;
           entry.room=r;
           for(const sub of entry.subs)sub.onRoom(r);
+          if(entry.timer&&r.messages?.some(x=>x.delivery?.state==='queued'))entry.visible();
         }
         function subscribeRoom(workspaceId,roomId,subscriber){
           const key=`${workspaceId}:${roomId}`;
@@ -786,7 +787,7 @@ window.__ModuleLoader__.load({
                   if(!entry.ended)for(const s of entry.subs)s.onError?.(e);
                 }finally{entry.fetching=false}
               }
-              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:4000);
+              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)||entry.room?.messages?.some(x=>['queued','recognizing'].includes(x.delivery?.state))?650:4000);
             };
             entry.visible=()=>{if(!document.hidden&&entry.timer!=null){clearTimeout(entry.timer);tick()}};
             document.addEventListener('visibilitychange',entry.visible);
@@ -1423,8 +1424,8 @@ window.__ModuleLoader__.load({
         const choices=(labels,value,set)=>row(...Object.entries(labels).map(([k,v])=>btn(v,()=>set(k),value===k?'sel':'bare',false,{key:k,'aria-pressed':value===k})));
         const workLabels={assigned:'待提交',submitted:'已提交 · 待复查',unconfirmed:'运行结束 · 未确认完成',pass:'成员认可',rework:'要求返工',blocked:'等待人类决定',cancelled:'已取消'};
         const modeTips={once:'每人一次 · 不参考本轮其他回答',sequence:'依次回答一次 · 可参考前面发言',parallel:'独立分析 · 隔离本轮回答',discuss:'多轮互评',refine:'多轮修订 · 人工采纳',collab:'委派、等待与复查'};
-        const keptModes=new Map();
-        modeTips.auto='句首点名优先：一人回答，多人默认只在点名成员间讨论。可指定独立、顺序或每人一次。';
+
+        modeTips.auto='按消息、讨论进度和成员情况自动安排。需要时可手动指定本条消息。';
         const describe=q=>q.mode==='auto'?((q.ids||q.participants).length>1?'同时回答':'单人回答'):modes[q.mode]||q.mode;
         const roundLabel=q=>`第 ${q.round||1} 轮${q.roundLimit?' / '+q.roundLimit+' 轮':''}`;
         const states={running:'进行中',paused:'已暂停',stopping:'正在停止',stopped:'已停止',done:'已结束',failed:'出现异常',waiting:'等待中',cancelled:'已取消',triggered:'已触发'};
@@ -1464,9 +1465,37 @@ window.__ModuleLoader__.load({
             const next=[...current];next.splice(i-1,0,...next.splice(i,1));setIndices(next);onChange(next)
           },'bare accent',disabled,{title:'仅调整阶段顺序，不增加成员或发言次数'}))))
         }
+        function Delivery({message:m,act,busy,confirm,members,name,live,run,goal}){
+          const [manual,expand]=state(false),[targets,select]=state([]),[mode,choose]=state('once');
+          const d=m.delivery,seq=m.seq;
+          const command=(command,extra={})=>act('delivery',{seq,attempt:d.attempt,command,...extra});
+          const status={queued:'等待识别',recognizing:'正在识别…',approval:'等待项目权限确认',failed:'消息已发送 · '+d.reason,cancelled:'已取消处理',goal:'群目标草稿 · 尚未设置'};
+          if(d.state==='applied'){
+            if(run?.seq===seq&&run.status==='failed')return sub('执行失败 · '+run.reason);
+            return d.result==='record'||m.intent==='opinion'?sub('仅记录'):null;
+          }
+          const allowed=members.filter(x=>!x.muted);
+          const apply=async()=>{
+            if(!live&&d.cap==='project'&&!await confirm('手动安排 #'+seq+'？','将按原消息的项目工具权限上限执行。'))return;
+            await command('manual',{targets,mode:live?'once':mode});
+          };
+          return stack(row(sub(status[d.state]),
+            d.state==='goal'&&btn('查看草稿',goal,'bare accent',busy),
+            d.state==='approval'&&btn('批准执行',async()=>{if(await confirm('允许 #'+seq+' 使用项目工具？',d.plan.ids.map(name).join('、')+' · '+modes[d.plan.mode]))await command('approve')},'bare accent',busy),
+            ['failed','cancelled'].includes(d.state)&&btn('重新识别',()=>command('retry'),'bare accent',busy),
+            d.state!=='goal'&&btn('手动指定',async()=>{
+              if(!manual&&['queued','recognizing','approval'].includes(d.state)&&!await command('cancel'))return;
+              expand(!manual);
+            },'bare',busy),
+            ['queued','recognizing','approval'].includes(d.state)&&btn('取消处理',()=>command('cancel'),'bare danger',busy)),
+            manual&&stack(row(...allowed.map(x=>btn(x.handle,()=>select(toggle(targets,x.handle)),targets.includes(x.handle)?'sel':'bare',busy,{key:x.id}))),
+              live?sub('指定成员在当前讨论中回应'):choices({once:modes.once,parallel:modes.parallel,sequence:modes.sequence,discuss:modes.discuss,refine:modes.refine,collab:modes.collab},mode,choose),
+              row(btn('取消选择',()=>expand(false),'bare'),btn('处理原消息',apply,'accent',busy||!targets.length))));
+        }
         function Chat(props){
           const {ws,room:r,busy,act,fail,confirm,notify,source,clearSource,toggleRail}=props;
           const picker=ref(null),sending=ref(false),[staging,setStaging]=state(false);
+          const postKey=ref(null),[sendError,setSendError]=state('');
           const [tab,open]=state(''),[person,choose]=state(''),[ch,scope]=state({channel:'public'});
           const [reply,quote]=state(null),[files,attach]=state([]),[limit,show]=state(75),[flash,mark]=state(null),[jump,locate]=state(null);
           const scroll=ref(null),box=ref(null),bottom=ref(true),[fresh,more]=state(false);
@@ -1476,15 +1505,11 @@ window.__ModuleLoader__.load({
           const privateMatches=m=>m.channel===channel&&(pub||m.target===id||m.author===id);
           const list=r.messages.filter(privateMatches),streams=(r.live||[]).filter(x=>x.channel===channel&&(pub||x.id===id));
           const previews=streams.map(x=>x.text?.length||0).join(',');
-          const [override,setMode]=state(()=>keptModes.get(key)),[duration,remember]=state(()=>keptModes.has(key)?'keep':'once');
+          const [manual,setManual]=state(false),[manualMode,setMode]=state('once');
           const [tool,setPolicy]=state(null),[picking,expand]=state(false);
           const policy=tool??r.settings.defaultPolicy??'project';
-          const [memorySource,rememberFrom]=state(null),[implementation,enableWork]=state(null);
-          const mode=override??r.settings.defaultMode??'auto';
-          function chooseMode(next,scope){
-            setMode(next);remember(scope);
-            if(scope==='keep')keptModes.set(key,next);else keptModes.delete(key);
-          }
+          const [memorySource,rememberFrom]=state(null);
+          const mode=manual?manualMode:'auto';
           const chosen=pub?[]:[id];
           function mention(m){if(!handles.includes(m.handle.toLowerCase()))pickHandle(m.handle);else box.current?.focus()}
           const head=text.trimStart(),names=['all',...members.map(m=>m.handle)].sort((a,b)=>b.length-a.length);
@@ -1498,52 +1523,43 @@ window.__ModuleLoader__.load({
             else rest=rest.replace(/^[\s,，:：、]+/u,'').replace(/^[和与及跟]\s*(?=[@＠])/u,'');
           }
           const parsed=picked.length?head.slice(0,head.length-rest.length):'';
-          const change=v=>{edit(v);if(v)drafts.set(key,v);else drafts.delete(key)};
+          const change=v=>{setSendError('');edit(v);if(v)drafts.set(key,v);else drafts.delete(key)};
           const [queued,queue]=state([]);
           const topic=pub&&!live&&r.topic?.status==='done'?r.topic:null;
           const [dismissed,dismiss]=state(null);
           const completed=pub&&!r.archived&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
           const [intent,setIntent]=state(null),scopeKey=live?run.id:topic?.runId||run?.id||'idle';
-          const chooseIntent=value=>{setIntent({scopeKey,live,value});enableWork(null);expand(false);defer('')};
-          const draftRun=ref(null);
-          if(live&&pub&&text.trim())draftRun.current=run.id;
-          if(!text.trim())draftRun.current=null;
+          const chooseIntent=value=>{setIntent({scopeKey,live,value});expand(false)};
+          function switchDelivery(value){
+            setManual(value);setMode('once');setIntent(null);setSendError('');fail('');expand(value?'mode':false);
+          }
+          function resetDelivery(){setManual(false);setMode('once');setIntent(null);setPolicy(null);expand(false)}
           const directed=!!parsed;
           const handles=[...new Set(picked)];
-          const namedDiscussion=mode==='auto'&&handles.length>1&&!handles.includes('all');
+
           const inAll=m=>!m.muted&&(!live||run.participants.includes(m.id));
           function pickHandle(handle){
             const key=handle.toLowerCase();
             const selected=[...new Set(handles.flatMap(n=>n==='all'?members.filter(inAll).map(m=>m.handle.toLowerCase()):[n]))];
             const next=!key?[]:key==='all'?(handles.includes('all')?[]:['all']):toggle(selected,key);
-            if(!silent&&intentValue!=='new')setIntent(null);
+            if(!silent&&!manual&&intentValue!=='new')setIntent(null);
             change(next.map(n=>'@'+(members.find(m=>m.handle.toLowerCase()===n)?.handle||n)+' ').join('')+text.trimStart().slice(parsed?.length||0));
             box.current?.focus();
           }
-          effect(()=>{expand(false);enableWork(null)},[live,scopeKey,key]);
-          const fallback=live?(directed?'respond':'supplement'):draftRun.current?'opinion':r.collecting?'new':topic?(namedDiscussion?'new':parsed?'respond':'continue'):r.topic?.status==='stopped'&&!directed?'opinion':'new';
+          effect(()=>{expand(false)},[live,scopeKey,key]);
+          const fallback=live?'supplement':'new';
           const explicit=intent?.scopeKey===scopeKey&&intent.live===live?intent.value:null;
           const intentValue=!pub?'new':!live&&!topic&&['continue','respond'].includes(explicit)?fallback:explicit==='continue'&&directed?'respond':explicit||fallback;
           const silent=intentValue==='opinion',follow=intentValue==='continue',targeted=intentValue==='respond';
           const actionable=pub&&!live&&!silent;
-          const goalDraft=actionable&&!files.length&&!queued.length&&!reply&&text.trim().match(/^(?:请)?(?:将|把)?(?:本群|群聊|群|这个群的)(?:长期|共享)?目标(?:设置为|设为|是|[:：])\s*([\s\S]+)$/u)?.[1];
-          const options={text,targets:follow||targeted?[]:chosen,channel,replyTo:reply||undefined,fileIds:files,...(pub?{mode:follow?topic.mode:targeted?'once':mode,toolPolicy:policy,saveDefault:intentValue==='new'&&duration==='default',topicId:follow?topic.id:undefined,asReply:targeted}:{})};
-          if(topic&&namedDiscussion&&!explicit&&!tool&&policy!=='chat'&&topic.access!=='project')options.toolPolicy=topic.access;
+          const [goalSource,setGoalSource]=state(null);
+          const goalDraft=tab==='goal'?goalSource:null;
+          const options={text,selection:explicit,manual,targets:chosen,channel,replyTo:reply||undefined,fileIds:files,...(pub?{mode,toolPolicy:policy,topicId:follow?topic.id:undefined}:{})};
+          if(follow&&topic.access!=='project'&&policy!=='chat')options.toolPolicy=topic.access;
           const hasInput=!!(text.trim()||files.length||queued.length);
-          if(follow&&topic.access!=='project'&&implementation===topic.runId)Object.assign(options,{implement:true,confirmed:true,toolPolicy:'project'});
-          const request=pub&&!goalDraft&&!r.archived&&hasInput?JSON.stringify({action:'preview',workspaceId:ws.id,roomId:r.id,rev:r.rev,...options,intentOnly:!actionable,previewAttachment:!!queued.length}):'';
-          const [preview,receive]=state(null),[deferred,defer]=state('');
-          const result=request&&preview?.request===request?preview:null;
-          effect(()=>{
-            if(!request){receive(null);return}
-            let valid=true;
-            const timer=setTimeout(()=>rpc(JSON.parse(request)).then(value=>{if(valid)receive({request,...value})},err=>{if(valid)receive({request,error:err.message})}),160);
-            return ()=>{valid=false;clearTimeout(timer)};
-          },[request]);
-          effect(()=>{
-            if(!deferred)return;
-            if(deferred!==request||result){defer('');if(deferred===request&&result&&!result.error)send()}
-          },[deferred,request,result]);
+
+          const request=pub&&!r.archived&&hasInput;
+          const result=!request?null:text.trimStart().startsWith('/private')?{kind:'private'}:manual?{kind:'manual'}:{smart:true};
           effect(()=>{box.current?.focus()},[key]);
           function stage(items){
             if(!pub||live||busy||staging||r.archived)return;
@@ -1553,7 +1569,7 @@ window.__ModuleLoader__.load({
           }
           function talk(channel,id){
             if(busy)return;
-            scope({channel,id});edit(drafts.get([ws.id,r.id,channel,id].join(':'))||'');open('');quote(null);attach([]);queue([]);show(75);bottom.current=true;more(false);
+            setSendError('');resetDelivery();scope({channel,id});edit(drafts.get([ws.id,r.id,channel,id].join(':'))||'');open('');quote(null);attach([]);queue([]);show(75);bottom.current=true;more(false);
           }
           function view(t,m){open(t);if(m)choose(m.id)}
           effect(()=>{
@@ -1582,9 +1598,12 @@ window.__ModuleLoader__.load({
           async function send(){
             if(busy||sending.current||(!text.trim()&&!files.length&&!queued.length)||r.archived||locked)return;
             const prior=text;
-            if(goalDraft){open('goal');return}
-            if(pub&&!result){defer(request);return}
+            if(pub&&!result)return;
             if(result?.error)return fail(result.error);
+            if(manual&&!live&&!silent){
+              if(!parsed){expand('mode');return fail('请选择参与成员，或切回智能识别')}
+              options.targets=handles;options.mode=mode;
+            }
             if(result?.kind==='private'){
               const m=by(result.memberId);
               if(!m)return fail('消息尚未公开。请点击目标成员头像进入私聊。');
@@ -1594,48 +1613,37 @@ window.__ModuleLoader__.load({
               }
               return;
             }
-            if(targeted&&!parsed&&(!result?.kind||result.kind==='talk'))return fail('请在句首 @ 指定回应成员');
-            if(live||silent){
+            if(!result?.smart&&targeted&&!parsed)return fail('请在句首 @ 指定回应成员');
+            if(!result?.smart&&(live||silent)){
               if(!pub||files.length||queued.length||reply||live&&(run.channel!=='public'||run.status==='stopping'))return fail('补充或仅发表意见只支持公开文字，请先移除引用或附件');
-              const sent=live?await ctl(intentValue,{text}):await act('opinion',{text});
-              if(sent){if(drafts.get(key)===prior)change('');setIntent(null);expand(false);bottom.current=true}return;
+              const sent=live?await ctl(intentValue,{text,manual:true,targets:handles}):await act('opinion',{text,manual:true});
+              if(sent){resetDelivery();if(drafts.get(key)===prior)change('');bottom.current=true}return;
             }
-            sending.current=true;setStaging(true);
-            let value,usedLocal='';
+            sending.current=true;setStaging('准备发送…');setSendError('');
+            let value;
             try{
-              if(result?.smart){
-                const ai=await rpc({...JSON.parse(request),action:'recognize'});
-                if(drafts.get(key)!==prior)return fail('草稿已变化，未发送。');
-                if(ai.clarify)return fail((ai.reason||'无法确定本次要求')+'，尚未发送。请明确 @ 成员或手动选择交流方式。');
-                if(ai.fallback){
-                  usedLocal=ai.reason||'识别模型不可用';
-                }else{
-                  const phases=ai.stages&&h(PhaseOrder,{stages:ai.stages,order:ai.stages.map((_,i)=>i),name,onChange:order=>{options.order=order}});
-                  const detail=stack(`群内公开 · ${levels[ai.access]} · ${ai.model}`,phases||`${describe(ai)}：${ai.ids.map(name).join(' → ')}`,ai.rounds?`每人最多 ${ai.rounds} 轮`:'',ai.usage?`识别消耗：输入 ${ai.usage.inputTokens} / 输出 ${ai.usage.outputTokens} Token`:'',sub('取消将保留草稿，不召集成员。'));
-                  if(!await confirm('按智能识别的计划发送？',detail))return;
-                  options.ticket=ai.ticket;
-                }
-                if(drafts.get(key)!==prior)return fail('草稿已变化，未发送。');
-              }
               if(queued.length){
+                setStaging('核对附件…');
                 const paths=await resolveFiles(r,queued);
                 if(!pub||!await confirm('确认分享匹配到的工作区文件？',paths.join('\n')+'\n'+referenceNotice))return;
                 options.attachments=paths.map(path=>({path}));
               }
-              value=await act('send',options);
-            }catch(err){fail(err.message)}finally{sending.current=false;setStaging(false);requestAnimationFrame(()=>box.current?.focus())}
+              setStaging('正在发送…');
+              if(result?.smart){
+                const signature=JSON.stringify([key,options]);
+                if(postKey.current?.signature!==signature)postKey.current={signature,id:newKey()};
+                value=await act('post',{...options,opId:postKey.current.id});
+                if(value)postKey.current=null;
+              }else value=await act('send',options);
+            }catch(err){setSendError(err.message)}finally{sending.current=false;setStaging(false);requestAnimationFrame(()=>box.current?.focus())}
             if(!value)return;
-            if(usedLocal)notify(usedLocal+'，本条已按本地规则发送 · '+describe(result)+' · '+audience);
-            if(pub){
-              setIntent(null);if(duration!=='keep')chooseMode(undefined,'once');
-              setPolicy(null);expand(false);enableWork(null);
-            }
+            if(pub)resetDelivery();
             queue([]);
             if(drafts.get(key)===prior)change('');
             bottom.current=true;quote(null);attach([]);
           }
           const upload=()=>open('files');
-          const sideProps={...props,open,view,by,name,members,person:by(person),talk,list,find,files,attach,pub,live,pending,ctl,goalDraft,memorySource,clearGoalDraft:()=>{if(drafts.get(key)===text)change('')}};
+          const sideProps={...props,open,view,by,name,members,person:by(person),talk,list,find,files,attach,pub,live,pending,ctl,goalDraft,memorySource,clearGoalDraft:()=>setGoalSource(null)};
           const dropdown=(e)=>{
             if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229){e.preventDefault();send()}
           };
@@ -1655,6 +1663,7 @@ window.__ModuleLoader__.load({
                   const k=m.fileIds[i],filename=file?.name;
                   return /\.(png|jpe?g|gif|webp)$/i.test(filename||'')?h(ChatImage,{key:k,id:k,workspaceId:ws.id,roomId:r.id,alt:filename}):btn('附件 · '+(filename||'不可用'),upload,'bare accent',false,{key:k});
                 }),
+                mine&&pub&&m.delivery&&h(Delivery,{key:m.seq+':'+m.delivery.attempt,message:m,act,busy:busy||r.archived,confirm,members,name,live,run,goal:()=>{setGoalSource(m.text);open('goal')}}),
                 m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
                 m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s)))),
                 m.sourceSeq&&btn('关联执行 #'+m.sourceSeq,()=>find(m.sourceSeq),'bare accent'),
@@ -1670,44 +1679,31 @@ window.__ModuleLoader__.load({
           const suggestions=pub&&text.match(/(?:^|\s)[@＠]([^\s@＠]*)$/u);
           const showSuggestions=suggestions&&!members.some(m=>m.handle.toLowerCase()===suggestions[1].toLowerCase())&&!/^all$/i.test(suggestions[1]);
           const query=(suggestions?.[1]??'').toLowerCase();
-          const locked=live&&(!pub||run.legacyFiles||run.channel!=='public'||run.status==='stopping');
-          const cannot=busy||staging||r.archived||(!pub&&by(id)?.removed)||!members.length||locked;
+          const locked=live&&(!pub||run.legacyFiles||run.channel!=='public');
+          const cannot=busy||!!staging||r.archived||(!pub&&by(id)?.removed)||!members.length||locked;
           const rank=k=>['chat','inspect','project'].indexOf(k);
-          const restriction=k=>rank(k)>rank(r.toolCeiling??'project')?'受群限制':rank(k)>rank(result?.messageLimit??'project')?'受正文限制':
-            topic&&(follow||targeted)&&!options.implement&&rank(k)>rank(topic.access)?'受主题限制':'';
-          const effective=result?.access||Object.keys(levels).reverse().find(k=>rank(k)<=rank(live?run.access:options.toolPolicy)&&!restriction(k));
-          const canImplement=follow&&topic.access!=='project'&&r.toolCeiling==='project'&&(result?.messageLimit??'project')==='project';
-          const chip=silent?'仅发表意见':live?(targeted?'指定回应':'补充讨论'):follow?'继续讨论':targeted?'指定回应':modes[mode];
-          const intentOptions=live?[['supplement','补充当前讨论'],['respond','指定回应'],['opinion','仅发表意见']]:[...(topic?[['continue','继续上次讨论'],['respond','指定回应']]:[]),['new','新交流'],['opinion','仅发表意见']];
-          const audience=result?.ids&&`${result.ids.length} 人：${result.ids.map(name).join(result.mode==='sequence'?' → ':'、')}`;
-          const special={private:result?.memberId?`转到 ${name(result.memberId)} 私聊 · 不公开本条内容`:'未公开 · 请点成员头像进入私聊',skip:`暂停 ${name(result?.memberId)} 本次后续发言`,record:'群内仅记录 · 不召集成员',collect:'群内记录，等你说「开始讨论」再回答',stop:'停止讨论 · 不发送消息',pause:'暂停后续发言',resume:'恢复当前讨论'}[result?.kind];
-          const explain=result?.finalId?`先独立分析，再由 ${name(result.finalId)} 总结`:({discuss:'互相讨论',once:'各答一次',parallel:'分别回答，互不参考',sequence:'依次回答',collab:'分工协作'})[result?.mode];
-          const routeHint=result?.error||special||(locked?'当前批次不允许插话':silent?'仅保存到公开历史，不召集成员':targeted&&!parsed?'请在句首 @ 指定成员':live?(targeted?`请求 ${parsed.trim()} 回应 · 已安排的发言不会取消`:'供后续发言参考，不额外安排回应'):!result?(request?'正在识别…':follow?`${modes[topic.mode]} · 沿用原主题及剩余额度`:modeTips[mode]):[
-            describe(result),audience,levels[result.access],
-            result.access!==options.toolPolicy?'已按目标、公告、主题或正文收紧范围':options.implement?'本次确认开始执行':'',
-            result.carry?`续第 ${result.carry.round} 轮 · 截至 ${time(result.carry.deadline)}`:['discuss','collab','refine'].includes(result.mode)?`最长 ${r.settings.minutes} 分钟${r.settings.rounds?' · '+r.settings.rounds+' 轮':''}`:'',
-            result.carry?(result.carry.limit?`剩 ${result.carry.limit-result.carry.used} 次发言`:''):r.settings.budget?`最多 ${r.settings.budget} 次发言`:'',
-            result.mode==='collab'&&r.settings.auto==='manual'?'仅人类可召集':'',
-            options.saveDefault?'发送成功后设为群默认':''
-          ].filter(Boolean).join(' · '));
-          const chooseNew=v=>{if(intentValue!=='new')setIntent({scopeKey,live,value:'new'});chooseMode(v,duration);enableWork(null)};
+          const ceiling=r.toolCeiling??'project';
+          const restriction=k=>rank(k)>rank(ceiling)?'群限制':follow&&rank(k)>rank(topic.access)?'主题限制':'';
+          const effective=Object.keys(levels).reverse().find(k=>rank(k)<=rank(live?run.access:options.toolPolicy)&&!restriction(k));
+          const chip=manual?(live?({respond:'指定回应',opinion:'仅记录',supplement:'补充讨论'}[intentValue]):silent?'仅记录':modes[mode]):'智能识别';
+          const routeHint=result?.kind==='private'?'请点成员头像进入私聊':manual?'本条手动指定，发送后恢复智能识别。':'';
+          const policyPanel=picking==='policy'&&pub&&!locked&&div('rrChoices',
+            row(title(live?'当前讨论的工具权限':'本条工具权限上限'),grow(),ib('close','关闭权限',()=>expand(false))),
+            live?sub('当前范围：'+(levels[effective]||'受限')+'。运行中不可从这里扩大权限。'):row(...Object.entries(levels).map(([k,label])=>{
+              const reason=restriction(k);
+              return btn(reason?label+' · '+reason:label,()=>{setPolicy(k);expand(false)},effective===k?'sel':'bare',!!reason,{key:k,'aria-pressed':effective===k});
+            })),sub(policyTips[effective]||'工具受限'),!live&&sub('只限制本次交流，不改变群默认权限。延续话题仍受原授权限制。'));
           const modePanel=picking==='mode'&&pub&&!locked&&div('rrChoices',
-            row(title(live?'插话方式':'交流方式'),grow(),ib('close','关闭选项',()=>expand(false))),
-            (live||topic||silent)&&choices(Object.fromEntries(intentOptions),intentValue,chooseIntent),
-            !live&&!silent&&h(Fragment,null,
-              choices({auto:modes.auto,discuss:modes.discuss,parallel:modes.parallel,sequence:modes.sequence},intentValue==='new'?mode:null,chooseNew),
-              sub(intentValue==='new'?modeTips[mode]:'选择新的交流方式将开始新交流，不延续旧主题。'),
-              title('工具范围'),row(...Object.entries(levels).map(([k,label])=>{
-                const reason=restriction(k);
-                return btn(reason?label+' · '+reason:label,()=>{setPolicy(k);enableWork(null)},effective===k?'sel':'bare',!!reason,{key:k,'aria-pressed':effective===k});
-              })),sub(policyTips[effective]||'工具受限'),
-              (canImplement||options.implement)&&check('确认开始执行，解除原主题的临时限制',!!options.implement,v=>enableWork(v?topic.runId:null)),
-              h('details',null,h('summary',null,'高级选项'),
-                intentValue==='new'&&stack(choices({once:modes.once,refine:modes.refine,collab:modes.collab},mode,chooseNew),
-                  title('交流方式的生效范围'),choices({once:'仅本条消息',keep:'保持交流方式',default:'设为群默认'},duration,v=>chooseMode(mode,v)),
-                  sub(duration==='default'?`发送后保存：${modes[mode]} · ${levels[effective]}。`:'保持仅适用于交流方式。临时工具范围随讨论生效，下次新交流恢复群默认。')),
-                !topic&&btn('仅发表意见',()=>chooseIntent('opinion'),'bare'))),
-            live&&sub('本轮沿用当前交流方式和工具限制。'),routeHint&&sub(routeHint),
+            row(title('发送方式'),grow(),ib('close','关闭选项',()=>expand(false))),
+            choices({smart:'智能识别',manual:'本条手动指定'},manual?'manual':'smart',v=>switchDelivery(v==='manual')),
+            !manual?sub(modeTips.auto):stack(
+              live?choices({supplement:'补充讨论',respond:'指定回应',opinion:'仅记录'},intentValue,v=>setIntent({scopeKey,live,value:v})):
+                choices({new:'指定成员',opinion:'仅记录'},intentValue,v=>setIntent({scopeKey,live,value:v})),
+              !silent&&(!live||targeted)&&stack(title('参与成员 · 按选择顺序'),row(
+                btn('全体',()=>pickHandle('all'),handles.includes('all')?'sel':'bare'),
+                ...members.map(m=>{const selected=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn(m.handle,()=>pickHandle(m.handle),selected?'sel':'bare',!selected&&(m.muted||live&&run.goalRun&&!inAll(m)),{key:m.id,'aria-pressed':selected})}))),
+              !live&&!silent&&stack(title('交流方式'),choices({once:modes.once,parallel:modes.parallel,sequence:modes.sequence,discuss:modes.discuss,refine:modes.refine,collab:modes.collab},mode,setMode),sub(modeTips[mode])),
+              row(sub('跳过识别，仅本条有效。'),grow(),btn('完成',()=>expand(false),'accent'))),
             topic&&btn('结束主题',()=>act('endTopic',{topicId:topic.id}),'bare',busy));
           return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog'))picking?expand(false):open('')}},
             h(ChatColumn,{fail},div('bar',!pub&&ib('back','回到群聊',()=>talk('public')),
@@ -1727,13 +1723,13 @@ window.__ModuleLoader__.load({
                 pub&&pending.length>0&&btn(`有 ${pending.length} 项邀请等待确认`,()=>open('run'),'bare accent'),
                 (completed||topic&&!r.archived)&&div('row rrRecap',
                   completed&&h('span',{role:'status'},'本轮已结束'),completed&&btn('查看',()=>open('run'),'bare'),
-                  topic&&h(Fragment,null,btn(`上次讨论：${modes[topic.mode]} · #${topic.originSeq}`,()=>find(topic.originSeq),'bare cut'),grow(),
+                  topic&&!manual&&h(Fragment,null,btn(`上次讨论：${modes[topic.mode]} · #${topic.originSeq}`,()=>find(topic.originSeq),'bare cut'),grow(),
                     btn('继续',()=>{chooseIntent('continue');box.current?.focus()},follow?'bare sel':'bare',busy||directed,{title:directed?'请先移除句首 @':'延续原主题和剩余额度'}),
                     btn('新开',()=>{chooseIntent('new');box.current?.focus()},intentValue==='new'?'bare sel':'bare',busy)),
                   completed&&ib('close','关闭本轮结束提示',()=>dismiss(run.id))),
                 pub&&['blocked','ready','paused'].includes(r.goal?.status)&&btn(h(Fragment,null,icon('goal'),h('span',{className:'grow cut'},r.goal.objective),h('small',null,goalLabel(r)+' ›')),()=>open('goal'),'settingRow accent'),
                 run&&(live||run.status==='failed')&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],...streams.map(x=>name(x.id)+' · '+(x.activity||'发言中')),run.queue.length?`等待 ${run.queue.map(name).join('、')}`:'',roundLabel(run),run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
-                  live&&run.status==='paused'&&!run.goalRun&&run.access!=='project'&&r.topic?.runId===run.id&&btn('开始执行',async()=>{if(await confirm('按当前讨论开始执行？','解除本主题的临时只读或仅聊天限制，允许使用原生工具并互相复查。保留原时限和额度，不覆盖目标与公告。'))ctl('implement',{confirmed:true})},'bare accent',busy||r.live?.length>0),
+                  live&&run.status==='paused'&&!run.goalRun&&run.access!=='project'&&r.topic?.runId===run.id&&btn('开始执行',async()=>{if(await confirm('按当前讨论开始执行？','解除本主题的临时只读或仅聊天限制，允许使用原生工具并互相复查。保留原额度，不覆盖目标与公告。'))ctl('implement',{confirmed:true})},'bare accent',busy||r.live?.length>0),
                   live&&run.status!=='stopping'&&btn(run.status==='paused'?'继续':'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新发言，之后可继续'}),
                   live&&btn('停止',()=>ctl('stop'),'bare danger',busy||run.status==='stopping',{title:'结束本次讨论并请求中断当前回答'})),
                 pub&&r.collecting&&sub('正在接收文字资料 · 群内公开，不召集成员。发送「开始讨论」启动，或「停止」取消。'),
@@ -1746,12 +1742,14 @@ window.__ModuleLoader__.load({
                   area(text,change,live?'随时补充消息，或在句首 @ 成员回应…':pub?'输入消息，@ 成员或引用资料…':'输入单聊消息…',{ref:box,rows:2,className:'draft',disabled:!pub&&cannot,onKeyDown:dropdown,maxLength:live?12000:64000,'aria-label':'消息',onPaste:e=>{if(pub&&!live&&e.clipboardData.files.length){e.preventDefault();stage(e.clipboardData.files)}},onDragOver:e=>{if(pub&&!live)e.preventDefault()},onDrop:e=>{if(pub&&!live&&e.dataTransfer.files.length){e.preventDefault();stage(e.dataTransfer.files)}}}),
                   pub&&picking==='members'&&div('sendOptions',btn('自动选择',()=>pickHandle(''),!parsed?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
                     ...members.map(m=>{const on=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn('@'+m.name+(m.muted?' · 静音':''),()=>pickHandle(m.handle),on?'sel':'',cannot||live&&!on&&(m.muted||run.goalRun&&!run.participants.includes(m.id)),{key:m.id,'aria-pressed':on})}),
-                    reply&&!live&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');enableWork(null);expand(false);box.current?.focus()},'bare accent',cannot||!parsed,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
-                  modePanel,
-                  pub&&hasInput&&(!modePanel||result?.error||goalDraft||result?.smart)&&h('div',{className:'routeHint'+(result?.error?' danger':''),role:'status',title:routeHint},goalDraft?'打开群目标草稿 · 确认前不公开、不召集':result?.smart?(staging?'正在识别或等待确认…':'智能识别 · 可能消耗额度 · '+(result.risk?result.risk+'，不可用时保留草稿':'不可用时按本地预判发送：'+audience)):result?.ids?['本地规则',topic&&namedDiscussion&&!explicit?'新交流':'',explain||describe(result),audience,result.rounds?`最多 ${result.rounds} 轮`:'',levels[result.access],options.implement?'确认开始执行':'',options.saveDefault?'将保存为群默认':''].filter(Boolean).join(' · '):routeHint),
+                    reply&&!live&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');expand(false);box.current?.focus()},'bare accent',cannot||!parsed,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
+                  staging&&sub(staging),!staging&&sendError&&sub(sendError),
+                  policyPanel,modePanel,
+                  pub&&hasInput&&!staging&&!sendError&&!policyPanel&&!modePanel&&h('div',{className:'routeHint',role:'status'},result?.smart?'发送后在后台识别':routeHint),
                   div('toolbar',actionable&&h(Fragment,null,h('input',{ref:picker,type:'file',multiple:true,hidden:true,style:{display:'none'},onChange:e=>{stage(e.target.files);e.target.value=''}}),ib('plus','添加附件',()=>picker.current?.click(),'bare',cannot)),
                     pub&&!locked&&!silent&&btn('@',()=>expand(picking==='members'?false:'members'),'bare',cannot,{'aria-label':'指定成员','aria-expanded':picking==='members'}),
-                    pub&&!locked&&btn(h(Fragment,null,h('span',{className:'cut'},chip),!silent&&h('span',{className:'rrScope'},'· '+(levels[effective]||'受限')),'▾'),()=>expand(picking==='mode'?false:'mode'),'bare modeChip',busy,{'aria-expanded':picking==='mode',title:chip+(silent?'':' · '+(levels[effective]||'受限')),'aria-label':'交流方式与工具范围：'+chip+(silent?'':' · '+(levels[effective]||'受限'))}),
+                    pub&&!locked&&btn(chip+' ▾',()=>expand(picking==='mode'?false:'mode'),'bare modeChip',busy||!!staging,{'aria-expanded':picking==='mode','aria-label':'发送方式：'+chip}),
+                    pub&&!locked&&!silent&&btn((levels[effective]||'受限')+' ▾',()=>expand(picking==='policy'?false:'policy'),'bare modeChip',busy||!!staging,{'aria-expanded':picking==='policy','aria-label':'工具权限：'+(levels[effective]||'受限')}),
                     !pub&&btn('返回群聊',()=>talk('public'),'bare',busy),grow(),ib('send',silent?'发表意见':targeted?'请求回应':live?'补充':'发送',send,'solid',cannot||!hasInput||!!result?.error)))))),
             tab&&h('aside',{className:'side stack','aria-label':tabs[tab]},div('row rrPanelTitle',tab!=='members'&&ib('back','群聊信息',()=>open('members')),title(tabs[tab]),grow(),ib('close','关闭侧栏',()=>open(''))),h(Side,{key:tab+person,...sideProps,tab})));
         }
@@ -1959,7 +1957,7 @@ window.__ModuleLoader__.load({
             const [values,set]=state({}),[section,selectSection]=state('profile');
             const [ranges,setRanges]=state({});const val=n=>values[n]??(n==='name'?r.name:r.settings[n]);const update=n=>v=>set({...values,[n]:v});
             const routeKey=m=>JSON.stringify([m.provider,m.model]);
-            const router=models.find(m=>val('routerModel')?routeKey(m)===val('routerModel'):m.default);
+            const router=val('routerModel')?models.find(m=>routeKey(m)===val('routerModel')):members.map(member=>models.find(m=>routeKey(m)===routeKey(member))).find(Boolean)||models.find(m=>m.default);
             const num=(n,title,min,max)=>field(title,input(val(n),v=>update(n)(v===''?'':+v),'',{type:'number',min,max}));
             const recent=val('recent'),tokens=val('syncTokens'),mode=val('syncMode')??'delta',reserve=val('reserve')??8192;
             const limits=r.syncLimits,contextDirty=['recent','syncTokens','syncMode','adaptive','reserve'].some(k=>k in values);
@@ -1993,24 +1991,22 @@ window.__ModuleLoader__.load({
             const pages={
               permissions:['权限',stack(sub('群聊与转达使用成员自己的 DSH 工具和权限，包括终端和生图。仅讨论或只读时限制为群工具。'),!r.archived&&row(btn('＋ 添加 / 导入分支成员',()=>view('add'),'bare accent',busy)),members.map(permissionCard),members.length===0&&sub('没有有效成员。'))],
               discussion:['协作',stack(
-                field('默认交流方式',select(val('defaultMode')??'auto',Object.entries(modes),update('defaultMode'),'默认交流方式')),
                 field('群消息默认工具范围',select(val('defaultPolicy')??'project',Object.entries(levels),update('defaultPolicy'),'群消息默认工具范围')),
                 sub('用于新交流和续聊。续聊默认取群默认与原主题中更严格的一项，不自动放宽。不会修改正在运行的批次、私聊或独立目标推进。'),
                 field('发言轮数上限',select(val('rounds')===0?'none':'limit',[['none','无上限'],['limit','指定轮数']],v=>update('rounds')(v==='none'?0:3),'发言轮数上限')),
                 val('rounds')!==0&&num('rounds','轮数',1,10000),
                 field('自动邀请成员',select(val('auto'),[['confirm','每次由我确认'],['manual','仅限人类召集'],['auto','权限允许时自动']],update('auto'),'自动邀请成员')),
-                num('budget','单次讨论总发言数上限（0 不限）',0,120),num('minutes','单次讨论时限 · 分钟',1,180),
+                num('budget','单次讨论总发言数上限（0 不限）',0,120),
                 check('允许离开页面后继续讨论',val('background'),update('background')),
-                sub(`每轮每人最多发言一次；无新观点或达到时限时结束。后台运行需 DSH 持续运行。当前：${states[r.run?.status]||'未开始'}`))],
+                sub(`每轮每人最多发言一次；不设话题时限；无新观点或达到自定义额度时结束。后台运行需 DSH 持续运行。当前：${states[r.run?.status]||'未开始'}`))],
               context:['高级',stack(
                 title('意图识别'),
-                choices({local:'仅正则',hybrid:'智能混合'},val('routing')==='local'?'local':'hybrid',update('routing')),
-                val('routing')==='local'?sub('仅使用本地正则、成员名单和群聊状态，不额外调用识别模型。成员正常回答仍会使用各自的模型。'):stack(
-                  field('识别模型',select(val('routerModel')||'',[['','跟随 DSH 默认模型'],...(!router&&val('routerModel')?[[val('routerModel'),'已选模型不可用 · 请重新选择']]:[]),...models.map(m=>[routeKey(m),`${m.model} · ${m.provider}`])],v=>set({...values,routerModel:v,routerEffort:''}),'识别模型')),
-                  !router&&sub('当前识别模型不可用，暂用本地正则。'),
+                stack(
+                  field('识别模型',select(val('routerModel')||'',[['','自动 · 按成员顺序 → DSH 默认模型'],...(!router&&val('routerModel')?[[val('routerModel'),'已选模型不可用 · 请重新选择']]:[]),...models.map(m=>[routeKey(m),`${m.model} · ${m.provider}`])],v=>set({...values,routerModel:v,routerEffort:''}),'识别模型')),
+                  !router&&sub('指定模型不可用，将按成员顺序尝试，再尝试 DSH 默认模型。'),
                   router&&(router.efforts?.length||val('routerEffort')?field('推理强度',select(val('routerEffort')||'',[['','模型默认'],...(val('routerEffort')&&!router.efforts?.includes(val('routerEffort'))?[[val('routerEffort'),'已选强度不可用 · 请重新选择']]:[]),...(router.efforts||[]).map(e=>[e,e])],update('routerEffort'),'推理强度')):sub('推理强度：该模型未提供可选等级，使用模型默认值。')),
-                  check('允许参考最近 6 条候选人共同可见的公开消息',!!val('routerHistory'),update('routerHistory')),
-                  sub('发送时才调用识别模型，可能产生费用。AI 计划需确认；不可用时回退本地规则，有歧义则保留草稿。连续失败两次后冷却 30 秒。手动模式和控制指令不调用。')),
+                  sub('自动参考共同可见的原始要求、最新补充、群目标、成员进展与待办，不读取私聊。'),
+                  sub('每条群消息发送时识别，可能产生费用。先尝试指定模型，再按群成员顺序去重尝试，最后使用 DSH 默认模型。均失败时保留草稿，可手动指定。')),
                 !limits&&div('hint','当前后台未报告新版预算范围。请在讨论结束后完整退出并重启 DSH，避免旧版 32,000 上限。'),
                 field('历史同步方式',select(mode,[['delta','智能增量 · 推荐'],['recent','最近消息'],['deep','深度回顾']],update('syncMode'),'历史同步方式')),
                 r.lookupEnabled&&stack(check('提供未同步消息索引',val('historyIndex')??true,update('historyIndex')),

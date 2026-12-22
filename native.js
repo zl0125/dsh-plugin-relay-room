@@ -711,7 +711,7 @@ export function createNative(ctx) {
     const handle=live?null:await ctx.agents.resume({setup,agentOptions:catalog.default,signal,resumeSessionId:sessionId})
     const agent=live||handle.agent
     let restorePrivateTool,restoreTemplateTool
-    const stop = () => {if(!state.reason&&state.started)agent.cancel({ kind: 'user' }, { keepInbox: true })}
+    const stop = () => {if(state.started&&!state.reason&&!state.invalid&&state.turn!=null&&ctx.agents.get(sessionId)===agent&&agent.status==='running')agent.cancel({ kind: 'user' }, { keepInbox: true })}
     try {
       await checkHistory(agent.session,ownerId,requestId)
       signal.throwIfAborted()
@@ -887,5 +887,6 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id)
     return agent?.status==='running'&&!hasPending(agent)?agent.whenIdle():null
   }
-  return { models, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
+  const memberRoute=id=>ctx.agents.get(id)?.model.current()
+  return { models, memberRoute, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
 }
