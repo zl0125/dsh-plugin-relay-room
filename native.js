@@ -40,7 +40,14 @@ const hasPending = agent => agent.inbox.nextTurn.length > 0 || agent.inbox.nextS
 // The standard DSH preset appends these trusted context blocks after pre-step.
 // They can never commit a delivery or authorize a room tool by themselves.
 const contextKinds=new Set(['agent-instructions','runtime-context','ptc-mode','skill-catalog','time-context','tool-registry'])
-const contextOnly=msg=>contextKinds.has(msg.source?.kind)
+// Only known host-generated context, never arbitrary notices or queued input.
+const contextForms=new Map([
+  ['model-selection','notice'],['repeat-tool-reminder','notice'],['plan-mode','notice'],
+  ['todo-reminder','snapshot'],['latest-reminder','snapshot'],['tmux-context','snapshot'],
+  ['cua-held-inputs','notice'],['cua-inputs-released','notice'],['cua-activity','notice'],
+])
+const contextOnly=({source})=>contextKinds.has(source?.kind)||
+  (contextForms.has(source?.kind)&&contextForms.get(source.kind)===source.form)
 const textOf = message => message.content.filter(b => b.type === 'text').map(b => b.text).join('')
 function withRoster(decision,text){
   const message={id:crypto.randomUUID(),role:'user',source:{kind:'relay-room-roster'},content:[{type:'text',text}]}
@@ -136,10 +143,10 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     const entries = scoped.tools.getAll(agent)
     if (!entries.includes(tool)&&!entries.some(t=>t.name==='run_code')) throw new Error('当前预设不支持群聊工具')
   }
-  const ours = msg => msg.source.kind === PRESET && msg.source.ownerId === state.ownerId &&
+  const ours = msg => msg.source?.kind === PRESET && msg.source.ownerId === state.ownerId &&
     msg.source.requestId === options.requestId && state.sent.has(msg.id)
   on('agent/inbox/inserted', ({ message }) => {
-    if (!ours(message)&&!contextOnly(message)) state.invalid = true
+    if (!ours(message)&&!contextKinds.has(message.source?.kind)) state.invalid = true
   })
   let lastRoster=options.roster,lastSupplement=0
   on('agent/pre-step', async (event, next) => {
@@ -230,12 +237,20 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       }
     }
   })
-  on('agent/assistant-stream', ({ frame }) => {
-    if (!state.committed || state.invalid || signal.aborted || state.reason) return
-    if (frame.type === 'start' && frame.turn === state.turn) {
+  on('agent/assistant-stream', ({ agent:owner, frame }) => {
+    if (owner!==agent || !state.committed || state.invalid || signal.aborted || state.reason) return
+    if (frame.type === 'start' && frame.turn === state.turn && frame.attemptId!=null) {
+      if(state.partial)onDelta?.('')
       state.attempt = frame.attemptId
       state.partial = ''
-    } else if (frame.type === 'chunk' && frame.attemptId === state.attempt && frame.chunk.type === 'text-delta') {
+    } else if (state.attempt==null || frame.attemptId!==state.attempt) return
+    else if(frame.type==='end'){
+      state.attempt=null
+      if(frame.outcome?.kind==='abandoned'||frame.outcome?.eventType==='assistant/attempt'){
+        if(state.partial)onDelta?.('')
+        state.partial=''
+      }
+    } else if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
       state.partial += frame.chunk.text
       onDelta?.(state.partial)
     }

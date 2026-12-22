@@ -802,10 +802,24 @@ test('native adapter reuses an idle avatar, follows native selection and release
     followup(msg){this.msg=msg},async whenIdle(){
        const messages=[this.msg],turn=++turns
        toolActions.push(tools[0].parameters.properties.action.enum)
-       const step=await events.get('agent/pre-step')({messages,turn,modelSelection:route},async()=>({kind:'enter',messages}))
+       const notice={source:{kind:'model-selection',form:'notice'}}
+       const step=await events.get('agent/pre-step')({messages,turn,modelSelection:route},async()=>({kind:'enter',messages:[...messages,notice]}))
       assert.equal(step.kind,'enter');assert.equal(guards,turn===1?1:2)
       const emit=(type,data,seq=data.id===this.msg.id?1:6)=>{const event={type,data,seq};saved.set(seq,event);events.get('session/event')(session,event)}
       emit('user/message',this.msg)
+      emit('user/message',notice)
+      if(turn===1){
+        emit('user/message',{source:{kind:'todo-reminder',form:'snapshot'}})
+        const stream=frame=>events.get('agent/assistant-stream')({agent,frame})
+        const delta=(attemptId,text,type='text-delta')=>stream({type:'chunk',attemptId,chunk:{type,text}})
+        stream({type:'start',turn,attemptId:'old'})
+        delta('old','草稿')
+        stream({type:'end',attemptId:'old',outcome:{kind:'abandoned'}})
+        delta('old','过期')
+        stream({type:'start',turn,attemptId:'current'})
+        delta('current','思考','reasoning-delta')
+        delta('current','pub');delta('current','lic')
+      }
       emit('deliverables/presented',{turn:turn+1,files:[{path:'wrong-turn.pdf'}]},2)
       emit('deliverables/presented',{turn,files:[{path:'report.docx'},{path:'report.pdf'}]},3)
       emit('deliverables/presented',{turn,files:[{path:'report.docx',description:'最终版'}]},4)
@@ -829,7 +843,8 @@ test('native adapter reuses an idle avatar, follows native selection and release
         assert.equal(again.messages.length,0)
       }
       for(const kind of ['agent-instructions','runtime-context','ptc-mode','skill-catalog','time-context'])emit('user/message',{source:{kind}})
-       if(turn===3)emit('user/message',{source:{kind:'user'}})
+        if(turn===3)emit('user/message',{source:{kind:'user'}})
+        if(turn===4)emit('user/message',{source:{kind:'unknown',form:'notice'}})
       emit('assistant/message',{turn,message:{source:route,content:[{type:'text',text:'public'}]}});emit('turn/end',{turn,reason:{kind:'completed'}})
     }}
   const hostEvents=new Map(),saved=new Map();let pluginCleanup
@@ -840,8 +855,9 @@ test('native adapter reuses an idle avatar, follows native selection and release
   const input={sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'group',requestId:'one'}
   assert.deepEqual(await api.pastSessions({workspaceId:'w',roomId,memberId,cwd,generation:2}),[{id:sessionId,generation:1,status:'available'}])
   let steps=0,acquired=0
-  const paths=[],activity=[]
-  const result=await api.run({...input,acquireTools:()=>++acquired,supplements:after=>steps>1&&!after?[{seq:2,text:'用户补充：检查窄屏'}]:[],onFile:f=>paths.push(f),onActivity:a=>activity.push(a),display:{text:'画猫'},nativeTools:()=>enabled,roster:'A',currentRoster:()=>++steps===1?'A':'A、B'});assert.equal(result.text,'public');assert.equal(result.model,'chosen')
+  const paths=[],activity=[],previews=[]
+  const result=await api.run({...input,onDelta:text=>previews.push(text),acquireTools:()=>++acquired,supplements:after=>steps>1&&!after?[{seq:2,text:'用户补充：检查窄屏'}]:[],onFile:f=>paths.push(f),onActivity:a=>activity.push(a),display:{text:'画猫'},nativeTools:()=>enabled,roster:'A',currentRoster:()=>++steps===1?'A':'A、B'});assert.equal(result.text,'public');assert.equal(result.model,'chosen')
+  assert.deepEqual(previews,['草稿','','pub','public'])
   assert.deepEqual(paths,['ui.js','test.js']);assert.deepEqual(activity.at(-1),[])
   assert.deepEqual(result.evidence,['apply_patch · 已返回 × 1','pwsh · 工具报错 × 1'])
   assert.ok(!toolActions[0].includes('tell_member'))
@@ -856,6 +872,7 @@ test('native adapter reuses an idle avatar, follows native selection and release
   assert.ok(toolActions[1].includes('members')&&toolActions[1].includes('tell_member'))
   agent.status='running';await assert.rejects(api.run({...input,requestId:'two'}),/占用/);assert.equal(turns,2)
   agent.status='idle';await assert.rejects(api.run({...input,requestId:'three'}),/外部输入/)
+  await assert.rejects(api.run({...input,requestId:'four'}),/外部输入/)
   let cancelled=0
   agent.cancel=(reason,options)=>{assert.equal(reason.kind,'user');assert.ok(options.keepInbox);cancelled++}
   for(const privateStarted of [false,true]){
@@ -996,6 +1013,26 @@ test('bounded recognition releases stalled calls and forwards cancellation',asyn
   let child
   await assert.rejects(bounded(new AbortController().signal,5,signal=>{child=signal;return new Promise(()=>{})}),/超时/)
   assert.ok(child.aborted)
+})
+
+test('classify waits for active streaming beyond idle window and only times out when stalled or errored',async()=>{
+  const {bounded}=await import('../intent.js')
+  const run=(llm,ms)=>bounded(new AbortController().signal,ms,(signal,progress)=>classify({get:()=>llm},{},{provider:'p',model:'m'},signal,progress))
+  const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+  const streaming={async *stream(){
+    for(const chunk of [{type:'reasoning-delta',text:'...'},{type:'text-delta',text:'{"action":'},{type:'text-delta',text:'"record"}'},{type:'finish',reason:{kind:'stop'}}]){
+      await wait(25);yield chunk
+    }
+  }}
+  const ok=await run(streaming,60)
+  assert.deepEqual(ok.answer,{action:'record'})
+  let stalledSignal
+  const stalled={stream({signal}){stalledSignal=signal;return {[Symbol.asyncIterator](){return {next:()=>new Promise(()=>{})}}}}}
+  await assert.rejects(run(stalled,30),/无响应超时/)
+  await assert.rejects(run({async *stream(){yield {type:'text-delta',text:'{'};await new Promise(()=>{})}},30),/无响应超时/)
+  assert.ok(stalledSignal.aborted)
+  const errored={async *stream(){yield {type:'error',message:'upstream 502'}}}
+  await assert.rejects(run(errored,1000),/upstream 502/)
 })
 
 test('manual delivery honors selection order and one-message policy without changing defaults',async t=>{

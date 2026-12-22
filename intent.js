@@ -6,11 +6,16 @@ const system=`你只做群聊语义路由，立即返回最短有效 JSON，省�
 延续已结束或中断的交流：同上加 continueRun:true，members 为接下来参与者，可用 first:[昵称] 指定本轮还需要发言的子集，后续轮仍可全体参与。不要重复已完成操作。需要先后依赖时用 sequence，stages:[{members:[昵称],task:独立分析|回答|互评|复查|修订|综合意见}]，2-8阶段，阶段内独立并发，延续时只列剩余工作。
 不需要启动新交流时返回 {"action":"record|collect|stop|pause|resume|supplement|respond|skip"}。record 仅记录；collect 等待后续资料；stop 立即中断；pause 暂停；resume 只用于当前暂停的原计划；supplement 补充当前运行要求；respond、skip 另带 members 表示当前讨论追加回应或停止这些成员。运行中只能返回 action 或 clarify。已停止、已结束的交流不能使用 resume，延续时用 mode、members、continueRun。若只有一名参与者用 once。`
 
-export async function classify(ctx,payload,route,signal){
+const IDLE_TIMEOUT_MS=60000
+
+export async function classify(ctx,payload,route,signal,progress){
   const llm=ctx.get('llm')
   check(llm,'宿主未提供识别服务')
   let body='',done=false,usage
   for await(const chunk of llm.stream({...route,system,messages:[{role:'user',content:[{type:'text',text:JSON.stringify(payload)}]}],tools:[],maxTokens:900,signal})){
+    signal.throwIfAborted()
+    if(chunk.type==='error')throw Error(chunk.error?.message||chunk.message||'模型返回错误')
+    if(chunk.type.endsWith('-delta')&&chunk.text)progress?.()
     if(chunk.type==='text-delta')body+=chunk.text
     if(chunk.type==='usage')usage={inputTokens:chunk.usage.inputTokens,outputTokens:chunk.usage.outputTokens}
     if(chunk.type==='finish'){
@@ -71,16 +76,21 @@ export async function bounded(signal,ms,work){
   signal.throwIfAborted()
   const controller=new AbortController(),cancel=()=>controller.abort()
   signal.addEventListener('abort',cancel,{once:true})
-  const timer=setTimeout(cancel,ms)
+  // Only streaming callers renew the timer. A late chunk must not revive an old attempt.
+  let timer=setTimeout(cancel,ms)
+  const progress=()=>{
+    if(timer==null||controller.signal.aborted)return
+    clearTimeout(timer);timer=setTimeout(cancel,ms)
+  }
+  const aborted=new Promise((_,reject)=>controller.signal.addEventListener('abort',()=>reject(signal.reason??Error('识别无响应超时')),{once:true}))
   try{
-    return await Promise.race([new Promise((_,reject)=>controller.signal.addEventListener('abort',()=>reject(Error('识别已取消或超时')),{once:true})),work(controller.signal)])
-  }finally{clearTimeout(timer);signal.removeEventListener('abort',cancel)}
+    return await Promise.race([aborted,(async()=>work(controller.signal,progress))()])
+  }finally{clearTimeout(timer);timer=null;signal.removeEventListener('abort',cancel)}
 }
 
 export async function infer(native,r,b,base,signal){
-  const deadline=Date.now()+12000
   let catalog
-  try{catalog=await bounded(signal,2500,()=>native.models())}catch{signal.throwIfAborted();return {manual:true,reason:'模型目录暂不可用，请重试或手动指定'}}
+  try{catalog=await bounded(signal,IDLE_TIMEOUT_MS,()=>native.models())}catch{signal.throwIfAborted();return {manual:true,reason:'模型目录暂不可用，请重试或手动指定'}}
   const candidates=r.members.filter(m=>!m.removed&&!m.muted)
   const key=m=>JSON.stringify([m.provider,m.model]),routes=new Map()
   function add(model){if(model)routes.set(key(model),model)}
@@ -92,17 +102,13 @@ export async function infer(native,r,b,base,signal){
   add(catalog.find(m=>m.default))
   const payload=input(r,b,candidates)
   const errors=[]
-  let left=routes.size
   for(const model of routes.values()){
-    const remaining=deadline-Date.now()
-    if(remaining<=0)break
-    const ms=Math.min(remaining,Math.max(3000,Math.ceil(remaining/left--)))
     signal.throwIfAborted()
     const route={provider:model.provider,model:model.model}
     const effort=r.settings.routerEffort||['none','minimal','low'].find(x=>model.efforts?.includes(x))
     if(effort&&model.efforts?.includes(effort))route.reasoningEffort=effort
     try{
-      const {answer:a,usage}=await bounded(signal,ms,child=>native.classify(payload,route,child))
+      const {answer:a,usage}=await bounded(signal,IDLE_TIMEOUT_MS,(child,progress)=>native.classify(payload,route,child,progress))
       signal.throwIfAborted()
       if(a?.clarify===true)return {clarify:true,reason:'请补充参与者或具体要求'}
       if(a?.action==='goalDraft')return {goalDraft:true}
@@ -116,7 +122,7 @@ export async function infer(native,r,b,base,signal){
       check(!['running','paused','stopping'].includes(r.run?.status),'讨论进行中')
       return validatePlan(a,usage,route,r,base,candidates)
     }catch(e){signal.throwIfAborted();if(['EACCES','EPERM'].includes(e.code))throw e
-      errors.push(model.model+'：'+(e instanceof SyntaxError?'格式错误':e.message==='识别已取消或超时'?'超时':'调用失败或计划无效'))
+      errors.push(model.model+'：'+(e instanceof SyntaxError?'格式错误':e.message==='识别无响应超时'?'无响应超时':'调用失败或计划无效'))
     }
   }
   return {manual:true,reason:(errors.join('；')||'无可用模型')+'。消息未发送，请重试或手动指定。'}
