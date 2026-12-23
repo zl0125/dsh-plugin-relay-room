@@ -2063,3 +2063,68 @@ test('member failure isolates siblings, pauses discussion with attribution, and 
   assert.ok(cur.messages.length > priorMessages)
   assert.ok(cur.messages.some(m => m.author === mA.id && m.text.includes('-2-main')))
 })
+
+test('forked and rewound ordinary sessions expose relay_room_create and remain importable, while subagent and side sessions stay blocked', async t => {
+  const toolsById = new Map()
+  const makeAgent = (id, header) => {
+    const tools = []
+    toolsById.set(id, tools)
+    return {
+      id,
+      session: { id, header },
+      ctx: {
+        effect(fn) { const d = fn(); return () => d?.() },
+        on() { return () => {} },
+        tools: {
+          register(tool) { tools.push(tool); return () => { const i = tools.indexOf(tool); if (i >= 0) tools.splice(i, 1) } },
+          guard() { return () => {} },
+          getAll() { return tools },
+        },
+      },
+    }
+  }
+  const forked = makeAgent('sess-fork', { id: 'sess-fork', cwd: '/ws', agentPreset: 'standard', isSeeded: true, delegationDepth: 0, createdAt: 300 })
+  const legacyFork = makeAgent('sess-legacy-fork', { id: 'sess-legacy-fork', cwd: '/ws', agentPreset: 'standard', isSeeded: true, parentSession: 'sess-root', delegationDepth: 0, createdAt: 250 })
+  const rewound = makeAgent('sess-rewind', { id: 'sess-rewind', cwd: '/ws', agentPreset: 'standard', isSeeded: true, origin: 'rewind', parentSession: 'sess-root', delegationDepth: 0, createdAt: 200 })
+  const subagent = makeAgent('sess-sub', { id: 'sess-sub', cwd: '/ws', agentPreset: 'standard', isSeeded: true, origin: 'subagent', parentSession: 'sess-root', delegationDepth: 1, createdAt: 150 })
+  const side = makeAgent('sess-side', { id: 'sess-side', cwd: '/ws', agentPreset: 'standard', isSeeded: true, origin: 'side', parentSession: 'sess-root', delegationDepth: 0, createdAt: 100 })
+  const allAgents = [forked, legacyFork, rewound, subagent, side]
+  const eventsById = new Map(allAgents.map(a => [a.id, [{ seq: 0, type: 'turn/end', data: { turn: 1 } }]]))
+
+  const native = createNative({
+    on() { return () => {} },
+    effect(fn) { const d = fn(); return () => d?.() },
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      list: () => [{ id: 'ws', title: '测试工作区', path: '/ws' }],
+      get: id => id === 'ws' ? { id: 'ws', title: '测试工作区', path: '/ws', sessionIds: allAgents.map(a => a.id) } : null,
+    },
+    sessionPersistence: { list: async () => allAgents.map(a => ({ header: a.session.header })) },
+    sessionQuery: {
+      observeSession: async id => {
+        const a = allAgents.find(x => x.id === id)
+        return { header: a.session.header, events: eventsById.get(id) || [], [Symbol.dispose]() {} }
+      },
+    },
+    agentPresets: { defaultId: 'standard', presetForSession: s => s.header.agentPreset },
+    agents: { list: () => allAgents, get: id => allAgents.find(x => x.id === id) },
+  })
+  t.after(() => native.dispose())
+
+  assert.equal(toolsById.get('sess-fork').some(x => x.name === 'relay_room_create'), true)
+  assert.equal(toolsById.get('sess-legacy-fork').some(x => x.name === 'relay_room_create'), true)
+  assert.equal(toolsById.get('sess-rewind').some(x => x.name === 'relay_room_create'), true)
+  assert.equal(toolsById.get('sess-sub').some(x => x.name === 'relay_room_create'), false)
+  assert.equal(toolsById.get('sess-side').some(x => x.name === 'relay_room_create'), false)
+
+  const candidates = (await native.importCandidates()).map(x => x.id)
+  assert.deepEqual(candidates, ['sess-fork', 'sess-legacy-fork', 'sess-rewind'])
+
+  for (const id of ['sess-fork', 'sess-legacy-fork', 'sess-rewind']) {
+    const info = await native.inspectImportSource(id)
+    assert.equal(info.preset, 'standard')
+    assert.equal(info.atSeq, 0)
+  }
+  await assert.rejects(native.inspectImportSource('sess-sub'), /仅支持导入普通会话的分支/)
+  await assert.rejects(native.inspectImportSource('sess-side'), /仅支持导入普通会话的分支/)
+})

@@ -10,6 +10,11 @@ function memberHeader(id,h,anchor){
   return id.endsWith('-main')?!h.parentSession&&!h.origin:
     !h.isSeeded&&/-side2?$/.test(id)&&h.origin==='side'&&h.parentSession===anchor
 }
+function isOrdinarySessionHeader(id,h,isReleasedDm=false){
+  if(!h||h.delegationDepth>0||(h.origin&&h.origin!=='rewind'))return false
+  if(/^relay-(?:dm-|room-)/.test(id)&&!isReleasedDm)return false
+  return true
+}
 function latestCompletedBoundary(events){
   const lastTurnEnd=events.findLast(e=>e.type==='turn/end')
   if(!lastTurnEnd)return undefined
@@ -374,7 +379,7 @@ export function createNative(ctx) {
   function attachLauncher(agent){
     const header=agent.session?.header
     const isReleasedDm=agent.id.startsWith(DM_PREFIX)&&releasedChecker(agent.id)
-    if(!header||header.parentSession||header.origin||header.isSeeded&&!isReleasedDm||header.delegationDepth>0||sessionPreset(agent)===PRESET||(/^relay-(?:dm-|room-)/.test(agent.id)&&!isReleasedDm)||privateTools.has(agent.id))return
+    if(!isOrdinarySessionHeader(agent.id,header,isReleasedDm)||sessionPreset(agent)===PRESET||privateTools.has(agent.id))return
     let claim
     // Only accept SDK children of the live run_code invocation for this human turn.
     const programs=new Map()
@@ -630,7 +635,7 @@ export function createNative(ctx) {
   function inspectObserved(sourceSessionId,observed){
     const h=observed.header
     const isReleasedDm=/^relay-dm-/.test(sourceSessionId)&&releasedChecker(sourceSessionId)
-    if(!h||h.parentSession||h.origin||h.delegationDepth>0||(/^relay-(?:dm-|room-)/.test(sourceSessionId)&&!isReleasedDm))
+    if(!isOrdinarySessionHeader(sourceSessionId,h,isReleasedDm))
       throw Error('仅支持导入普通会话的分支')
     const events=observed.events||[]
     let preset=h.agentPreset
@@ -676,8 +681,8 @@ export function createNative(ctx) {
     const items=[],seen=new Set()
     const push=(h)=>{
       const id=h?.id
-      if(!id||seen.has(id)||archived.has(id)||(/^relay-(?:dm-|room-)/.test(id)&&!releasedChecker(id)))return
-      if(h.parentSession||h.origin||h.delegationDepth>0)return
+      const isReleasedDm=/^relay-dm-/.test(id||'')&&releasedChecker(id)
+      if(!id||seen.has(id)||archived.has(id)||!isOrdinarySessionHeader(id,h,isReleasedDm))return
       const live=ctx.agents.get(id)
       if(live&&sessionPreset(live)===PRESET)return
       seen.add(id)
