@@ -464,6 +464,17 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     conn.prepare('INSERT OR REPLACE INTO room_templates(id,data) VALUES(1,?)').run(JSON.stringify(next))
     return next
   }
+  function deliveredFile(wid, filePath) {
+    const root = workspace(wid)
+    check(typeof filePath === 'string' && filePath.trim() && !filePath.includes('\0') && !/^(?:\\\\|\/\/)/.test(filePath) && filePath.length <= 4096, '无效的交付文件路径')
+    const resolved = path.resolve(root, filePath)
+    const parts = path.relative(path.parse(resolved).root, resolved).split(path.sep).filter(Boolean)
+    check(!parts.some(p => /^(?:\.relay-room|\.git|\.dsh|\.ssh|\.env(?:\..*)?|\.credentials.*|\.npmrc|\.aws|\.gnupg|\.hg|\.svn|.*\.asar)$/i.test(p)), '禁止访问内部数据或敏感目录')
+    check(!protectedRoots.some(p => under(p, resolved) || equal(p, resolved)), '禁止访问受保护目录')
+    check(stat(resolved), '原文件已移动或删除')
+    validateFile(resolved, Infinity)
+    return resolved
+  }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd: workspace, references, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
+  return { list, enable, load, save, cwd: workspace, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }

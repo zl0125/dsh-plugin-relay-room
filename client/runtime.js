@@ -82,7 +82,7 @@
           return h('div',{className:'rrReference',onContextMenu:panel?undefined:fileMenu(r.anchorId,()=>referencePath(r,f))},btn(h(Fragment,null,h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path:f.path,size:20}):icon('files')),
             h('span',{className:'rrDocBody'},h('span',{className:'cut'},f.name),h('small',{className:'cut'},folder))),preview,'rrFileLink',false,{title:'预览原文件 · '+f.path,'aria-label':'预览 '+f.path}),error&&sub(error));
         }
-        function TurnFiles({message,workspaceId,roomId}){
+        function TurnFiles({message,workspaceId,roomId,anchorId}){
           const {output,turn,seq}=message,{sessionId,changeSeq,files}=output;
           const [changes,setChanges]=state(null),[error,setError]=state(''),[busy,setBusy]=state(false),[expanded,expand]=state(false);
           const lang=(zh,en)=>ctx.locale.resolveText({zh,en});
@@ -104,21 +104,29 @@
           const act=(index,fn)=>async()=>{
             if(busy)return;
             setBusy(true);setError('');
-            try{await verify(index);await fn()}
-            catch{setError(lang('无法打开，请核对原文件及成员会话是否仍可用。','Check whether the original file and member session are still available.'))}
+            try{const verified=await verify(index);await fn(verified)}
+            catch(err){setError(err?.message||lang('无法打开，请核对原文件及成员会话是否仍可用。','Check whether the original file and member session are still available.'))}
             finally{setBusy(false)}
           };
-          const sid=encodeURIComponent(sessionId),glyph=path=>h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path,size:20}):icon('files'));
+          const sid=encodeURIComponent(sessionId),viewSid=encodeURIComponent(anchorId||sessionId),glyph=path=>h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path,size:20}):icon('files'));
           const body=(name,info)=>h('span',{className:'rrDocBody'},h('span',{className:'cut'},name),h('small',{className:'cut'},info));
           const review=i=>act(undefined,()=>ctx.sidebarRight.openResource(`dsh-resource://changes-review/session/${sid}/${changeSeq}/${turn}`,{params:{index:i}}));
+          const encodePath=p=>p.replace(/\\/g,'/').split('/').map(x=>encodeURIComponent(x).replace(/%3A/gi,':')).join('/');
           const documentCard=(f,i)=>{
-            const name=f.path.split(/[\\/]/).pop(),path=f.path.replace(/\\/g,'/').split('/').map(x=>encodeURIComponent(x).replace(/%3A/gi,':')).join('/');
-            const open=reveal=>act(i,async()=>{
-              const params=coords(f.seq);params.set('index',String(f.index));if(reveal)params.set('action','reveal');
-              const res=await fetch('api/present.open?'+params,{method:'POST'});if(!res.ok)throw Error();
+            const name=f.path.split(/[\\/]/).pop();
+            const open=reveal=>act(i,async verified=>{
+              const filePath=verified?.path||f.path;
+              if(verified?.mode!=='fallback'){
+                const params=coords(f.seq);params.set('index',String(f.index));if(reveal)params.set('action','reveal');
+                const res=await fetch('api/present.open?'+params,{method:'POST'});
+                if(res.ok)return;
+              }
+              if(!desktopFiles)throw Error(lang('当前宿主不支持打开本地文件','Host desktop file opener is unavailable'));
+              const result=await desktopFiles.open({path:filePath,...(reveal?{action:'reveal'}:{})},new AbortController().signal);
+              if(!result?.ok)throw Error(lang('无法打开原文件，请核对文件位置与桌面权限','Could not open the original file'));
             });
-            return h('div',{key:f.path,className:'rrCard',onContextMenu:fileMenu(sessionId,async()=>{await verify(i);return f.path})},
-              btn(h(Fragment,null,glyph(f.path),body(name,f.description||name.split('.').pop().toUpperCase())),act(i,()=>ctx.sidebarRight.openResource(`dsh-resource://file/session/${sid}/${path}`)),'rrPreview',busy,{title:f.path,'aria-label':lang('预览 ','Preview ')+name}),
+            return h('div',{key:f.path,className:'rrCard',onContextMenu:fileMenu(anchorId||sessionId,async()=>{const v=await verify(i);return v?.path||f.path})},
+              btn(h(Fragment,null,glyph(f.path),body(name,f.description||name.split('.').pop().toUpperCase())),act(i,verified=>ctx.sidebarRight.openResource(`dsh-resource://file/session/${viewSid}/${encodePath(verified?.path||f.path)}`)),'rrPreview',busy,{title:f.path,'aria-label':lang('预览 ','Preview ')+name}),
               ib('files',lang('打开所在目录','Show in folder'),open(true),'rrOpen',busy),
               btn('↗',open(false),'rrOpen',busy,{title:lang('用默认应用打开','Open with default application'),'aria-label':lang('打开 ','Open ')+name}));
           };

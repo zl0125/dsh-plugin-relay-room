@@ -4,6 +4,7 @@ import {recordSync,syncLimits,readable,frozen,lookupHint,speech,privateAddress} 
 import {lookup,lookupActions} from './lookup.js'
 import {bounded,infer,manualPlan} from './intent.js'
 import {anchorId as makeAnchorId,dmId as makeDmId,isDmId,parseDmId} from './protocol.js'
+import {classifyFailure} from './native.js'
 const approved=Symbol('server-approved route')
 const launchAuth=Symbol('confirmed ordinary session operation')
 const posted=Symbol('persisted public input')
@@ -91,6 +92,17 @@ function explicitRelayIntent(text,handle){
 function shared(r,seq){const x=message(r,seq); check(x.channel==='public','仅支持公开消息');return x}
 const channelOf = run=>({channel:run.channel,target:run.channel==='public'?undefined:run.participants[0],runId:run.id})
 function finish(q,status,reason){q.reason=reason;q.status=status;if(status!=='paused') q.queue=[]}
+function resolveFailureRow(r,entry,status,label){
+  const row=entry?.seq?r.messages[entry.seq-1]:null
+  if(row?.failure)row.failure.resolved={status,label,at:Date.now()}
+}
+function pauseReasonForFailures(r,q){
+  const names=(q.failures||[]).map(f=>{
+    const mm=r.members.find(x=>x.id===f.memberId)
+    return `${mm?.name||'成员'}（${f.title}）`
+  }).join('、')
+  return `${names} 暂停发言，可切换模型、重试或跳过继续`
+}
 function reorder(stages,order,start=0){
   check(Array.isArray(stages)&&Array.isArray(order)&&order.length===stages.length&&new Set(order).size===order.length&&order.every((v,i)=>Number.isInteger(v)&&v>=0&&v<stages.length&&(i>=start||i===v)),'只能调整尚未开始的阶段顺序')
   return order.map(i=>stages[i])
@@ -576,6 +588,7 @@ export function createEngine(store,native,ensure){
         return ok&&valid()&&q.status==='running'
       }:undefined
       const result=await native.run({sessionId,parentSession:r.anchorId,ownerId:`${r.id}:${m.id}`,cwd:store.cwd(ws),workspaceId:ws,requestId:uuid(),prompt:data.prompt,images,mode:q.access,channel:q.channel,signal:controller.signal,
+        ...(m.provider&&m.model?{provider:m.provider,model:m.model,effort:m.effort||''}:{}),
         roster:data.roster,currentRoster:()=>rosterPrompt(r,m),onFile,acquireTools,
         prepareContext:capacity=>{
           check(valid(),'本次群聊请求已取消')
@@ -635,8 +648,35 @@ export function createEngine(store,native,ensure){
       }
     }catch(err){
       if(valid()){
-        broadcast(r,`${m.name}：${String(err.message).slice(0,1000)}`,{...channelOf(q),status:'error',tools})
-        finish(q,'failed','发言失败，已停止后续召集')
+        const raw=String(err?.message||'成员发言异常').slice(0,1000)
+        const base=err?.detail||classifyFailure(err?.code,raw,{provider:m.provider||'',model:m.model||'',effort:m.effort||''})
+        const output=q.channel==='public'&&base.output?{...base.output,sessionId:m.sessionId}:undefined
+        const detail={
+          memberId:m.id,
+          memberName:m.name,
+          kind:base.kind||'other',
+          title:base.title||'成员发言异常',
+          code:base.code||'',
+          summary:base.summary||raw,
+          raw:(base.raw||raw).slice(0,600),
+          provider:base.provider||m.provider||'',
+          model:base.model||m.model||'',
+          effort:base.effort||m.effort||'',
+          steps:Number.isSafeInteger(base.steps)?base.steps:0,
+          lastActivity:base.lastActivity||'',
+          partial:typeof base.partial==='string'?base.partial.slice(0,240):'',
+          retryInfo:base.retryInfo||'',
+          evidence:Array.isArray(base.evidence)?base.evidence.slice(0,12):[],
+          resolved:null,
+        }
+        if(q.channel==='public'&&detail.evidence.length)tools.push(...detail.evidence)
+        const versions=q.access==='project'?[...changed].map(p=>({path:p,sha256:version(ws,p)})).filter(f=>f.sha256):[]
+        for(const f of versions)tools.push(`写入后版本 · ${f.path} · ${f.sha256}`)
+        const msg=broadcast(r,`${m.name} · ${detail.title}：${detail.summary}`,{...channelOf(q),topicId:q.topicId,name:m.name,status:'error',failure:detail,tools,versions,output})
+        q.failures=[...(q.failures||[]).filter(f=>f.memberId!==m.id),{memberId:m.id,seq:msg.seq,kind:detail.kind,title:detail.title,summary:detail.summary,at:Date.now()}]
+        q.spoken=(q.spoken||[]).filter(x=>x!==m.id)
+        q.used=Math.max(0,(q.used||0)-1)
+        if(q.goalRun&&r.goal?.usage?.turns>0)r.goal.usage.turns--
       }
     }finally{
       clearTimeout(timer);lane?.release(id);s.live.delete(id);s.version++
@@ -686,8 +726,10 @@ export function createEngine(store,native,ensure){
         if(!q.queue.length){
           if(q.stages&&q.stage+1<q.stages.length){
             const next=q.stages[q.stage+1]
-            if(!next.ids.every(active)){finish(q,'stopped','阶段参与成员已变化');break}
-            q.stage++;q.stageCut=r.messages.length;q.queue=[...next.ids];q.spoken=[];q.round++;q.completed=[]
+            const stageIds=next.ids.filter(id=>!q.skipped?.includes(id))
+            if(!stageIds.length){q.stage++;continue}
+            if(!stageIds.every(active)){finish(q,'stopped','阶段参与成员已变化');break}
+            q.stage++;q.stageCut=r.messages.length;q.queue=[...stageIds];q.spoken=[];q.round++;q.completed=[]
             continue
           }
           if(r.invites.some(i=>i.runId===q.id&&i.status==='pending')){finish(q,'paused','请处理成员邀请');break}
@@ -763,7 +805,7 @@ export function createEngine(store,native,ensure){
           s.wake=()=>wake?.()
           while(running.size){
             await new Promise(resolve=>{wake=resolve})
-            if(!lane||error||closed||q.status!=='running'||Date.now()>=q.deadline||q.goalRun||q.finalId)continue
+            if(!lane||error||closed||q.status!=='running'||q.failures?.length||Date.now()>=q.deadline||q.goalRun||q.finalId)continue
             for(const id of [...q.queue]){
               if(q.limit&&q.used>=q.limit)break
               if(q.skipped?.includes(id)||!active(id)||running.has(id)||native.busy?.(member(r,id).sessionId))continue
@@ -778,9 +820,15 @@ export function createEngine(store,native,ensure){
           }
         }finally{s.wake=null;await Promise.allSettled(running.values())}
         // A result subscription never carries the submitter's project grant.
-        q.initial=q.initial.filter(id=>!batch.includes(id))
-        if(['read','write'].includes(q.access)&&!q.queue.some(id=>q.initial.includes(id))){q.access='chat';q.paths=[]}
+        const failedIds=(q.failures||[]).map(f=>f.memberId)
+        const settledOk=batch.filter(id=>!failedIds.includes(id))
+        q.initial=q.initial.filter(id=>!settledOk.includes(id))
+        if(['read','write'].includes(q.access)&&!q.queue.some(id=>q.initial.includes(id))&&!failedIds.some(id=>q.initial.includes(id))){q.access='chat';q.paths=[]}
         if(error)throw error
+        if(q.status==='running'&&q.failures?.length){
+          finish(q,'paused',pauseReasonForFailures(r,q))
+          break
+        }
       }
       if(q.status==='stopping')finish(q,'stopped','已停止')
       if(q.status==='done'&&q.channel!=='public'&&q.outbox?.length){
@@ -806,7 +854,8 @@ export function createEngine(store,native,ensure){
     cancelPending(s,through)
     s.idleToken=null
     s.recognizing?.abort();s.proposal=null
-    q.remaining??=[...new Set([...(q.inflight||[]),...q.queue])]
+    q.remaining??=[...new Set([...(q.inflight||[]),...(q.failures||[]).map(f=>f.memberId),...q.queue])]
+    if(q.failures?.length){for(const f of q.failures)resolveFailureRow(s.r,f,'stopped','讨论已停止');q.failures=[]}
     finish(q,s.live.size?'stopping':'stopped','停止自动发言')
     for(const h of s.live.values())h.controller.abort()
     for(const i of s.r.invites)if(i.runId===q.id&&i.status==='pending')i.status='cancelled'
@@ -837,7 +886,22 @@ export function createEngine(store,native,ensure){
         for(const id of q.participants)if(!member(r,id).muted)note(q,id,text,row.seq)
         break
       }
-      case 'resume':check(q.status==='paused' && (!q.deadline||Date.now()<q.deadline),'无法恢复，请停止后重新发送');if(q.goalRevision&&q.goalRevision===r.goal?.revision&&['blocked','paused'].includes(r.goal.status))r.goal.status='active';q.status='running';q.reason='';break
+      case 'resume':{
+        check(q.status==='paused' && (!q.deadline||Date.now()<q.deadline),'无法恢复，请停止后重新发送')
+        if(q.failures?.length){
+          const retryIds=[]
+          for(const f of q.failures){
+            const mm=r.members.find(x=>x.id===f.memberId)
+            if(mm&&!mm.removed&&!mm.muted){retryIds.push(mm.id);resolveFailureRow(r,f,'retried','已继续重试')}
+            else resolveFailureRow(r,f,'skipped','成员不可用，已跳过')
+          }
+          q.failures=[]
+          if(retryIds.length)q.queue=[...retryIds,...q.queue.filter(id=>!retryIds.includes(id))]
+        }
+        if(q.goalRevision&&q.goalRevision===r.goal?.revision&&['blocked','paused'].includes(r.goal.status))r.goal.status='active'
+        q.status='running';q.reason=''
+        break
+      }
       case 'supplement':case 'respond':case 'opinion':{
         check(q.channel==='public' && !q.legacyFiles && q.status!=='stopping','当前批次不允许插话')
         const text=str(b.text,12000),direct=b.command==='respond'
@@ -869,6 +933,10 @@ export function createEngine(store,native,ensure){
         if(direct){
           for(const id of ids){
             if(q.skipped)q.skipped=q.skipped.filter(x=>x!==id)
+            if(q.failures?.some(f=>f.memberId===id)){
+              for(const f of q.failures)if(f.memberId===id)resolveFailureRow(r,f,'retried','已重新指定回应')
+              q.failures=q.failures.filter(f=>f.memberId!==id)
+            }
             note(q,id,`用户请你回应：${text}`,row.seq);q.notes.at(-1).direct=true
             if(!q.eligible.includes(id))q.eligible.push(id)
           }
@@ -1040,6 +1108,11 @@ export function createEngine(store,native,ensure){
       updateMember(r,b)
       if(pending(r)&&(b.patch.removed||b.patch.muted)){
         r.run.readyBy=[]
+        if(r.run.failures?.some(f=>f.memberId===b.id)){
+          for(const f of r.run.failures)if(f.memberId===b.id)resolveFailureRow(r,f,'skipped',b.patch.removed?'成员已移出':'成员已静音')
+          r.run.failures=r.run.failures.filter(f=>f.memberId!==b.id)
+          if(r.run.status==='paused')r.run.reason=r.run.failures.length?pauseReasonForFailures(r,r.run):'成员状态已变，请核对后继续'
+        }
         if(s.idleToken){s.idleToken=null;r.run.reason='成员状态已变，请核对后继续'}
       }
       if(b.patch.removed)s.live.get(b.id)?.controller.abort()
@@ -1407,8 +1480,18 @@ export function createEngine(store,native,ensure){
     heartbeat(s){s.beat=Date.now();return true},
     async verifyOutput(s,r,ws,b){
       const row=shared(r,b.seq)
-      check(row.output&&(b.index==null||Number.isSafeInteger(b.index))&&await native.verifyOutput(row.output,row.turn,b.index),'原生记录已变化或不可用，请回到成员会话核对')
-      return true
+      check(row.output&&(b.index==null||Number.isSafeInteger(b.index)),'原生记录已变化或不可用，请回到成员会话核对')
+      const file=b.index==null?null:row.output.files?.[b.index]
+      check(b.index==null||file,'原生记录已变化或不可用，请回到成员会话核对')
+      try{
+        check(await native.verifyOutput(row.output,row.turn,b.index),'原生记录已变化或不可用，请回到成员会话核对')
+        return file?{mode:'native',path:file.path}:{mode:'native'}
+      }catch(err){
+        if(err?.message==='原生记录已变化或不可用，请回到成员会话核对')throw err
+        if(!file)throw Error('成员原生会话日志损坏或不可用，无法查看变更差异')
+        check(typeof store.deliveredFile==='function','成员原生会话日志损坏或不可用，无法核对原文件')
+        return {mode:'fallback',path:store.deliveredFile(ws,file.path)}
+      }
     },
     generatedImage(s,r,ws,b){
       const row=shared(r,b.seq)
@@ -1444,8 +1527,96 @@ export function createEngine(store,native,ensure){
     if(b.action==='get')return view(s,b.since)
     check(!s.cleaning&&!r.dissolving,'正在解散，请从群管理继续完成清理')
     if(Object.hasOwn(roomReadActions,b.action))return roomReadActions[b.action](s,r,ws,b)
-    check(b.action==='quickImport'||Object.hasOwn(mutateHandlers,b.action),'未知操作，请重载插件或刷新页面后重试')
+    check(b.action==='quickImport'||b.action==='recoverMember'||Object.hasOwn(mutateHandlers,b.action),'未知操作，请重载插件或刷新页面后重试')
     const op=str(b.opId,128)
+    if(b.action==='recoverMember'){
+      if(r.ops.includes(op))return view(s)
+      check(!r.archived&&!r.dissolving&&!r.dissolved,'群聊已归档或正在解散')
+      const q=r.run
+      check(q&&q.id===b.runId&&q.status==='paused','当前讨论状态已变化，请刷新后重试')
+      check(!s.live.size&&!s.driving&&!s.opening,'请等待当前发言完成后再操作')
+      check(!q.deadline||Date.now()<q.deadline,'讨论已超时，请停止后重新发起')
+      const m=member(r,b.memberId)
+      const entry=(q.failures||[]).find(f=>f.memberId===m.id)
+      check(entry,'该成员当前无需恢复')
+      const mode=b.mode
+      check(['retry','switchModel','skip','reset'].includes(mode),'未知恢复操作')
+      let selectedRoute=null,selectedEffort=''
+      if(mode==='switchModel'||(mode==='reset'&&b.provider&&b.model)){
+        check(b.provider&&b.model,'请选择要切换的模型')
+        const catalog=await native.models()
+        selectedRoute=catalog.find(x=>x.provider===b.provider&&x.model===b.model)
+        check(selectedRoute,'所选模型当前不可用')
+        selectedEffort=str(b.effort||'',256,true)
+        check(!selectedEffort||selectedRoute.efforts.includes(selectedEffort),'所选推理强度不支持该模型')
+      }
+      if(mode==='switchModel'){
+        check(!m.muted,'成员已静音，请先取消静音或选择跳过')
+        if(!m.fresh&&native.selectMemberModel){
+          s.opening=(s.opening||0)+1
+          try{
+            await native.selectMemberModel(r,m,{provider:selectedRoute.provider,model:selectedRoute.model,effort:selectedEffort},()=>check(!closed&&rooms.get(r.id)===s&&r.run===q&&q.status==='paused'&&!s.live.size&&!s.driving&&!m.removed,'群聊状态已变化'))
+          }catch(err){
+            if(/SESSION_DATA_CORRUPT|SessionFormatError|stored log is corrupt|skips its policy attempt sequence/i.test(String(err?.message||''))){
+              throw Error('该成员底层会话日志已损坏，无法直接切换模型，请点击「重置会话并重试」创建新会话。')
+            }
+            throw err
+          }finally{s.opening--}
+        }
+        check(!closed&&rooms.get(r.id)===s&&r.run===q&&q.status==='paused'&&!s.live.size&&!s.driving&&!m.removed,'群聊状态已变化，请刷新后重试')
+        m.provider=selectedRoute.provider;m.model=selectedRoute.model;m.effort=selectedEffort
+        resolveFailureRow(r,entry,'switched',`已切换为 ${selectedRoute.model} 并重试`)
+        q.failures=q.failures.filter(f=>f.memberId!==m.id)
+        q.queue=[m.id,...q.queue.filter(id=>id!==m.id)]
+        q.status='running';q.reason='';s.idleToken=null
+      }else if(mode==='retry'){
+        check(!m.muted,'成员已静音，请先取消静音或选择跳过')
+        resolveFailureRow(r,entry,'retried','已重新尝试')
+        q.failures=q.failures.filter(f=>f.memberId!==m.id)
+        q.queue=[m.id,...q.queue.filter(id=>id!==m.id)]
+        q.status='running';q.reason='';s.idleToken=null
+      }else if(mode==='reset'){
+        check(!m.muted,'成员已静音，请先取消静音或选择跳过')
+        check(!native.busy?.(m.sessionId),'成员私聊正在运行或排队，请稍后再重置')
+        if(m.sessionId&&!m.fresh){
+          m.pastSessions=[...(m.pastSessions||[]),{id:m.sessionId,generation:m.generation,endedAt:Date.now(),name:m.name,model:m.model}]
+        }
+        m.generation++
+        Object.assign(m,{sessionId:makeDmId(r.id,m.id,m.generation),fresh:true,cursor:0,ledger:[],legacyThrough:0})
+        if(selectedRoute){m.provider=selectedRoute.provider;m.model=selectedRoute.model;m.effort=selectedEffort}
+        if(q.epochs)q.epochs[m.id]=m.epoch+':'+m.generation
+        resolveFailureRow(r,entry,'reset',selectedRoute?`已重置会话并切换为 ${selectedRoute.model} 重试`:'已重置会话并重试')
+        q.failures=q.failures.filter(f=>f.memberId!==m.id)
+        q.queue=[m.id,...q.queue.filter(id=>id!==m.id)]
+        q.status='running';q.reason='';s.idleToken=null
+      }else if(mode==='skip'){
+        resolveFailureRow(r,entry,'skipped','已跳过本轮发言')
+        q.failures=q.failures.filter(f=>f.memberId!==m.id)
+        q.queue=q.queue.filter(id=>id!==m.id)
+        q.initial=q.initial.filter(id=>id!==m.id)
+        q.skipped=[...new Set([...(q.skipped||[]),m.id])]
+        if(!q.passed.includes(m.id))q.passed.push(m.id)
+        if(['read','write'].includes(q.access)&&!q.queue.some(id=>q.initial.includes(id))&&!q.failures.some(f=>q.initial.includes(f.memberId))){q.access='chat';q.paths=[]}
+        if(q.failures.length){
+          q.reason=pauseReasonForFailures(r,q)
+        }else{
+          const activeOther=id=>id!==m.id&&!q.blocked?.includes(id)&&!q.skipped?.includes(id)&&r.members.some(x=>x.id===id&&!x.removed&&(!x.muted||q.initial.includes(id)))
+          const hasNextStage=Boolean(q.stages&&q.stages.slice(q.stage+1).some(st=>st.ids.some(activeOther)))
+          const hasMoreRounds=multi(q.mode)&&q.participants.some(id=>activeOther(id)&&!q.passed.includes(id))
+          if(q.queue.some(activeOther)||hasNextStage||hasMoreRounds){
+            q.status='running';q.reason='';s.idleToken=null
+          }else{
+            finish(q,'done',`已跳过 ${m.name}，本轮结束`)
+          }
+        }
+      }
+      r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
+      if(q.status==='running'){
+        if(q.goalRevision&&q.goalRevision===r.goal?.revision&&['blocked','paused'].includes(r.goal.status)){r.goal.status='active';save(s)}
+        schedule(s)
+      }
+      return view(s)
+    }
     if(b.action==='add'&&b.member?.agentPreset)await checkPresets([b.member])
     if(b.action==='member'&&b.patch?.agentPreset)await checkPresets([b.patch])
     if(b.action==='quickImport'&&b.agentPreset)await checkPresets([b])

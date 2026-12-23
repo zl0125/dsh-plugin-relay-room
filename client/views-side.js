@@ -315,13 +315,14 @@
                 f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
                 f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));
         }
-        function Discussion({room:r,live,pending,ctl,act,busy,members,name}){
+        function Discussion({room:r,live,pending,ctl,act,busy,members,name,find}){
           const [selected,waiter]=state(''),[requested,who]=state(''),[label,desc]=state(''),[repeat,again]=state(false);
           const id=members.find(m=>m.id===selected)?.id||members[0]?.id||'';
           const others=members.filter(m=>m.id!==id);
           const target=others.find(m=>m.id===requested)?.id||others[0]?.id||'';
           const choices=members.map(m=>[m.id,m.name]),q=r.run,disabled=busy||r.archived;
             return stack(q?div('slab',title(describe(q)+' · '+states[q.status]),sub(`${roundLabel(q)} · ${q.used} 次发言 · ${channels[q.channel]} · ${levels[q.access]||q.access}`),sub('参与者：'+q.participants.map(name).join('、')),q.reason&&sub(q.reason),q.queue.length>0&&sub('排队：'+q.queue.map(name).join(' → ')),
+            q.failures?.length>0&&stack(...q.failures.map(f=>row(sub(`${name(f.memberId)} · ${f.title}`),grow(),btn('定位处理',()=>find(f.seq),'bare accent')))),
             q.stages&&h(PhaseOrder,{stages:q.stages,order:q.stages.map((_,i)=>i),name,start:q.stage+1,disabled:busy||q.status!=='paused'||!!r.live?.length,onChange:order=>ctl('reorder',{order})}),
             q.stages&&live&&sub('暂停并等待发言结束后，可上移尚未开始的阶段。'),
             ...(r.live||[]).map(x=>btn('中断 '+name(x.id),()=>ctl('interrupt',{id:x.id}),'bare danger',busy,{key:x.id}))):sub('当前没有运行中的讨论'),

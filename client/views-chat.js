@@ -10,6 +10,7 @@
         const describe=q=>q.mode==='auto'?((q.ids||q.participants).length>1?'同时回答':'单人回答'):modes[q.mode]||q.mode;
         const roundLabel=q=>`第 ${q.round||1} 轮${q.roundLimit?' / '+q.roundLimit+' 轮':''}`;
         const states={running:'进行中',paused:'已暂停',stopping:'正在停止',stopped:'已停止',done:'已结束',failed:'出现异常',waiting:'等待中',cancelled:'已取消',triggered:'已触发'};
+        const multiMode=mode=>['discuss','refine','collab'].includes(mode);
         const tabs={memory:'群记忆',goal:'群聊目标',members:'群聊信息',member:'成员详情',add:'添加成员',settings:'群设置',files:'群文件',search:'查找聊天记录',run:'协作详情',versions:'方案记录',tasks:'任务与成果'};
         const goalStates={active:'共享中',paused:'已暂停',ready:'待确认完成',blocked:'等待决定',completed:'已完成',ended:'已结束'};
         const strategies=[['context','仅作长期共享背景'],['discussion','随讨论推进'],['auto','有界自动推进']];
@@ -72,6 +73,68 @@
             manual&&stack(row(...allowed.map(x=>btn(x.handle,()=>select(toggle(targets,x.handle)),targets.includes(x.handle)?'sel':'bare',busy,{key:x.id}))),
               live?sub('指定成员在当前讨论中回应'):choices({once:modes.once,parallel:modes.parallel,sequence:modes.sequence,discuss:modes.discuss,refine:modes.refine,collab:modes.collab},mode,choose),
               row(btn('取消选择',()=>expand(false),'bare'),btn('处理原消息',apply,'accent',busy||!targets.length))));
+        }
+        function FailureCard({message:m,room:r,who,models=[],run,act,busy,confirm,fail}){
+          const f=m.failure;
+          const [panel,setPanel]=state('');
+          const currentKey=f.provider&&f.model?`${f.provider}/${f.model}`:(who?.provider&&who?.model?`${who.provider}/${who.model}`:'');
+          const defaultPick=()=>{
+            if(['quota','auth','rate_limit'].includes(f.kind)){
+              const alt=models.find(x=>keyOf(x)!==currentKey);
+              if(alt)return alt;
+            }
+            return models.find(x=>keyOf(x)===currentKey)||models.find(x=>x.default)||models[0]||null;
+          };
+          const [picked,setPicked]=state(()=>defaultPick());
+          const [effort,setEffort]=state(()=>defaultPick()?.effort||'');
+          const activeFailure=Boolean(run&&run.id===m.runId&&run.status==='paused'&&!r.archived&&who&&!who.removed&&run.failures?.some(x=>x.memberId===f.memberId&&x.seq===m.seq));
+          const hasOthers=Boolean(run&&(run.queue.some(id=>id!==f.memberId)||run.failures?.some(x=>x.memberId!==f.memberId)||(run.stages&&run.stage+1<run.stages.length)||(multiMode(run.mode)&&run.participants.some(id=>id!==f.memberId&&!run.skipped?.includes(id)))));
+          const modelText=[f.model||who?.model,f.provider||who?.provider,f.effort||who?.effort].filter(Boolean).join(' · ');
+          const progressParts=[];
+          if(f.steps>0)progressParts.push(`停止前已执行 ${f.steps} 步`);
+          if(f.lastActivity)progressParts.push(`最后操作：${f.lastActivity}`);
+          if(f.retryInfo)progressParts.push(f.retryInfo);
+          const preferSwitch=['quota','rate_limit','auth','context'].includes(f.kind);
+          const preferReset=f.kind==='corrupt';
+          const openPanel=next=>{
+            if(panel===next){setPanel('');return}
+            const p=defaultPick();
+            setPicked(p);setEffort(p?.effort||'');setPanel(next);
+          };
+          const selected=models.find(x=>picked&&keyOf(x)===keyOf(picked))||defaultPick();
+          const runRecover=async(mode,extra={})=>{
+            const ok=await act('recoverMember',{runId:run.id,memberId:who.id,mode,...extra});
+            if(ok)setPanel('');
+          };
+          const handleReset=async()=>{
+            if(!await confirm(`重置 ${who.name} 的会话并继续讨论？`,'仅重置该成员的底层原生会话，群聊记录、其他成员与已交付文件完全不受影响，旧会话保留在历史会话中。'))return;
+            await runRecover('reset',selected&&panel==='reset'?{provider:selected.provider,model:selected.model,effort:effort||''}:{});
+          };
+          return div('rrFailureCard'+(activeFailure?' active':''),
+            row(h('span',{className:'badge rrFailureBadge'},f.title||'成员发言异常'),
+              modelText&&sub(modelText),
+              f.resolved&&h('span',{className:'badge rrFailureResolved'},f.resolved.label)),
+            h('div',{className:'rrFailureSummary'},f.summary||m.text),
+            progressParts.length>0&&div('rrFailureMeta',progressParts.join(' · ')),
+            f.partial&&div('rrFailureQuote',sub('停止前已输出片段：'),h('div',null,f.partial)),
+            f.raw&&h('details',{className:'rrFailureRaw'},h('summary',null,'查看技术报错详情'+(f.code?`（${f.code}）`:'')),h('pre',null,f.raw)),
+            activeFailure&&div('stack',
+              div('row rrFailureActions',
+                preferReset&&btn('重置会话并重试',()=>openPanel('reset'),'solid',busy),
+                !preferReset&&models.length>0&&btn('切换模型并重试',()=>openPanel('switch'),preferSwitch?'solid':'',busy),
+                !preferReset&&btn('重试',()=>runRecover('retry'),preferSwitch?'':'solid',busy),
+                f.kind==='context'&&btn('重置会话并重试',()=>openPanel('reset'),'bare danger',busy),
+                btn(hasOthers?'跳过并继续其余成员':'跳过并结束本轮',()=>runRecover('skip'),'bare',busy),
+                btn('打开私聊',()=>privateChat(r,who,fail),'bare',busy)),
+              (panel==='switch'||panel==='reset')&&div('rrFailureSwitch stack',
+                sub(panel==='reset'?'将为该成员创建全新底层会话（保留群记录与交付文件），可沿用原模型或改用其他模型：':'选择新模型后将自动切换该成员模型，并立即继续刚才的发言：'),
+                models.length>0&&field('选择模型',select(selected?keyOf(selected):'',models.map(x=>[keyOf(x),`${x.model} · ${x.provider}${keyOf(x)===currentKey?'（当前）':''}`]),k=>{const x=models.find(v=>keyOf(v)===k);if(x){setPicked(x);setEffort(x.efforts?.includes(effort)?effort:'')}},'切换模型')),
+                selected?.efforts?.length>0&&field('推理强度',select(effort,[['','自动'],...selected.efforts.map(x=>[x,x])],setEffort,'推理强度')),
+                row(panel==='reset'
+                  ?btn('确认重置并重试',handleReset,'solid',busy)
+                  :btn('确认切换并重试',()=>selected&&runRecover('switchModel',{provider:selected.provider,model:selected.model,effort:effort||''}),'solid',busy||!selected),
+                  btn('取消',()=>setPanel(''),'bare',busy)))),
+            !activeFailure&&who&&!who.removed&&div('row rrFailureActions',btn('打开私聊查看',()=>privateChat(r,who,fail),'bare',busy)));
         }
         function Chat(props){
           const {ws,room:r,busy,act,fail,confirm,notify,source,clearSource,toggleRail}=props;
@@ -229,15 +292,20 @@
             if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229){e.preventDefault();send()}
           };
           const message=m=>{
-            const mine=m.author==='user',system=m.author==='system',who=by(m.author);
+            const isFailure=m.status==='error'&&Boolean(m.failure);
+            const mine=m.author==='user',system=m.author==='system'&&!isFailure,who=by(isFailure?m.failure.memberId:m.author);
+            const displayName=mine?'你':(who?.name||m.failure?.memberName||m.name);
             const attached=(m.fileIds||[]).map(id=>r.files.find(f=>f.id===id));
             const refs=attached.filter(f=>f?.kind==='reference');
             const autoShare=refs.length>0&&refs.length===attached.length&&refs.every(f=>f.seq===m.seq)&&m.text==='共享文件：'+refs.map(f=>f.name).join('、');
             return h('article',{key:m.seq,'data-seq':m.seq,className:'msg'+(mine?' mine':'')+(flash===m.seq?' flash':'')},
-              who&&(who.removed?avatar(m.name):face(r,who,fail,view)),
-              div('grow',row(pub&&who&&!who.removed?btn(m.name,()=>mention(who),'bare accent',busy,{title:'@'+who.name}):h('strong',null,mine?'你':m.name),who?.removed&&sub('已退出'),sub(time(m.at)+' · #'+m.seq),r.pins.includes(m.seq)&&icon('pin',13)),
+              who?(who.removed?avatar(displayName):face(r,who,fail,view)):(isFailure?avatar(displayName):null),
+              div('grow',row(pub&&who&&!who.removed?btn(displayName,()=>mention(who),'bare accent',busy,{title:'@'+who.name}):h('strong',null,displayName),who?.removed&&sub('已退出'),sub(time(m.at)+' · #'+m.seq),r.pins.includes(m.seq)&&icon('pin',13)),
                 m.replyTo&&btn('回复 #'+m.replyTo,()=>find(m.replyTo),'bare accent'),
-                !autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq}):markdown(m.text)),m.mention&&sub(`定向给 @${m.mention}`),
+                isFailure
+                  ?h(FailureCard,{message:m,room:r,who,models:props.models,run,act,busy:busy||r.archived,confirm,fail})
+                  :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq}):markdown(m.text)),
+                m.mention&&sub(`定向给 @${m.mention}`),
                 refs.length>0&&div('rrResults rrReferences',div('rrDocuments',...refs.map(file=>h(ReferenceCard,{key:file.id,room:r,file})))),
                 ...attached.map((file,i)=>{
                   if(file?.kind==='reference')return null;
@@ -248,14 +316,14 @@
                 m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
                 m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s)))),
                 m.sourceSeq&&btn('关联执行 #'+m.sourceSeq,()=>find(m.sourceSeq),'bare accent'),
-                pub&&m.output&&h(TurnFiles,{key:m.output.inputId,message:m,workspaceId:ws.id,roomId:r.id}),
-                div('row mini',h(CopyAction,{text:m.text,fail}),pub? h(Fragment,null,
-                  btn('引用',()=>{quote(m.seq);box.current?.focus()},'bare',live||r.archived),
-                  btn(r.pins.includes(m.seq)?'取消固定':'固定',()=>act('pin',{seq:m.seq}),'bare',busy||r.archived),
-                  !system&&btn('加入群记忆',()=>{rememberFrom(m.seq);open('memory')},'bare',busy||r.archived),
-                  !system&&btn('交给成员',()=>{quote(m.seq);if(silent)chooseIntent(topic?'respond':'new');expand('members');box.current?.focus()},'bare',live||r.archived||busy),
+                pub&&m.output&&h(TurnFiles,{key:m.output.inputId,message:m,workspaceId:ws.id,roomId:r.id,anchorId:r.anchorId}),
+                div('row mini',h(CopyAction,{text:isFailure?(m.failure.raw||m.text):m.text,fail}),pub? h(Fragment,null,
+                  !isFailure&&btn('引用',()=>{quote(m.seq);box.current?.focus()},'bare',live||r.archived),
+                  !isFailure&&btn(r.pins.includes(m.seq)?'取消固定':'固定',()=>act('pin',{seq:m.seq}),'bare',busy||r.archived),
+                  !system&&!isFailure&&btn('加入群记忆',()=>{rememberFrom(m.seq);open('memory')},'bare',busy||r.archived),
+                  !system&&!isFailure&&btn('交给成员',()=>{quote(m.seq);if(silent)chooseIntent(topic?'respond':'new');expand('members');box.current?.focus()},'bare',live||r.archived||busy),
                   who&&!who.removed&&btn('@'+who.name,()=>{if(live)chooseIntent('respond');mention(who)},'bare',locked||r.archived)):
-                  btn('分享至群聊',async()=>{if(await confirm('公开这条单聊消息？',m.text))act('share',{seq:m.seq},'已发布至群聊')},'bare',busy||r.archived))));
+                  !isFailure&&btn('分享至群聊',async()=>{if(await confirm('公开这条单聊消息？',m.text))act('share',{seq:m.seq},'已发布至群聊')},'bare',busy||r.archived))));
           };
           const suggestions=pub&&text.match(/(?:^|\s)[@＠]([^\s@＠]*)$/u);
           const showSuggestions=suggestions&&!members.some(m=>m.handle.toLowerCase()===suggestions[1].toLowerCase())&&!/^all$/i.test(suggestions[1]);
@@ -310,8 +378,9 @@
                   completed&&ib('close','关闭本轮结束提示',()=>dismiss(run.id))),
                 pub&&['blocked','ready','paused'].includes(r.goal?.status)&&btn(h(Fragment,null,icon('goal'),h('span',{className:'grow cut'},r.goal.objective),h('small',null,goalLabel(r)+' ›')),()=>open('goal'),'settingRow accent'),
                 run&&(live||run.status==='failed')&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],...streams.map(x=>name(x.id)+' · '+(x.activity||'发言中')),run.queue.length?`等待 ${run.queue.map(name).join('、')}`:'',roundLabel(run),run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
+                  live&&run.status==='paused'&&run.failures?.length>0&&btn('处理异常',()=>find(run.failures[0].seq),'bare accent',busy),
                   live&&run.status==='paused'&&!run.goalRun&&run.access!=='project'&&r.topic?.runId===run.id&&btn('开始执行',async()=>{if(await confirm('按当前讨论开始执行？','解除本主题的临时只读或仅聊天限制，允许使用原生工具并互相复查。保留原额度，不覆盖目标与公告。'))ctl('implement',{confirmed:true})},'bare accent',busy||r.live?.length>0),
-                  live&&run.status!=='stopping'&&btn(run.status==='paused'?'继续':'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新发言，之后可继续'}),
+                  live&&run.status!=='stopping'&&btn(run.status==='paused'?(run.failures?.length?'重试继续':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新发言，之后可继续'}),
                   live&&btn('停止',()=>ctl('stop'),'bare danger',busy||run.status==='stopping',{title:'结束本次讨论并请求中断当前回答'})),
                 pub&&r.collecting&&sub('正在接收文字资料 · 群内公开，不召集成员。发送「开始讨论」启动，或「停止」取消。'),
                 r.archived?btn('解除归档',()=>act('settings',{patch:{archived:false}}),'',busy):div('compose',

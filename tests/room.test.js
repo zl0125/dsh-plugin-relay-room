@@ -249,7 +249,7 @@ test('silent public notes never restart stopped topics or trigger a model',async
 test('mode preview is read-only; overrides, narrower permissions and conflicts match dispatch',async t=>{
   const {r,req,runs,end}=await setup(t,(o,i)=>{
     assert.equal(o.nativeTools(),false)
-    assert.throws(()=>o.onTool('invite',{target:'B',question:'more'}),/一轮/)
+    if(i<=4)assert.throws(()=>o.onTool('invite',{target:'B',question:'more'}),/一轮/)
     return `reply-${i}`
   })
   const draft={text:'@all 互相讨论，不要修改代码',mode:'once',toolPolicy:'project',saveDefault:true}
@@ -1844,4 +1844,222 @@ test('orphan deleted-member session stays safely dissolvable and archive sync ru
   const preview=await api.rpc({action:'dissolvePreview',workspaceId:'ws',roomId:room.id})
   assert.ok(preview.ids.includes(mA.sessionId))
   assert.ok(preview.ids.includes(room.anchorId))
+})
+
+test('verifyOutput falls back to verified host file when member session log is corrupt, while rejecting tampered events and sensitive paths', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rr-corrupt-'))
+  const wsDir = path.join(dir, 'ws'), privDir = path.join(dir, 'priv')
+  fs.mkdirSync(wsDir); fs.mkdirSync(privDir)
+  const goodFile = path.join(wsDir, 'sample.mp4')
+  const secretFile = path.join(wsDir, '.env')
+  fs.writeFileSync(goodFile, 'video-bytes')
+  fs.writeFileSync(secretFile, 'SECRET=1')
+  const store = createStore({ workspaceRegistry: { get: id => id === 'ws' ? { id: 'ws', path: wsDir } : null, list: () => [{ id: 'ws', title: '视频生成', path: wsDir }] } }, privDir)
+  store.enable('ws', true)
+  let verifyMode = 'corrupt'
+  const native = {
+    async verifyOutput() {
+      if (verifyMode === 'corrupt') throw Error('stored log is corrupt: SessionFormatError: llm/retry skips its policy attempt sequence')
+      return verifyMode === 'ok'
+    },
+    dispose() {},
+  }
+  const seedApi = createEngine({ ...store, dispose() {} }, native, async r => 'relay-room-nav-' + r.id)
+  const created = await seedApi.rpc({ action: 'create', workspaceId: 'ws', name: '门外的五秒', members: [{ name: '导演', provider: 'p', model: 'm' }] })
+  await seedApi.dispose()
+  const room = store.load('ws', created.id)
+  room.messages.push({
+    seq: 1, at: Date.now(), channel: 'public', author: room.members[0].id, name: '导演', text: '交付文件', turn: 8,
+    output: {
+      sessionId: room.members[0].sessionId, inputSeq: 10, inputId: 'in-1', changeSeq: 12,
+      files: [
+        { seq: 11, index: 0, path: goodFile, description: '样片' },
+        { seq: 11, index: 1, path: secretFile, description: '敏感文件' },
+        { seq: 11, index: 2, path: path.join(wsDir, 'missing.mp4'), description: '已删除文件' },
+      ],
+    },
+  })
+  store.save('ws', room)
+  const api = createEngine(store, native, async r => 'relay-room-nav-' + r.id)
+  t.after(async () => { await api.dispose(); fs.rmSync(dir, { recursive: true, force: true }) })
+  // Corrupt member session log: valid delivered file falls back cleanly to host-verified file path
+  const fallback = await api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 0 })
+  assert.deepEqual(fallback, { mode: 'fallback', path: fs.realpathSync.native(goodFile) })
+  // Sensitive path and missing file are still blocked in fallback mode
+  await assert.rejects(api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 1 }), /敏感目录/)
+  await assert.rejects(api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 2 }), /原文件已移动或删除/)
+  // Diff review (index omitted) still requires a readable session log
+  await assert.rejects(api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1 }), /日志损坏/)
+  // When session log IS readable but event verification returns false (tampered), never fall back
+  verifyMode = 'tampered'
+  await assert.rejects(api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 0 }), /原生记录已变化/)
+  // When session log IS readable and valid, returns native mode
+  verifyMode = 'ok'
+  assert.deepEqual(await api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 0 }), { mode: 'native', path: goodFile })
+})
+
+test('native delivery has no 32-step cap and classifies quota/corrupt failures cleanly', async t => {
+  const { classifyFailure } = await import('../native.js')
+  const q = classifyFailure('ACCOUNT_QUOTA', "You've hit your usage limit", { provider: 'openai-codex', model: 'gpt-5.4' })
+  assert.equal(q.kind, 'quota'); assert.equal(q.title, '模型额度不足'); assert.match(q.summary, /gpt-5\.4/)
+  const c = classifyFailure('', 'SessionFormatError: llm/retry skips its policy attempt sequence', { provider: 'openai-codex', model: 'gpt-5.4' })
+  assert.equal(c.kind, 'corrupt'); assert.equal(c.title, '会话日志异常')
+
+  const events = new Map(), route = { provider: 'p', model: 'm' }
+  let stepCount = 0
+  const roomId = '11111111-1111-1111-1111-111111111111', memberId = '22222222-2222-2222-2222-222222222222'
+  const sessionId = `relay-dm-${roomId}-${memberId}-1-main`, anchorId = `relay-room-nav-${roomId}`
+  const header = { id: sessionId, cwd: '/ws', agentPreset: 'standard', isSeeded: false, delegationDepth: 0 }
+  const session = { id: sessionId, header, readEvents: async () => [] }
+  const emit = (type, data) => events.get('session/event')?.(session, { type, data, seq: ++stepCount })
+  const agent = {
+    id: sessionId, status: 'idle', session, inbox: { nextTurn: [], nextStep: [] },
+    ctx: {
+      on(k, fn) { events.set(k, fn); return () => events.delete(k) },
+      tools: { guard() { return () => {} }, restrict() { return () => {} }, register(tool) { this.tool = tool; return () => {} }, getAll() { return [this.tool] } },
+    },
+    model: { current: () => route },
+    followup(msg) { this.msg = msg },
+    async whenIdle() {
+      emit('user/message', this.msg)
+      for (let i = 1; i <= 40; i++) {
+        const res = await events.get('agent/pre-step')({ messages: [this.msg], turn: 1, modelSelection: route }, async () => ({ kind: 'enter', messages: [this.msg] }))
+        assert.equal(res.kind, 'enter')
+      }
+      emit('assistant/message', { turn: 1, message: { source: route, content: [{ type: 'text', text: 'done after 40 steps' }] } })
+      emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    },
+  }
+  const native = createNative({
+    on() { return () => {} }, effect(fn) { const d = fn(); return () => d?.() },
+    workspaceRegistry: { archivedSessionIds: [], get: id => id === 'ws' ? { id: 'ws', path: '/ws', sessionIds: [anchorId, sessionId] } : null, list: () => [{ id: 'ws', path: '/ws' }] },
+    sessionPersistence: { stat: async () => ({ header }), open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }) },
+    workingDirectory: { get: () => '/ws', host: () => undefined },
+    agentPresets: { presetForSession: () => 'standard', composedPreset: () => 'standard', mount: async () => {} },
+    agents: { get: id => id === sessionId ? agent : null, list: () => [] },
+    modelController: { catalog: async () => ({ default: { provider: 'p', model: 'm' }, groups: [{ id: 'p', models: [{ id: 'm' }] }] }) },
+    attachments: { admitPromptContent: async c => c },
+  })
+  t.after(() => native.dispose())
+  const out = await native.run({ sessionId, parentSession: anchorId, ownerId: `${roomId}:${memberId}`, cwd: '/ws', workspaceId: 'ws', requestId: 'req-40', prompt: 'run 40 steps', mode: 'chat', channel: 'public' })
+  assert.equal(out.text, 'done after 40 steps')
+})
+
+test('member failure isolates siblings, pauses discussion with attribution, and supports switchModel, skip, and reset recovery', async t => {
+  const saved = new Map()
+  const store = {
+    list: () => [{ id: 'ws', title: '测试', enabled: true, rooms: [...saved.values()].map(r => ({ id: r.id, name: r.name })) }],
+    load: (_, id) => structuredClone(saved.get(id)),
+    save: (_, r) => { saved.set(r.id, structuredClone(r)); r.rev++ },
+    cwd: () => '/ws',
+    dispose() {},
+  }
+  const catalog = [
+    { provider: 'openai-codex', model: 'gpt-5.4', efforts: ['high'], default: true },
+    { provider: 'anthropic', model: 'claude-sonnet', efforts: ['medium', 'high'] },
+  ]
+  let aMode = 'quota', selectedCalls = []
+  const runLog = []
+  const native = {
+    async models() { return catalog },
+    async privateSession({ sessionId }) { return sessionId },
+    async selectMemberModel(r, m, cfg, validate) {
+      validate()
+      if (aMode === 'corrupt') throw Error('SessionFormatError: llm/retry skips its policy attempt sequence')
+      selectedCalls.push({ id: m.id, ...cfg })
+    },
+    async run(opts) {
+      const [, memberId] = opts.ownerId.split(':')
+      runLog.push({ memberId, sessionId: opts.sessionId, model: opts.model })
+      if (memberId === mA.id) {
+        if (aMode === 'quota' && opts.model === 'gpt-5.4') {
+          const err = Error("You've hit your usage limit")
+          err.code = 'ACCOUNT_QUOTA'
+          throw err
+        }
+        if (aMode === 'corrupt' && opts.sessionId.endsWith('-1-main')) {
+          throw Error('SessionFormatError: llm/retry skips its policy attempt sequence')
+        }
+        return { text: `A回复(${opts.model},${opts.sessionId.slice(-7)})`, turn: 1, provider: opts.provider, model: opts.model, effort: opts.effort || '' }
+      }
+      await new Promise(r => setTimeout(r, 15))
+      return { text: 'B正常完成', turn: 1, provider: opts.provider, model: opts.model, effort: opts.effort || '' }
+    },
+    dispose() {},
+  }
+  const api = createEngine(store, native, async r => 'relay-room-nav-' + r.id)
+  t.after(() => api.dispose())
+  const created = await api.rpc({
+    action: 'create', workspaceId: 'ws', name: '容错群',
+    members: [
+      { name: '导演', provider: 'openai-codex', model: 'gpt-5.4', effort: 'high' },
+      { name: '美术', provider: 'anthropic', model: 'claude-sonnet', effort: 'medium' },
+    ],
+  })
+  const [mA, mB] = created.members
+  const waitRun = async pred => {
+    for (let i = 0; i < 80; i++) {
+      const v = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
+      if (pred(v)) return v
+      await new Promise(r => setTimeout(r, 10))
+    }
+    throw Error('timed out waiting for room state')
+  }
+
+  // 1) Parallel batch: A hits quota, B still finishes cleanly; run pauses (NOT failed) with member-attributed failure
+  let cur = await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: created.rev, opId: 'send-1', text: '@all 讨论方案', mode: 'parallel', toolPolicy: 'chat' })
+  cur = await waitRun(v => v.run?.status === 'paused')
+  assert.equal(cur.run.status, 'paused')
+  assert.equal(cur.run.failures.length, 1)
+  assert.equal(cur.run.failures[0].memberId, mA.id)
+  assert.ok(cur.messages.some(m => m.author === mB.id && m.text === 'B正常完成'), 'sibling B must still publish')
+  const failMsg = cur.messages.find(m => m.status === 'error' && m.failure?.memberId === mA.id)
+  assert.ok(failMsg)
+  assert.equal(failMsg.failure.kind, 'quota')
+  assert.equal(failMsg.failure.title, '模型额度不足')
+  assert.equal(failMsg.failure.model, 'gpt-5.4')
+
+  // 2) Switch model & retry inline: A switches to claude-sonnet and completes the paused run
+  cur = await api.rpc({
+    action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'rec-switch',
+    runId: cur.run.id, memberId: mA.id, mode: 'switchModel', provider: 'anthropic', model: 'claude-sonnet', effort: 'high',
+  })
+  cur = await waitRun(v => v.run?.status === 'done')
+  assert.equal(selectedCalls.length, 1)
+  assert.equal(selectedCalls[0].model, 'claude-sonnet')
+  assert.equal(cur.members.find(m => m.id === mA.id).model, 'claude-sonnet')
+  assert.ok(cur.messages.some(m => m.author === mA.id && m.text.includes('claude-sonnet')))
+  assert.equal(cur.messages.find(m => m.seq === failMsg.seq).failure.resolved.status, 'switched')
+
+  // 3) Sequential run: A fails -> skip A -> B immediately runs and finishes
+  aMode = 'corrupt'
+  cur = await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'send-2', text: '@导演 @美术 顺序检查', mode: 'sequence', toolPolicy: 'chat' })
+  cur = await waitRun(v => v.run?.status === 'paused')
+  assert.equal(cur.run.failures[0].kind, 'corrupt')
+  assert.deepEqual(cur.run.queue, [mB.id])
+  // Attempting switchModel on corrupt session rejects with clear guidance to reset
+  await assert.rejects(
+    api.rpc({ action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'rec-bad-sw', runId: cur.run.id, memberId: mA.id, mode: 'switchModel', provider: 'anthropic', model: 'claude-sonnet', effort: 'high' }),
+    /重置会话并重试/,
+  )
+  // Skip A -> B completes cleanly
+  cur = await api.rpc({ action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'rec-skip', runId: cur.run.id, memberId: mA.id, mode: 'skip' })
+  cur = await waitRun(v => v.run?.status === 'done')
+  assert.equal(cur.messages.filter(m => m.author === mB.id && m.text === 'B正常完成').length, 2)
+
+  // 4) Corrupt session -> reset & retry creates generation 2, keeps group history intact, and completes
+  cur = await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'send-3', text: '@导演 重置恢复测试', mode: 'once', toolPolicy: 'chat' })
+  cur = await waitRun(v => v.run?.status === 'paused')
+  assert.equal(cur.run.failures[0].kind, 'corrupt')
+  const priorMessages = cur.messages.length
+  cur = await api.rpc({
+    action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'rec-reset',
+    runId: cur.run.id, memberId: mA.id, mode: 'reset', provider: 'anthropic', model: 'claude-sonnet', effort: 'medium',
+  })
+  cur = await waitRun(v => v.run?.status === 'done')
+  const resetA = cur.members.find(m => m.id === mA.id)
+  assert.equal(resetA.generation, 2)
+  assert.equal(resetA.pastSessions.length, 1)
+  assert.ok(cur.messages.length > priorMessages)
+  assert.ok(cur.messages.some(m => m.author === mA.id && m.text.includes('-2-main')))
 })

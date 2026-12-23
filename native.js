@@ -49,6 +49,41 @@ const contextForms=new Map([
 const contextOnly=({source})=>contextKinds.has(source?.kind)||
   (contextForms.has(source?.kind)&&contextForms.get(source.kind)===source.form)
 const textOf = message => message.content.filter(b => b.type === 'text').map(b => b.text).join('')
+export function classifyFailure(code, message, meta = {}) {
+  const raw = String(message || '').trim()
+  const upper = String(code || '').toUpperCase()
+  const text = `${upper} ${raw}`
+  const label = meta.model ? `${meta.model}${meta.provider ? ' · ' + meta.provider : ''}` : ''
+  let kind = 'other', title = '成员发言异常', summary = ''
+  if (/SESSION_DATA_CORRUPT|SessionFormatError|stored log is corrupt|skips its policy attempt sequence|会话日志损坏/i.test(text)) {
+    kind = 'corrupt'; title = '会话日志异常'
+    summary = '该成员的底层原生会话日志异常，暂时无法直接续读。已保存的群记录与交付文件不受影响，可重置该成员会话后重试，或跳过该成员继续讨论。'
+  } else if (/^(?:ACCOUNT_)?QUOTA$|^BILLING$|^INSUFFICIENT_QUOTA$/i.test(upper) || /insufficient_quota|exceeded.*quota|quota.*exceeded|usage limit|hit your.*limit|plan limit|credit balance|out of credits|billing|余额不足|配额|用量已达上限|次数已用完|额度(?:已用完|不足|耗尽|超限)/i.test(raw)) {
+    kind = 'quota'; title = '模型额度不足'
+    summary = `当前模型${label ? `（${label}）` : ''}额度不足或已耗尽，可切换其他模型后重试，或等待额度恢复后再重试。`
+  } else if (upper === 'RATE_LIMIT' || upper === 'HTTP_429' || /\b429\b|rate[ _-]?limit|too many requests|限流|请求过于频繁/i.test(raw)) {
+    kind = 'rate_limit'; title = '触发模型限流'
+    summary = `当前模型${label ? `（${label}）` : ''}触发限流或冷却等待，可稍后点击重试，或切换其他模型继续。`
+  } else if (/^(?:AUTH|MISSING_CREDENTIAL|INVALID_CREDENTIAL|NO_ADAPTER|HTTP_401|HTTP_403)$/i.test(upper) || /\b40[13]\b|unauthorized|invalid[_ ]api[_ ]key|missing credential|登录(?:已过期|失效)|凭据|未配置/i.test(raw)) {
+    kind = 'auth'; title = '模型认证不可用'
+    summary = `当前模型${label ? `（${label}）` : ''}登录态或凭据不可用，请重新登录后重试，或切换其他可用模型。`
+  } else if (upper === 'CONTEXT_WINDOW_EXCEEDED' || /context[ _-]?(?:window|length)|maximum context|token limit|too many tokens|上下文(?:过长|超限)/i.test(raw)) {
+    kind = 'context'; title = '上下文超出上限'
+    summary = `该成员会话上下文已超出当前模型${label ? `（${label}）` : ''}上限，可切换更大上下文的模型，或重置该成员会话后继续。`
+  } else if (upper === 'MAX_TOKENS' || /max-tokens|max_tokens/i.test(text)) {
+    kind = 'network'; title = '单次输出达到上限'
+    summary = `当前模型${label ? `（${label}）` : ''}单次回答达到输出长度上限，可点击重试继续，或切换其他模型。`
+  } else if (/正忙|已被占用|待处理输入/u.test(raw)) {
+    kind = 'busy'; title = '成员私聊正忙'
+    summary = '该成员私聊会话正忙或存在待发送输入，请等待空闲或处理完私聊输入后点击重试。'
+  } else if (/^(?:TIMEOUT|TRANSPORT|STREAM_CLOSED|SERVER|OVERLOADED|HTTP_5\d\d)$/i.test(upper) || /\b50[0234]\b|timeout|timed out|overloaded|stream closed|ECONN|ETIMEDOUT|fetch failed|网络|超时|中断/i.test(raw)) {
+    kind = 'network'; title = '模型响应中断'
+    summary = `模型服务${label ? `（${label}）` : ''}响应超时或暂时中断，可直接点击重试，或切换其他模型继续。`
+  } else {
+    summary = `成员本次发言未能完成${label ? `（${label}）` : ''}，可切换模型、重试或跳过该成员继续讨论。`
+  }
+  return { kind, title, code: upper || '', summary, raw: raw.slice(0, 600), ...meta }
+}
 function withRoster(decision,text){
   const message={id:crypto.randomUUID(),role:'user',source:{kind:'relay-room-roster'},content:[{type:'text',text}]}
   return {...decision,messages:[...decision.messages,message]}
@@ -155,11 +190,11 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     if (!state.started || state.invalid || !valid() || !messages.every(m=>ours(m)||contextOnly(m)) ||
         (state.turn == null ? !messages.some(m => m.id === state.id) : state.turn !== turn) ||
         modelSelection.provider !== route.provider || modelSelection.model !== route.model ||
-        modelSelection.reasoningEffort !== route.reasoningEffort || ++state.steps > 32) {
-      if(state.steps>32)state.stepLimit=true
+        modelSelection.reasoningEffort !== route.reasoningEffort) {
       state.invalid = true
       return { kind: 'reject' }
     }
+    state.steps++
     state.turn = turn
     checkTools()
     const decision = await next()
@@ -191,6 +226,11 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       return
     }
     if (data?.turn !== state.turn) return
+    if (type === 'llm/retry') {
+      state.lastRetry = { code: data.failure?.code, message: data.failure?.message, retry: data.retry, maxRetries: data.maxRetries }
+      options.onActivity?.([`模型重试（${data.retry}/${data.maxRetries}）`])
+      return
+    }
     if (type === 'turn/end') state.reason = data.reason
     if (!state.committed || state.reason) return
     // DSH announces accepted deliverables and the change summary separately.
@@ -222,6 +262,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
           }else files.push(args.file_path)
         }
       }catch{} // Unrecognised payload: do not infer any paths.
+      state.lastActivity = data.name
       state.nativeCalls.set(data.callId,{name:data.name,files})
       options.onActivity?.([...state.nativeCalls.values()].map(x=>x.name))
     }
@@ -761,6 +802,7 @@ export function createNative(ctx) {
     const handle=live?null:await ctx.agents.resume({setup,agentOptions:catalog.default,signal,resumeSessionId:sessionId})
     const agent=live||handle.agent
     let restorePrivateTool,restoreTemplateTool
+    let activeProvider=options.provider||'',activeModel=options.model||'',activeEffort=options.effort||''
     const stop = () => {if(state.started&&!state.reason&&!state.invalid&&state.turn!=null&&ctx.agents.get(sessionId)===agent&&agent.status==='running')agent.cancel({ kind: 'user' }, { keepInbox: true })}
     try {
       preset??=effective(agent.session)
@@ -772,6 +814,9 @@ export function createNative(ctx) {
       restoreTemplateTool=templateTools.get(agent.id)?.suspend?.()
       const route=agent.model.current()
       const {provider,model,reasoningEffort:effort}=route||{}
+      if(provider)activeProvider=provider
+      if(model)activeModel=model
+      if(effort!==undefined)activeEffort=effort||''
       const selection=flatten(catalog).find(m=>m.provider===provider&&m.model===model)
       if(!selection || (effort&&!selection.efforts.includes(effort)))throw Error('请在成员原生会话选择可用模型及推理强度')
       const content=await ctx.attachments.admitPromptContent([
@@ -792,18 +837,39 @@ export function createNative(ctx) {
       } })
       await agent.whenIdle()
       signal.throwIfAborted()
-      // The owned handle closes and flushes only this Session in finally.
-      if(state.stepLimit)throw Error('本次成员发言已达到 32 个原生步骤，请核对实际修改后再继续，不会自动重试')
-      if (state.invalid || !bound(agent) || hasPending(agent)) throw new Error('群聊会话出现外部输入或状态不一致，已停止发布')
-      if (state.reason?.kind !== 'completed') throw new Error(state.reason?.error?.message || `原生会话未完成：${state.reason?.kind ?? '未知'}`)
-      const message = state.final
-      if (!state.committed || !message || message.source.provider !== provider || message.source.model !== model ||
-          message.content.some(b => b.type === 'tool-call') || !textOf(message).trim()) throw new Error('没有可发布的原生最终回答')
       const evidence=Array.from(state.evidence,([key,count])=>`${key} × ${count}`)
       const output=Number.isSafeInteger(state.inputSeq)&&(state.presented.size||state.changeSeq!=null)?{
         inputSeq:state.inputSeq,inputId:state.id,changeSeq:state.changeSeq,files:[...state.presented.values()]
       }:undefined
+      const retryInfo=state.lastRetry?`已自动重试 ${state.lastRetry.retry}/${state.lastRetry.maxRetries} 次`:''
+      const partial=state.partial?state.partial.trim().slice(-240):''
+      const failWith=(code,message)=>{
+        const err=new Error(message)
+        err.detail=classifyFailure(code,message,{provider,model,effort:effort||'',steps:state.steps,lastActivity:state.lastActivity||'',partial,retryInfo,evidence,output})
+        return err
+      }
+      // The owned handle closes and flushes only this Session in finally.
+      if (state.invalid || !bound(agent) || hasPending(agent)) throw failWith('STATE_CONFLICT','群聊会话出现外部输入或状态不一致，已停止发布')
+      if (state.reason?.kind !== 'completed') {
+        const errInfo=state.reason?.error||state.lastRetry
+        const code=state.reason?.kind==='max-tokens'?'MAX_TOKENS':errInfo?.code
+        throw failWith(code,errInfo?.message || `原生会话未完成：${state.reason?.kind ?? '未知'}`)
+      }
+      const message = state.final
+      if (!state.committed || !message || message.source.provider !== provider || message.source.model !== model ||
+          message.content.some(b => b.type === 'tool-call') || !textOf(message).trim()) throw failWith('EMPTY_RESPONSE','没有可发布的原生最终回答')
       return { text: textOf(message), turn: state.turn, usage: state.usage, provider, model, effort,agentPreset:preset,evidence,output }
+    } catch (err) {
+      if (err && !err.detail && !signal.aborted) {
+        const retryInfo=state.lastRetry?`已自动重试 ${state.lastRetry.retry}/${state.lastRetry.maxRetries} 次`:''
+        const partial=state.partial?state.partial.trim().slice(-240):''
+        err.detail = classifyFailure(err.code, err.message, {
+          provider: activeProvider, model: activeModel, effort: activeEffort,
+          steps: state.steps, lastActivity: state.lastActivity || '', partial, retryInfo,
+          evidence: Array.from(state.evidence, ([key, count]) => `${key} × ${count}`),
+        })
+      }
+      throw err
     } finally {
       state.started = false
       state.invalid = true
@@ -818,7 +884,12 @@ export function createNative(ctx) {
     if (closed || active.has(options.sessionId)) throw new Error('原生群聊已关闭或会话正忙')
     const abort = new AbortController()
     const signal = options.signal ? AbortSignal.any([abort.signal, options.signal]) : abort.signal
-    const done = Promise.resolve().then(() => deliver({ ...options, signal }))
+    const done = Promise.resolve().then(() => deliver({ ...options, signal })).catch(err => {
+      if (err && !err.detail && !signal.aborted) {
+        err.detail = classifyFailure(err.code, err.message, { provider: options.provider || '', model: options.model || '', effort: options.effort || '' })
+      }
+      throw err
+    })
     active.set(options.sessionId, { abort, done })
     try { return await done } finally { active.delete(options.sessionId) }
   }
@@ -958,5 +1029,5 @@ export function createNative(ctx) {
       agent.model.select({provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})})
     }finally{await handle?.dispose()}
   }
-  return { models, presets, memberRoute, selectMemberModel, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
+  return { models, presets, classifyFailure, memberRoute, selectMemberModel, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
 }

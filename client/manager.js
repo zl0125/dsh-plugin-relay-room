@@ -135,7 +135,7 @@
               const after=seq.current;
               if(['enable','create','settings','link'].includes(action))await refresh();
               if(after!==seq.current)return;
-              if((action==='create'&&params.members?.some(m=>m.sourceSessionId))||(action==='add'&&params.sourceSessionId))await ctx.sessions.refresh();
+              if((action==='create'&&params.members?.some(m=>m.sourceSessionId))||(action==='add'&&params.sourceSessionId)||(action==='recoverMember'&&params.mode==='reset'))await ctx.sessions.refresh();
               if(after!==seq.current)return;
               if(['create','link'].includes(action)&&value.anchorId)await enter(value);
               if(action==='settings'&&params.patch.archived!==undefined){await ctx.sessions.refresh();if(after!==seq.current)return;if(params.patch.archived)navigate(workspaceId)}
