@@ -586,6 +586,25 @@ test('bounded discussion, reject unconfirmed writes',async t=>{
   await req('settings',{patch:{budget:3}});await req('send',{text:'@all talk',mode:'discuss'})
   assert.equal(await end(),'done');assert.equal(runs.length,3)
 })
+test('member preset is passed to native creation and mount, without changing the default or an existing session',async t=>{
+  const modes=[],attached=['anchor'],ws={path:'/w',sessionIds:attached,attachSession:id=>attached.push(id)}
+  const ctx={agents:{get(){},list:()=>[],async create({sessionId,meta,setup}){
+    modes.push(meta.agentPreset)
+    const agent={session:{id:sessionId,header:meta},inbox:{nextTurn:[],nextStep:[]},model:{select(){}}}
+    await setup({on(){}},agent);return {agent,dispose(){}}
+  }},workspaceRegistry:{get:()=>ws,archivedSessionIds:[]},sessionPersistence:{stat:async()=>null},sessionTitle:{rename(){}},sessionQuery:{getListMetadata:()=>({blank:false})},
+  agentPresets:{defaultId:'standard',list:async()=>[{id:'chat'},{id:'standard'},{id:'relay-room'}],mount:async(_,id)=>modes.push(id),presetForSession:s=>s.header.agentPreset},
+  modelController:{catalog:async()=>({default:{provider:'p',model:'m'},groups:[{id:'p',models:[{id:'m'}]}]})},effect(){},on(){}}
+  const native=createNative(ctx),api=createEngine({save(ws,r){r.rev++},cwd:()=>'/w',dispose(){}},native,async r=>{const anchor='relay-room-nav-'+r.id;attached.push(anchor);return anchor})
+  t.after(()=>api.dispose())
+  const room=await api.rpc({action:'create',workspaceId:'w',name:'群',members:[{name:'A',agentPreset:'chat'}]})
+  const addr={workspaceId:'w',roomId:room.id}
+  const after=await api.rpc({...addr,action:'add',rev:room.rev,member:{name:'B',agentPreset:'standard'},opId:'add'})
+  for(const m of after.members)await api.rpc({...addr,action:'privateSession',id:m.id})
+  assert.deepEqual(modes,['chat','chat','standard','standard']);assert.equal(ctx.agentPresets.defaultId,'standard')
+  const latest=await api.rpc({...addr,action:'get'})
+  await assert.rejects(api.rpc({...addr,action:'member',id:latest.members[0].id,rev:latest.rev,patch:{agentPreset:'standard'},opId:'locked'}),/已绑定/)
+})
 test('native private chat is stable per member and never publishes or invokes a turn',async t=>{
   const opened=[]
   const api=createEngine({save(ws,r){r.rev++},cwd(){return 'workspace'},dispose(){}},{async privateSession(o){opened.push(o)},dispose(){}},async r=>'relay-room-nav-'+r.id)
@@ -847,16 +866,17 @@ test('native adapter reuses an idle avatar, follows native selection and release
         if(turn===4)emit('user/message',{source:{kind:'unknown',form:'notice'}})
       emit('assistant/message',{turn,message:{source:route,content:[{type:'text',text:'public'}]}});emit('turn/end',{turn,reason:{kind:'completed'}})
     }}
-  const hostEvents=new Map(),saved=new Map();let pluginCleanup
+  const hostEvents=new Map(),saved=new Map();let pluginCleanup,selectedPreset='chat'
   const api=createNative({on(k,f){hostEvents.set(k,f);return ()=>hostEvents.delete(k)},effect(fn){pluginCleanup=fn();return ()=>pluginCleanup?.()},
     workspaceRegistry:{archivedSessionIds:[],get:()=>({path:cwd,sessionIds:[parentSession,sessionId]})},agents:{get:()=>agent,list:()=>[agent]},
-    agentPresets:{presetForSession:()=>header.agentPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header}),list:async()=>[sessionId,sessionId.replace('1-side','2-side'),sessionId.replace(memberId,roomId)].map(id=>({header:{...header,id}})),open:async()=>({read:async seq=>({events:[saved.get(seq)]}),close(){}})},
+    agentPresets:{presetForSession:()=>selectedPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header}),list:async()=>[sessionId,sessionId.replace('1-side','2-side'),sessionId.replace(memberId,roomId)].map(id=>({header:{...header,id}})),open:async()=>({read:async seq=>({events:[saved.get(seq)]}),close(){}})},
     modelController:{catalog:async()=>({default:{},groups:[{id:'p',models:[{id:'chosen'}]}]})},attachments:{admitPromptContent:async x=>x}})
   const input={sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'group',requestId:'one'}
   assert.deepEqual(await api.pastSessions({workspaceId:'w',roomId,memberId,cwd,generation:2}),[{id:sessionId,generation:1,status:'available'}])
   let steps=0,acquired=0
   const paths=[],activity=[],previews=[]
   const result=await api.run({...input,onDelta:text=>previews.push(text),acquireTools:()=>++acquired,supplements:after=>steps>1&&!after?[{seq:2,text:'用户补充：检查窄屏'}]:[],onFile:f=>paths.push(f),onActivity:a=>activity.push(a),display:{text:'画猫'},nativeTools:()=>enabled,roster:'A',currentRoster:()=>++steps===1?'A':'A、B'});assert.equal(result.text,'public');assert.equal(result.model,'chosen')
+  assert.equal(result.agentPreset,'chat');assert.equal(header.agentPreset,'standard');selectedPreset='standard'
   assert.deepEqual(previews,['草稿','','pub','public'])
   assert.deepEqual(paths,['ui.js','test.js']);assert.deepEqual(activity.at(-1),[])
   assert.deepEqual(result.evidence,['apply_patch · 已返回 × 1','pwsh · 工具报错 × 1'])
@@ -1252,7 +1272,7 @@ test('ordinary human Session creates one workspace group, posts only its topic a
   native.setLaunchHandler(api.launch);t.after(()=>api.dispose())
   const tool=tools.find(x=>x.name==='relay_room_create');assert.ok(tool)
   const fields=tool.parameters.properties.members.items.properties
-  assert.ok(fields.hint&&fields.effort&&fields.sourceSessionId&&fields.source.enum.includes('current'))
+  assert.ok(fields.hint&&fields.effort&&fields.sourceSessionId&&fields.source.enum.includes('current')&&fields.agentPreset)
   agent.ctx.tools.getAll=()=>tools
   const invoke=(input={})=>tool.execute(input,{agent,name:tool.name,definition:tool,signal:new AbortController().signal})
   let turn=0
@@ -1393,7 +1413,7 @@ test('cross-workspace ordinary session branch import creates native forked membe
         return {agent,async dispose(){}}
       },
     },
-    agentPresets:{defaultId:'standard',async mount(){},presetForSession:s=>s.header.agentPreset},
+    agentPresets:{defaultId:'standard',async list(){return [{id:'standard'},{id:'chat'},{id:'broken',broken:'error'},{id:'relay-room'}]},async mount(){},presetForSession:s=>s.header.agentPreset},
     modelController:{catalog:async()=>({default:{provider:'p',model:'m-default'},groups:[{id:'p',models:[{id:'m-default',reasoning:{efforts:[{id:'low'},{id:'high'}]}},{id:'m-alt',reasoning:{efforts:[{id:'low'},{id:'high'}]}}]}]})},
     workspaceRegistry:{list:()=>[...workspaces.values()],get:id=>workspaces.get(id),archivedSessionIds:['src-archived']},
     sessionPersistence:{stat:async id=>stored.get(id)||null,list:async()=>[...stored.values()]},
@@ -1471,9 +1491,11 @@ test('cross-workspace ordinary session branch import creates native forked membe
   assert.deepEqual(found.items.map(x=>x.id),['src-ordinary']);assert.equal(found.items[0].current,true)
   assert.equal((await call({action:'inspect_session'})).atSeq,4)
   const create={action:'create',name:'混合群',workspaceId:'ws-a',templateId:'review',settings:{defaultPolicy:'chat'},members:[
-    {replace:'设计',source:'current',canDirect:false},
+    {replace:'设计',source:'current',canDirect:false,agentPreset:'chat'},
     {source:'session',sourceSessionId:'src-ordinary',name:'设计',provider:'p',model:'m-default',effort:'low',hint:'复查',muted:true}]}
+  assert.deepEqual((await call({action:'catalog'})).presets.map(p=>p.id),['standard','chat'])
   const proposed=await call(create)
+  assert.deepEqual(proposed.members.map(m=>m.agentPreset),['chat','standard','standard'])
   assert.equal(proposed.startsDiscussion,false);assert.equal(proposed.members[0].boundary.atSeq,4)
   assert.equal(proposed.members[2].name,'设计_2');assert.equal(savedRooms.size,1)
   observedLogs.get('src-ordinary').events.push({seq:6,type:'turn/end',data:{turn:2}},{seq:7,type:'turn/start',data:{turn:3}})
@@ -1481,12 +1503,16 @@ test('cross-workspace ordinary session branch import creates native forked membe
   assert.equal(mixed.workspaceId,'ws-a');assert.equal(mixed.messages.length,0);assert.equal(mixed.settings.defaultPolicy,'chat')
   assert.deepEqual(mixed.members.map(m=>m.hint),['解释历史决策','独立评审','复查'])
   assert.equal(mixed.members[0].canDirect,false);assert.equal(mixed.members[0].effort,'high');assert.equal(mixed.members[2].muted,true)
+  assert.equal(forkedCalls.at(-2).meta.agentPreset,'chat');assert.equal(mixed.members[0].agentPreset,'chat')
   assert.deepEqual(forkedCalls.slice(-2).map(x=>x.at),[4,4]);assert.equal(new Set(mixed.members.map(m=>m.sessionId)).size,3)
   assert.deepEqual(selectedModels.slice(-2).map(x=>x.sel.reasoningEffort),['high','low'])
   await assert.rejects(confirm(proposed),/本人/)
   const target={workspaceId:'ws-a',roomId:mixed.id}
-  await confirm(await call({...target,action:'add',members:[{name:'维护',source:'current',hint:'只审查',canInvite:false}]}))
+  await confirm(await call({...target,action:'add',members:[{name:'维护',source:'current',hint:'只审查',canInvite:false,agentPreset:'chat'}]}))
   const imported=savedRooms.get(mixed.id).members.at(-1)
+  assert.equal(imported.agentPreset,'chat')
+  await assert.rejects(call({...create,members:[{name:'不允许',agentPreset:'relay-room'}]}),/会话模式/)
+  await assert.rejects(api.rpc({...target,action:'add',rev:savedRooms.get(mixed.id).rev,opId:'bad-preset',member:{name:'Bad',agentPreset:'broken'}}),/模式不可用/)
   assert.equal(imported.importedFrom.atSeq,6);assert.equal(imported.hint,'只审查');assert.equal(imported.canInvite,false)
   await confirm(await call({...target,action:'update_member',targets:['维护'],patch:{hint:'更新提示',allowInvites:false}}))
   const updated=await call({...target,action:'room_info'})

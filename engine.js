@@ -426,6 +426,13 @@ function launchRequest(raw,catalog){
 }
 export function createEngine(store,native,ensure){
   const rooms=new Map(),writers=new Set(), jobs=new Set()
+  const presetList=()=>native.presets?.()??[]
+  async function checkPresets(items){
+    const chosen=items.filter(m=>m?.agentPreset)
+    if(!chosen.length)return
+    const available=await presetList()
+    for(const m of chosen)check(available.some(p=>p.id===m.agentPreset),'成员会话模式不可用，请刷新预设列表')
+  }
   let closed=false
   const releasedSet=new Set(store.releasedSessions?.()||[])
   const isReleased=id=>releasedSet.has(id)
@@ -603,6 +610,7 @@ export function createEngine(store,native,ensure){
         }})
       if(!valid())return
       if(result.model)Object.assign(m,{provider:result.provider,model:result.model,effort:result.effort||''})
+      if(result.agentPreset)m.agentPreset=result.agentPreset
       const usage=result.usage||{}
       for(const k of ['inputTokens','outputTokens'])m.usage[k]+=Number(usage[k])||0
       if(q.channel==='public'&&result.evidence?.length)tools.push(...result.evidence)
@@ -1227,7 +1235,7 @@ export function createEngine(store,native,ensure){
       if(typeof native.workspaceSessionIds==='function'){
         for(const w of workspaces)w.sessionIds=native.workspaceSessionIds(w.id)
       }
-      return {workspaces,models:await native.models(),releasedSessions:[...releasedSet]}
+      return {workspaces,models:await native.models(),presets:await presetList(),releasedSessions:[...releasedSet]}
     },
     enable(b,ws){
       check(typeof b.enabled==='boolean','无效开关')
@@ -1247,6 +1255,7 @@ export function createEngine(store,native,ensure){
           prepared.push({...item,provider:item.provider||info?.model?.provider||'',model:item.model||info?.model?.model||'',effort:item.effort??info?.model?.effort??''})
         }else prepared.push(item)
       }
+      if(prepared.some(m=>m.agentPreset))await checkPresets(prepared)
       const r=createRoom(ws,{...b,members:prepared})
       if(b[launchAuth]&&b.settings)settings(r,b.settings)
       b[launchAuth]?.()
@@ -1260,7 +1269,7 @@ export function createEngine(store,native,ensure){
             const m=r.members[index]
             b[launchAuth]?.()
             const forked=await native.forkMemberSession({sourceSessionId,sessionId:m.sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{...m},title:`私聊 · ${m.name} ｜ ${r.name}`,boundary:b[launchAuth]?specs[index].boundary:undefined,validate:b[launchAuth]})
-            m.fresh=false;m.provider=forked.provider;m.model=forked.model;m.effort=forked.effort||''
+            m.fresh=false;m.provider=forked.provider;m.model=forked.model;m.effort=forked.effort||'';m.agentPreset=forked.agentPreset||m.agentPreset||''
             m.importedFrom={sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}
             save(s)
           }
@@ -1437,6 +1446,9 @@ export function createEngine(store,native,ensure){
     if(Object.hasOwn(roomReadActions,b.action))return roomReadActions[b.action](s,r,ws,b)
     check(b.action==='quickImport'||Object.hasOwn(mutateHandlers,b.action),'未知操作，请重载插件或刷新页面后重试')
     const op=str(b.opId,128)
+    if(b.action==='add'&&b.member?.agentPreset)await checkPresets([b.member])
+    if(b.action==='member'&&b.patch?.agentPreset)await checkPresets([b.patch])
+    if(b.action==='quickImport'&&b.agentPreset)await checkPresets([b])
     if(b.action==='quickImport'){
       if(r.ops.includes(op)){
         const found=r.members.find(x=>!x.removed&&x.importedFrom?.opId===op)||r.members.findLast(x=>!x.removed&&x.importedFrom?.sessionId===b.sourceSessionId)
@@ -1450,14 +1462,14 @@ export function createEngine(store,native,ensure){
       const initialName=uniqueMemberName(r,b.name||info?.title||info?.model?.model||'分支成员')
       s.opening=(s.opening||0)+1
       try{
-        const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{name:initialName,provider:b.provider||info?.model?.provider||'',model:b.model||info?.model?.model||'',effort:b.effort??info?.model?.effort??''},title:`私聊 · ${initialName} ｜ ${r.name}`})
+        const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:{name:initialName,agentPreset:b.agentPreset,provider:b.provider||info?.model?.provider||'',model:b.model||info?.model?.model||'',effort:b.effort??info?.model?.effort??''},title:`私聊 · ${initialName} ｜ ${r.name}`})
         check(!closed&&rooms.get(r.id)===s&&!r.archived&&!r.dissolving&&!r.dissolved,'群聊状态已变化，请重试')
         if(r.ops.includes(op)){
           const found=r.members.find(x=>!x.removed&&x.importedFrom?.opId===op)||r.members.findLast(x=>!x.removed&&x.importedFrom?.sessionId===sourceSessionId)
           return {room:view(s),member:found?{id:found.id,name:found.name,provider:found.provider,model:found.model,effort:found.effort||''}:null}
         }
         const finalName=uniqueMemberName(r,initialName)
-        const added=addMember(r,{id,member:{name:finalName,provider:forked.provider,model:forked.model,effort:forked.effort||''},history:'none',shareGoal:true,shareGoalHistory:false,imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||'',opId:op}})
+        const added=addMember(r,{id,member:{name:finalName,agentPreset:forked.agentPreset||b.agentPreset,provider:forked.provider,model:forked.model,effort:forked.effort||''},history:'none',shareGoal:true,shareGoalHistory:false,imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||'',opId:op}})
         r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
         return {room:view(s),member:{id:added.id,name:added.name,provider:added.provider,model:added.model,effort:added.effort||''}}
       }finally{s.opening--}
@@ -1475,7 +1487,7 @@ export function createEngine(store,native,ensure){
       try{
         const forked=await native.forkMemberSession({sourceSessionId,sessionId,parentSession:r.anchorId,workspaceId:ws,cwd:store.cwd(ws),member:draftMember,title:`私聊 · ${str(draftMember.name,32)} ｜ ${r.name}`,boundary:b[launchAuth]?draftMember.boundary:undefined,validate:b[launchAuth]})
         check(!closed&&rooms.get(r.id)===s&&!r.archived&&!r.dissolving&&!r.dissolved&&b.rev===r.rev,'群聊状态已变化，请刷新后重试')
-        addMember(r,{...b,id,member:{...draftMember,provider:forked.provider,model:forked.model,effort:forked.effort||''},imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}})
+        addMember(r,{...b,id,member:{...draftMember,agentPreset:forked.agentPreset||draftMember.agentPreset,provider:forked.provider,model:forked.model,effort:forked.effort||''},imported:{sessionId:sourceSessionId,title:forked.sourceTitle||'',atSeq:forked.atSeq??0,workspaceId:forked.sourceWorkspaceId||'',workspaceTitle:forked.sourceWorkspaceTitle||''}})
         r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
         return view(s)
       }finally{s.opening--}
@@ -1552,7 +1564,7 @@ export function createEngine(store,native,ensure){
   const proposals=new Map()
   const visibleConfig=m=>{
     const live=m.sessionId&&native.memberRoute?.(m.sessionId)
-    return {name:m.name,provider:live?.provider??m.provider,model:live?.model??m.model,effort:live?live.reasoningEffort||'':m.effort||'',hint:m.hint||''}
+    return {name:m.name,agentPreset:live?.agentPreset||m.agentPreset||'',provider:live?.provider??m.provider,model:live?.model??m.model,effort:live?live.reasoningEffort||'':m.effort||'',hint:m.hint||''}
   }
   const memberOptions=['name','provider','model','effort','hint','muted','canInvite','allowInvites','canDirect']
   function checkedRoute(m,catalog){
@@ -1569,7 +1581,7 @@ export function createEngine(store,native,ensure){
     }else if(input.reuseRoomId)specs=lookup(input.reuseRoomId).members.filter(m=>!m.removed).map(visibleConfig)
     const replaced=new Set(),baseCount=specs.length
     for(const item of input.members||[]){
-      check(item&&Object.keys(item).every(k=>[...memberOptions,'source','sourceSessionId','replace'].includes(k)),'成员字段无效')
+      check(item&&Object.keys(item).every(k=>[...memberOptions,'agentPreset','source','sourceSessionId','replace'].includes(k)),'成员字段无效')
       if(!item.replace){specs.push(item);continue}
       const i=specs.findIndex((m,j)=>j<baseCount&&m.name===item.replace)
       check(i>=0&&!replaced.has(i),'找不到可替换的成员或重复指定');replaced.add(i)
@@ -1577,7 +1589,7 @@ export function createEngine(store,native,ensure){
       const branch=patch.sourceSessionId||['current','session'].includes(patch.source)
       specs[i]={...(branch?{name:replace,hint:specs[i].hint}:specs[i]),...(patch.model?{effort:''}:{}),...patch}
     }
-    const sources=new Map(),taken={members:[...(r?.members||[])]},out=[]
+    const sources=new Map(),taken={members:[...(r?.members||[])]},out=[],presets=await presetList()
     for(const [i,spec] of specs.entries()){
       const source=spec.source??(spec.sourceSessionId?'session':'new')
       check(['new','current','session'].includes(source)&&(!spec.sourceSessionId||source==='session'),'成员来源冲突')
@@ -1596,6 +1608,8 @@ export function createEngine(store,native,ensure){
         source,provider:route.provider,model:route.model,effort:spec.effort??(info?.model?.model===route.model&&info.model.provider===route.provider?info.model.effort:'')??'',hint:spec.hint??''}
       for(const key of memberOptions.slice(5))if(spec[key]!==undefined){check(typeof spec[key]==='boolean','成员权限须为开关');m[key]=spec[key]}
       if(info)Object.assign(m,{sourceSessionId:id,sourceTitle:info.title,sourceWorkspaceTitle:info.sourceWorkspaceTitle,boundary:{atSeq:info.atSeq,preset:info.preset,sourceWorkspaceId:info.sourceWorkspaceId}})
+      m.agentPreset=spec.agentPreset||(presets.length?info?.preset||presets.find(x=>x.isDefault)?.id:'')||''
+      if(m.agentPreset)check(presets.some(p=>p.id===m.agentPreset),'请从 catalog.presets 选择可用的会话模式')
       checkedRoute(m,catalog);taken.members.push({handle:m.name});out.push(m)
     }
     return out
@@ -1627,9 +1641,9 @@ export function createEngine(store,native,ensure){
     if(['catalog','sessions','inspect_session','room_info'].includes(action)){
       check(/群|模型|成员|模板|会话|分支|对话|relay room|session|group/iu.test(text),'请明确要求查询群聊、会话、模板或模型')
       if(workspaceId!==origin)check(/跨|其他|其它|别的|工作区|workspace/iu.test(text)||ws.title&&text.includes(ws.title),'请明确授权查询其他工作区')
-      if(action==='catalog')return {workspaceId,workspaces:workspaces.map(({id,title})=>({id,title})),models:catalog,templates:store.templates?.({mode:'list'})??[],rooms:!ws.enabled?[]:ws.rooms.map(({id,name})=>{
+      if(action==='catalog')return {workspaceId,workspaces:workspaces.map(({id,title})=>({id,title})),models:catalog,presets:await presetList(),templates:store.templates?.({mode:'list'})??[],rooms:!ws.enabled?[]:ws.rooms.map(({id,name})=>{
         const r=rooms.get(id)?.r??store.load(workspaceId,id)
-        return {id,name,archived:r.archived,status:r.run?.status,members:r.members.filter(m=>!m.removed).map(m=>{const {name,provider,model,effort}=visibleConfig(m);return {name,provider,model,effort}})}
+        return {id,name,archived:r.archived,status:r.run?.status,members:r.members.filter(m=>!m.removed).map(m=>{const {name,provider,model,effort,agentPreset}=visibleConfig(m);return {name,provider,model,effort,agentPreset}})}
       })}
       if(action==='room_info'){
         const r=lookup(roomId)
@@ -1762,7 +1776,7 @@ export function createEngine(store,native,ensure){
     if(!ws.enabled)await rpc({action:'enable',workspaceId,enabled:true})
     validate()
     const room=await rpc({action:'create',workspaceId,name,members,settings:parsed.settings,opId,[launchAuth]:validate})
-    const result={workspaceId,roomId:room.id,sessionId:room.anchorId,name:room.name,members:room.members.map(({name,provider,model,effort,importedFrom})=>({name,provider,model,effort,branchAt:importedFrom?.atSeq}))}
+    const result={workspaceId,roomId:room.id,sessionId:room.anchorId,name:room.name,members:room.members.map(({name,provider,model,effort,agentPreset,importedFrom})=>({name,provider,model,effort,agentPreset,branchAt:importedFrom?.atSeq}))}
     if(!room.anchorId||room.linkError)return {...result,status:'群已创建，入口绑定失败，未发起讨论',error:room.linkError}
     if(!topic)return {...result,status:'群已创建，未发布主题，未启动讨论'}
     if(room.messages.length||room.run)return {...result,status:'此轮已建群，不重复发送'}

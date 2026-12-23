@@ -37,6 +37,12 @@ function identity(r,m,name) {
   m.name=m.handle=name
 }
 function config(r,m,p) {
+  if(p.agentPreset!==undefined){
+    const preset=str(p.agentPreset,256,true)
+    check(preset!=='relay-room','不能使用内部群聊预设')
+    check(!m.sessionId||m.fresh||preset===m.agentPreset,'已绑定会话不能更改模式')
+    m.agentPreset=preset
+  }
   if(p.name!==undefined) identity(r,m,p.name)
   for(const key of ['provider','model','effort','hint']) if(p[key]!=null) m[key]=str(p[key],key==='hint'?3000:256,true)
   check(Boolean(m.provider)===Boolean(m.model),'提供方和模型须同时选择')

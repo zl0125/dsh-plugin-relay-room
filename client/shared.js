@@ -32,10 +32,38 @@
     const modelLabel=m=>`${m.model} · ${m.provider} · ${m.effort||'默认强度'}`;
     const makeMember = (models,name,source)=>{const model=source||models.find(m=>m.default)||models[0];return {name,provider:model?.provider||'',model:model?.model||'',effort:model?.effort||'',hint:''}};
     const memberName = list=>Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ').find(n=>!list.some(m=>m.name===n))||'AI'+(list.length+1);
-    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||''});
-    function editor(models,m,set,bound=false) {
+    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||'',agentPreset:m.agentPreset||''});
+    const presetCopy=new Map([
+      ['standard',['标准模式','处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。']],
+      ['chat',['聊天模式','接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。']],
+      ['ptc',['PTC 模式','包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。']],
+      ['minimal',['极简模式','Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。']],
+      ['cordis',['创造模式','用对话定制 DSH：让 Agent 编写插件、添加新功能或界面；也能组合工具和提示词，创建自己的模式。']]
+    ]);
+    function presetText(p){
+      const builtIn=presetCopy.get(p.id);
+      return {name:builtIn?.[0]||p.name||'自定义模式',description:builtIn?.[1]||p.description||'暂无描述。'};
+    }
+    function MemberPresetPicker({presets,value,set,branch}){
+      const [open,toggleOpen]=state(false);
+      const def=presets.find(p=>p.isDefault);
+      const selectedId=value||(branch?'':def?.id||'');
+      const options=presets.map(p=>({id:p.id,...presetText(p)}));
+      if(branch)options.unshift({id:'',name:'继承来源会话',description:'沿用原对话的模式，不修改来源会话。'});
+      const current=options.find(p=>p.id===selectedId);
+      const label=current?.name||(value?'原模式不可用，请重新选择':'请选择会话模式');
+      const items=options.map(({id,name,description})=>({id,label:h('span',{style:{display:'flex',flexDirection:'column',gap:2,maxWidth:'min(280px, 72vw)',textAlign:'start'}},
+        h('span',{style:{fontSize:13,lineHeight:'20px',color:'var(--dsw-alias-label-primary)'}},name),
+        h('span',{style:{fontSize:12,lineHeight:'16px',whiteSpace:'normal',overflowWrap:'anywhere',color:'var(--dsw-alias-label-caption)'}},description))}));
+      const anchor=btn([h(IconAgentPresetOutlineRegular,{style:{width:16,height:16}}),h('span',{className:'cut'},label),h(IconChevronDownOutlineRegular,{style:{width:14,height:14}})],()=>toggleOpen(v=>!v),'bare',!presets.length,{'aria-label':'会话模式：'+label,'aria-haspopup':'menu','aria-expanded':open});
+      return div('field','会话模式',h(Menu,{anchor,items,open,selectedId,align:'start',portal:true,onClose:()=>toggleOpen(false),onSelect:id=>{toggleOpen(false);set(id)}}),
+        !presets.length&&sub('未获取到 DSH 预设目录，请重载 Relay Room 后重新打开群管理。'));
+    }
+    const presetField=(presets,value,set,branch)=>h(MemberPresetPicker,{presets,value,set,branch});
+    function editor(models,m,set,bound=false,presets=[],branch=false) {
       const selected=models.find(x=>keyOf(x)===keyOf(m));
       return stack(field('成员名',input(m.name,name=>set({...m,name}),'例如 A')),
+        bound?sub('会话模式：'+(m.agentPreset?presetText(presets.find(x=>x.id===m.agentPreset)||{id:m.agentPreset,name:'原会话模式'}).name:'沿用原会话')+' · 已绑定'):presetField(presets,m.agentPreset,agentPreset=>set({...m,agentPreset}),branch),
         !bound&&field('初始模型',select(keyOf(m),[...(!selected?[[keyOf(m),m.model?`${m.model}（当前不可用）`:'请选择模型']]:[]),...models.map(x=>[keyOf(x),`${x.model} · ${x.provider}`])],key=>{const x=models.find(v=>keyOf(v)===key);if(x)set({...m,model:x.model,provider:x.provider,effort:''})},'模型')),
         !bound&&selected?.efforts?.length>0&&field('推理强度',select(m.effort,[['','自动'],...selected.efforts.map(x=>[x,x])],effort=>set({...m,effort}),'推理强度')),
         h('details',null,h('summary',null,'补充提示（可选）'),area(m.hint,hint=>set({...m,hint}),'例如：多用实际案例说明')));

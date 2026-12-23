@@ -141,6 +141,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   keep(scoped.tools.register(tool))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
+    if (!entries.length&&ctx.agentPresets.presetForSession(agent.session)==='chat')return
     if (!entries.includes(tool)&&!entries.some(t=>t.name==='run_code')) throw new Error('当前预设不支持群聊工具')
   }
   const ours = msg => msg.source?.kind === PRESET && msg.source.ownerId === state.ownerId &&
@@ -290,6 +291,14 @@ export function createNative(ctx) {
   async function models() {
     return flatten(await ctx.modelController.catalog())
   }
+  async function presets(){
+    const rows=await ctx.agentPresets.list?.()??(await ctx.agentPresets.remoteExportList?.())?.presets??[]
+    return rows.filter(p=>p.id!==PRESET&&!p.broken).map(({id,name,description})=>({id,name:name||id,description:description||'',isDefault:id===ctx.agentPresets.defaultId}))
+  }
+  async function verifyPreset(id){
+    if(!id||id===PRESET||ctx.agentPresets.list&&!(await presets()).some(p=>p.id===id))throw Error('成员会话模式不可用，请重新选择 DSH 预设')
+    return id
+  }
 
   // Both avatar navigation and group delivery resolve through this same binding.
   const opening = new Map()
@@ -331,6 +340,7 @@ export function createNative(ctx) {
     const string={type:'string'},bool={type:'boolean'},integer={type:'integer'}
     const fields={name:string,provider:string,model:string,effort:string,hint:{type:'string',maxLength:3000},muted:bool,canInvite:bool,allowInvites:bool,canDirect:bool}
     const memberSpec={type:'object',additionalProperties:false,properties:{...fields,
+      agentPreset:{type:'string',description:'成员的 DSH 原生会话模式 ID，查 catalog.presets；省略则新成员用默认，分支继承来源。'},
       source:{type:'string',enum:['new','current','session'],description:'current 为本对话的原生分支；session 需 sourceSessionId；分支默认继承模型。'},sourceSessionId:string,
       replace:{type:'string',description:'替换模板或复用群中的同名位置；未指定时追加。'}}}
     const settingsSpec={type:'object',additionalProperties:false,properties:{name:string,description:string,notice:string,subject:string,rounds:integer,budget:integer,background:bool,hidePrivateSessions:bool,privateLookup:bool,liveUpdates:bool,historyIndex:bool,adaptive:bool,syncTokens:integer,recent:integer,reserve:integer,syncMode:string,auto:string,sticky:string,pinned:bool,muted:bool,defaultPolicy:string,routerModel:string,routerEffort:string}}
@@ -379,7 +389,7 @@ export function createNative(ctx) {
       })
       const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
         shouldGuide:cur=>Boolean(launchHandler)&&/(?:建|创建|建立|开启|开|组|拉|邀请).{0,32}群|群聊.{0,24}(?:邀请|拉|讨论)|^确认群聊操作 /u.test(cur.text),
-        buildHint:()=>`Relay Room 操作提示（非用户授权）：${toolRouteHint(agent,tool)}。先 catalog。把你自己拉入群用 source:current，其他分支用 sessions 查 ID，成员可写 hint、effort。create 不填 topic 仅建群。展示完整计划，确认短语用 confirm。不可改用 HTTP 或桌面。`,
+        buildHint:()=>`Relay Room 操作提示（非用户授权）：${toolRouteHint(agent,tool)}。先 catalog。把你自己拉入群用 source:current，其他分支用 sessions 查 ID，成员可写 hint、effort、agentPreset（从 presets 选会话模式）。create 不填 topic 仅建群。展示完整计划，确认短语用 confirm。不可改用 HTTP 或桌面。`,
       })
       return ()=>{programs.clear();dispatch();unbindGuide();off()}
     },'relay-room: ordinary Session group launcher')
@@ -537,8 +547,7 @@ export function createNative(ctx) {
         if(ws.sessionIds.includes(sessionId))return sessionId
         if(ctx.agents.get(sessionId))throw Error('请先关闭旧版私聊再重试')
       }
-      const preset = ctx.agentPresets.defaultId
-      if (!preset || preset === PRESET) throw Error('请在 DSH 选择普通会话默认预设')
+      const preset = await verifyPreset(header?.agentPreset||member.agentPreset||ctx.agentPresets.defaultId)
       const catalog = await models()
       const route = catalog.find(x => member.model ? x.provider === member.provider && x.model === member.model : x.default)
       if (!route) throw Error('成员模型不可用，请先修改群成员设置')
@@ -558,6 +567,7 @@ export function createNative(ctx) {
       try {
         const {agent}=handle
         if(!memberHeader(sessionId,agent.session.header,parentSession))throw Error('成员会话类型与预期不符')
+        if(!header&&ctx.agentPresets.presetForSession&&ctx.agentPresets.presetForSession(agent.session)!==preset)throw Error('新会话未使用指定模式，请检查 DSH 预设')
         if(ctx.sessionQuery.getListMetadata(agent.session).blank){
           agent.followup({id:crypto.randomUUID(),role:'user',content:[{type:'text',text:'Relay Room navigation'}],source:{kind:'relay-room-navigation'}})
           await agent.whenIdle()
@@ -675,10 +685,12 @@ export function createNative(ctx) {
         if(effort&&route.efforts.includes(effort))selection.reasoningEffort=effort
         if(!observed.data?.fork)throw Error('当前 DSH 版本不支持原生会话分支')
         validate?.()
-        child=await observed.data.fork(sessionId,{at:info.atSeq,meta:{cwd,agentPreset:info.preset}})
+        const preset=await verifyPreset(member.agentPreset||info.preset)
+        validate?.()
+        child=await observed.data.fork(sessionId,{at:info.atSeq,meta:{cwd,agentPreset:preset}})
         const setup=async(scope,agent)=>{
           if(hasPending(agent))throw Error('分支会话存在待发送消息')
-          await ctx.agentPresets.mount(scope,info.preset)
+          await ctx.agentPresets.mount(scope,preset)
           scope.on('agent/pre-step',async()=>({kind:'enter',messages:[]}))
           scope.on('session/event',(session,event)=>{if(session===agent.session&&event.type==='step/start')agent.cancel({kind:'user'})})
         }
@@ -686,13 +698,14 @@ export function createNative(ctx) {
         try{
           const {agent}=handle
           if(!memberHeader(sessionId,agent.session.header,parentSession))throw Error('分支成员会话类型与预期不符')
+          if(ctx.agentPresets.presetForSession&&ctx.agentPresets.presetForSession(agent.session)!==preset)throw Error('分支模式已锁定，请继承来源模式')
           agent.model.select(selection)
           ctx.sessionTitle.rename(agent.session,title)
           await ws.attachSession(sessionId)
         }finally{await handle.dispose()}
         return {
           sessionId,
-          provider:selection.provider,
+          agentPreset:preset,provider:selection.provider,
           model:selection.model,
           effort:selection.reasoningEffort||'',
           atSeq:info.atSeq,
@@ -718,8 +731,8 @@ export function createNative(ctx) {
     if (!available() || !workspace.sessionIds.includes(sessionId)) throw new Error('会话已归档或工作区已关闭')
     const stored = await ctx.sessionPersistence.stat(sessionId, { signal })
     const [roomId,memberId]=ownerId.split(':')
-    const preset=stored?.header.agentPreset
-    if (!preset || preset===PRESET || parentSession!=='relay-room-nav-'+roomId || !sessionId.startsWith(`relay-dm-${roomId}-${memberId}-`) ||
+    let preset
+    if (!stored?.header || parentSession!=='relay-room-nav-'+roomId || !sessionId.startsWith(`relay-dm-${roomId}-${memberId}-`) ||
         stored.header.cwd!==cwd || !memberHeader(sessionId,stored.header,parentSession)) {
       throw new Error('不允许接管其他会话，或群成员的原生会话已失效')
     }
@@ -732,9 +745,15 @@ export function createNative(ctx) {
     const bound = agent => available() && agent.session.header.cwd === cwd &&
       ctx.workingDirectory.get(agent.session) === cwd && !ctx.workingDirectory.host(agent.session) &&
       agent.session.id===sessionId && memberHeader(sessionId,agent.session.header,parentSession) &&
-      ctx.agentPresets.presetForSession(agent.session) === preset && ctx.agents.get(sessionId)===agent
+      ctx.agentPresets.presetForSession(agent.session) === preset && sessionPreset(agent)===preset && ctx.agents.get(sessionId)===agent
+    function effective(session){
+      const id=ctx.agentPresets.presetForSession(session)??session.header.agentPreset
+      if(!id||id===PRESET)throw Error('成员会话当前模式不可用，请在私聊中检查预设')
+      return id
+    }
     async function setup(scope, agent) {
       if (hasPending(agent)) throw new Error('原生会话有待处理输入，已暂停')
+      preset=effective(agent.session)
       await ctx.agentPresets.mount(scope, preset)
     }
     signal.throwIfAborted()
@@ -744,9 +763,11 @@ export function createNative(ctx) {
     let restorePrivateTool,restoreTemplateTool
     const stop = () => {if(state.started&&!state.reason&&!state.invalid&&state.turn!=null&&ctx.agents.get(sessionId)===agent&&agent.status==='running')agent.cancel({ kind: 'user' }, { keepInbox: true })}
     try {
+      preset??=effective(agent.session)
       await checkHistory(agent.session,ownerId,requestId)
       signal.throwIfAborted()
-      if (!bound(agent) || agent.status !== 'idle' || hasPending(agent) || state.invalid) throw new Error('原生会话已被占用')
+      if(agent.status!=='idle'||hasPending(agent))throw Error('原生会话已被占用：请等待私聊回答或待处理输入结束后重试')
+      if(!bound(agent)||state.invalid)throw Error('成员会话绑定或模式已变化，请等待切换完成后重试')
       restorePrivateTool=privateTools.get(agent.id)?.suspend?.()
       restoreTemplateTool=templateTools.get(agent.id)?.suspend?.()
       const route=agent.model.current()
@@ -782,7 +803,7 @@ export function createNative(ctx) {
       const output=Number.isSafeInteger(state.inputSeq)&&(state.presented.size||state.changeSeq!=null)?{
         inputSeq:state.inputSeq,inputId:state.id,changeSeq:state.changeSeq,files:[...state.presented.values()]
       }:undefined
-      return { text: textOf(message), turn: state.turn, usage: state.usage, provider, model, effort,evidence,output }
+      return { text: textOf(message), turn: state.turn, usage: state.usage, provider, model, effort,agentPreset:preset,evidence,output }
     } finally {
       state.started = false
       state.invalid = true
@@ -918,7 +939,10 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id)
     return agent?.status==='running'&&!hasPending(agent)?agent.whenIdle():null
   }
-  const memberRoute=id=>ctx.agents.get(id)?.model?.current?.()
+  const memberRoute=id=>{
+    const agent=ctx.agents.get(id),route=agent?.model?.current?.()
+    return route?{...route,agentPreset:sessionPreset(agent)}:undefined
+  }
   async function selectMemberModel(r,m,config,validate){
     const id=m.sessionId,ws=ctx.workspaceRegistry.get(r.workspaceId)
     if(!ws?.sessionIds.includes(id)||busy(id))throw Error('成员会话不可用或正忙')
@@ -934,5 +958,5 @@ export function createNative(ctx) {
       agent.model.select({provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})})
     }finally{await handle?.dispose()}
   }
-  return { models, memberRoute, selectMemberModel, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
+  return { models, presets, memberRoute, selectMemberModel, classify:(...args)=>classify(ctx,...args), run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
 }

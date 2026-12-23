@@ -1,4 +1,5 @@
-        function ImportToRoom({workspaces,sourceWsId,source,sourceSessionId,fail,notify,navigate,onDone}){
+        function ImportToRoom({workspaces,sourceWsId,source,sourceSessionId,fail,notify,navigate,onDone,presets=[]}){
+          const [agentPreset,setPreset]=state('');
           const [query,setQuery]=state(''),[picked,setPicked]=state(null),[nick,setNick]=state(()=>cleanNick([],source?.title||source?.model?.model||'')),[submitting,setSubmitting]=state(false);
           const edited=ref(false);
           effect(()=>{
@@ -21,7 +22,7 @@
             if(!picked||submitting)return;
             setSubmitting(true);fail('');notify('');
             try{
-              const res=await quickImportBranch(picked.ws.id,picked.room,sourceSessionId,nick);
+              const res=await quickImportBranch(picked.ws.id,picked.room,sourceSessionId,nick,agentPreset);
               await onDone(picked.ws.id,res);
             }catch(e){fail(e?.message||'导入分支失败')}
             finally{setSubmitting(false)}
@@ -34,6 +35,7 @@
               sub([source?.workspaceTitle,source?.model?.model].filter(Boolean).join(' · ')||'当前会话分支'),
               sub('使用 DSH 原生分支复制截至最近已完成轮次的上下文，原对话不受影响，也不会自动公开给其他群成员。')),
             field('导入后的成员昵称（可改）',input(nick,v=>{edited.current=true;setNick(v)},'留空则自动生成',{maxLength:32})),
+            presetField(presets,agentPreset,setPreset,true),
             div('slab',
               row(title(`选择目标群聊 · 共 ${rows.length} 个`),grow()),
               input(query,setQuery,'搜索群聊名称或工作区',{type:'search',className:'memberSearch'}),
@@ -280,7 +282,7 @@
                     btn(loading===k+':tpl'?'读取中…':'存为模板',()=>cloneRoom(item,true),'bare',busy||Boolean(loading)));
                 }))));
         }
-        function Create({ws,source,models,busy,act,navigate,preset,fail,notify}){
+        function Create({ws,source,models,busy,act,navigate,preset,fail,notify,presets}){
           const branchId=source?.importBranch||'';
           const [name,setName]=state(()=>preset?.name||(branchId&&source?.title?`${source.title.slice(0,24)} · 讨论`:''));
           const [members,set]=state(()=>preset?.members?.length?preset.members:branchId?[{...makeMember(models,cleanNick([],source?.title||source?.model?.model),source?.model),sourceSessionId:branchId,sourceTitle:source?.title||'',sourceWorkspaceTitle:source?.workspaceTitle||''}]:[makeMember(models,'A',source?.model)]);
@@ -311,7 +313,7 @@
             members.map((m,i)=>h('div',{key:i,className:'slab'},
               row(avatar(m.name),title(`成员 ${i+1}`),m.sourceSessionId&&sub('导入分支'),grow(),members.length>1&&ib('close','删除此成员',()=>set(members.filter((_,j)=>i!==j)))),
               m.sourceSessionId&&div('hint',`分支来源：${m.sourceTitle||m.sourceSessionId}${m.sourceWorkspaceTitle?' · '+m.sourceWorkspaceTitle:''}（不修改原对话，仅作该成员私聊记忆）`),
-              editor(models,m,v=>set(members.map((x,j)=>i===j?{...x,...v}:x))))),
+              editor(models,m,v=>set(members.map((x,j)=>i===j?{...x,...v}:x)),false,presets,!!m.sourceSessionId))),
             row(btn('＋ 添加成员',()=>set([...members,makeMember(models,memberName(members))])),
               btn(picking?'收起对话列表':'＋ 导入对话分支',()=>setPicking(x=>!x),'soft')),
             picking&&h(BranchPicker,{workspaceId:ws.id,models,onPick:addBranch,onCancel:()=>setPicking(false)}),

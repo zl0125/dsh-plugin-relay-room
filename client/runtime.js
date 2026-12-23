@@ -377,9 +377,9 @@
           const targetWsId=wsItems.find(x=>x.sessionIds?.includes(sessionId))?.workspaceId||menuStore.getSnapshot().workspaces[0]?.id||wsItems[0]?.workspaceId;
           await go({workspaceId:targetWsId,sessionId,importToRoom:sessionId});
         }
-        async function quickImportBranch(workspaceId,room,sourceSessionId,customName=''){
+        async function quickImportBranch(workspaceId,room,sourceSessionId,customName='',agentPreset=''){
           try{
-            const res=await rpc({action:'quickImport',workspaceId,roomId:room.id,sourceSessionId,...(customName.trim()?{name:customName.trim()}:{}),opId:newKey()});
+            const res=await rpc({action:'quickImport',workspaceId,roomId:room.id,sourceSessionId,agentPreset,...(customName.trim()?{name:customName.trim()}:{}),opId:newKey()});
             await Promise.allSettled([ctx.sessions.refresh(),refreshCatalog(true)]);
             const name=res?.member?.name||'分支成员';
             ctx.contextMenus.notify(`已将对话分支作为成员「${name}」导入「${room.name}」`,true,{

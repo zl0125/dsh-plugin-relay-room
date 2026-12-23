@@ -8,7 +8,7 @@
             const keys=ids.split('|');let signature;
             const sync=()=>{
               const all=projections(),next=JSON.stringify(keys.map(id=>{
-                const x=selection(all,id);return x&&[x.provider,x.model,x.reasoningEffort];
+                const x=selection(all,id);return [all[id]?.values?.agentPreset,x?.provider,x?.model,x?.reasoningEffort];
               }));
               if(next!==signature){signature=next;redraw(n=>n+1)}
             };
@@ -21,7 +21,9 @@
           const all=projections();
           return {...room,members:room.members.map(m=>{
             const x=!m.removed&&!m.fresh&&selection(all,m.sessionId);
-            return x?.provider&&x.model?{...m,provider:x.provider,model:x.model,effort:x.reasoningEffort||''}:m;
+            const preset=!m.removed&&!m.fresh&&all[m.sessionId]?.values?.agentPreset;
+            const current=typeof preset==='string'&&preset?{...m,agentPreset:preset}:m;
+            return x?.provider&&x.model?{...current,provider:x.provider,model:x.model,effort:x.reasoningEffort||''}:current;
           })};
         }
         function Manager({sessionId,central=false}){
@@ -251,7 +253,7 @@
             if(active(room)){fail('请先停止群内讨论，再解散群聊');return}
             void dissolve();
           },[intent,room,busy,central,workspaceId,roomId]);
-          const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};
+          const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,presets:catalog?.presets||[],navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};
           const choose=id=>{if(id!==workspaceId)setSource(null);navigate(id)};
           const visibleWs=all.filter(w=>(!ws||ws.id===w.id)&&[w.title,w.path,...w.rooms.map(r=>r.name)].join(' ').toLowerCase().includes(query.toLowerCase()));
           const ordered=w=>w.rooms.filter(r=>!r.archived).sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned));
@@ -266,7 +268,7 @@
             !visibleWs.length&&sub(query?'没有匹配的工作区':catalog?'请在 DSH 侧栏添加工作区。':'读取中…'));
           const toggleRail=()=>showRail(x=>!x);
           const intro=()=>!catalog?title('正在连接工作区…')
-            :importingRoom?h(ImportToRoom,{key:importingRoom,workspaces:all,sourceWsId:workspaceId,source,sourceSessionId:importingRoom,fail,notify,navigate,onDone:async(wsId,res)=>{await refresh();navigate(wsId,res?.room?.id);if(res?.room?.anchorId)await enter(res.room).catch(()=>{})}})
+            :importingRoom?h(ImportToRoom,{key:importingRoom,presets:common.presets,workspaces:all,sourceWsId:workspaceId,source,sourceSessionId:importingRoom,fail,notify,navigate,onDone:async(wsId,res)=>{await refresh();navigate(wsId,res?.room?.id);if(res?.room?.anchorId)await enter(res.room).catch(()=>{})}})
             :!ws?stack(title('选择工作区'),sub('从侧栏选择一个已登记的 DSH 工作区。'),...all.map(w=>btn(w.title||w.path,()=>choose(w.id),'nav',false,{key:w.id})))
             :templating&&ws.enabled?h(QuickTemplates,{ws,workspaces:all,models,busy,fail,notify,confirm,navigate,onApply:p=>navigate(ws.id,null,true,'',false,p)})
             :creating&&ws.enabled?h(Create,{...common,preset,key:ws.id+':'+(common.source?.importBranch||'')+':'+(preset?.key||'')})

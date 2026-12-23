@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     'use strict';
     const React = require('react');
-    const { MarkdownText,FileTypeIcon,StateDot } = require('@deepseek-ai/dsh-client-ui-primitives/client');
+    const { MarkdownText,FileTypeIcon,StateDot,Menu,IconAgentPresetOutlineRegular,IconChevronDownOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const { createElement: h, useState: state, useRef: ref, useEffect: effect, Fragment } = React;
     const panel = 'dsh-plugin-relay-room';
     const css = `
@@ -117,10 +117,38 @@ window.__ModuleLoader__.load({
     const modelLabel=m=>`${m.model} · ${m.provider} · ${m.effort||'默认强度'}`;
     const makeMember = (models,name,source)=>{const model=source||models.find(m=>m.default)||models[0];return {name,provider:model?.provider||'',model:model?.model||'',effort:model?.effort||'',hint:''}};
     const memberName = list=>Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ').find(n=>!list.some(m=>m.name===n))||'AI'+(list.length+1);
-    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||''});
-    function editor(models,m,set,bound=false) {
+    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||'',agentPreset:m.agentPreset||''});
+    const presetCopy=new Map([
+      ['standard',['标准模式','处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。']],
+      ['chat',['聊天模式','接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。']],
+      ['ptc',['PTC 模式','包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。']],
+      ['minimal',['极简模式','Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。']],
+      ['cordis',['创造模式','用对话定制 DSH：让 Agent 编写插件、添加新功能或界面；也能组合工具和提示词，创建自己的模式。']]
+    ]);
+    function presetText(p){
+      const builtIn=presetCopy.get(p.id);
+      return {name:builtIn?.[0]||p.name||'自定义模式',description:builtIn?.[1]||p.description||'暂无描述。'};
+    }
+    function MemberPresetPicker({presets,value,set,branch}){
+      const [open,toggleOpen]=state(false);
+      const def=presets.find(p=>p.isDefault);
+      const selectedId=value||(branch?'':def?.id||'');
+      const options=presets.map(p=>({id:p.id,...presetText(p)}));
+      if(branch)options.unshift({id:'',name:'继承来源会话',description:'沿用原对话的模式，不修改来源会话。'});
+      const current=options.find(p=>p.id===selectedId);
+      const label=current?.name||(value?'原模式不可用，请重新选择':'请选择会话模式');
+      const items=options.map(({id,name,description})=>({id,label:h('span',{style:{display:'flex',flexDirection:'column',gap:2,maxWidth:'min(280px, 72vw)',textAlign:'start'}},
+        h('span',{style:{fontSize:13,lineHeight:'20px',color:'var(--dsw-alias-label-primary)'}},name),
+        h('span',{style:{fontSize:12,lineHeight:'16px',whiteSpace:'normal',overflowWrap:'anywhere',color:'var(--dsw-alias-label-caption)'}},description))}));
+      const anchor=btn([h(IconAgentPresetOutlineRegular,{style:{width:16,height:16}}),h('span',{className:'cut'},label),h(IconChevronDownOutlineRegular,{style:{width:14,height:14}})],()=>toggleOpen(v=>!v),'bare',!presets.length,{'aria-label':'会话模式：'+label,'aria-haspopup':'menu','aria-expanded':open});
+      return div('field','会话模式',h(Menu,{anchor,items,open,selectedId,align:'start',portal:true,onClose:()=>toggleOpen(false),onSelect:id=>{toggleOpen(false);set(id)}}),
+        !presets.length&&sub('未获取到 DSH 预设目录，请重载 Relay Room 后重新打开群管理。'));
+    }
+    const presetField=(presets,value,set,branch)=>h(MemberPresetPicker,{presets,value,set,branch});
+    function editor(models,m,set,bound=false,presets=[],branch=false) {
       const selected=models.find(x=>keyOf(x)===keyOf(m));
       return stack(field('成员名',input(m.name,name=>set({...m,name}),'例如 A')),
+        bound?sub('会话模式：'+(m.agentPreset?presetText(presets.find(x=>x.id===m.agentPreset)||{id:m.agentPreset,name:'原会话模式'}).name:'沿用原会话')+' · 已绑定'):presetField(presets,m.agentPreset,agentPreset=>set({...m,agentPreset}),branch),
         !bound&&field('初始模型',select(keyOf(m),[...(!selected?[[keyOf(m),m.model?`${m.model}（当前不可用）`:'请选择模型']]:[]),...models.map(x=>[keyOf(x),`${x.model} · ${x.provider}`])],key=>{const x=models.find(v=>keyOf(v)===key);if(x)set({...m,model:x.model,provider:x.provider,effort:''})},'模型')),
         !bound&&selected?.efforts?.length>0&&field('推理强度',select(m.effort,[['','自动'],...selected.efforts.map(x=>[x,x])],effort=>set({...m,effort}),'推理强度')),
         h('details',null,h('summary',null,'补充提示（可选）'),area(m.hint,hint=>set({...m,hint}),'例如：多用实际案例说明')));
@@ -525,9 +553,9 @@ window.__ModuleLoader__.load({
           const targetWsId=wsItems.find(x=>x.sessionIds?.includes(sessionId))?.workspaceId||menuStore.getSnapshot().workspaces[0]?.id||wsItems[0]?.workspaceId;
           await go({workspaceId:targetWsId,sessionId,importToRoom:sessionId});
         }
-        async function quickImportBranch(workspaceId,room,sourceSessionId,customName=''){
+        async function quickImportBranch(workspaceId,room,sourceSessionId,customName='',agentPreset=''){
           try{
-            const res=await rpc({action:'quickImport',workspaceId,roomId:room.id,sourceSessionId,...(customName.trim()?{name:customName.trim()}:{}),opId:newKey()});
+            const res=await rpc({action:'quickImport',workspaceId,roomId:room.id,sourceSessionId,agentPreset,...(customName.trim()?{name:customName.trim()}:{}),opId:newKey()});
             await Promise.allSettled([ctx.sessions.refresh(),refreshCatalog(true)]);
             const name=res?.member?.name||'分支成员';
             ctx.contextMenus.notify(`已将对话分支作为成员「${name}」导入「${room.name}」`,true,{
@@ -852,7 +880,7 @@ window.__ModuleLoader__.load({
             const keys=ids.split('|');let signature;
             const sync=()=>{
               const all=projections(),next=JSON.stringify(keys.map(id=>{
-                const x=selection(all,id);return x&&[x.provider,x.model,x.reasoningEffort];
+                const x=selection(all,id);return [all[id]?.values?.agentPreset,x?.provider,x?.model,x?.reasoningEffort];
               }));
               if(next!==signature){signature=next;redraw(n=>n+1)}
             };
@@ -865,7 +893,9 @@ window.__ModuleLoader__.load({
           const all=projections();
           return {...room,members:room.members.map(m=>{
             const x=!m.removed&&!m.fresh&&selection(all,m.sessionId);
-            return x?.provider&&x.model?{...m,provider:x.provider,model:x.model,effort:x.reasoningEffort||''}:m;
+            const preset=!m.removed&&!m.fresh&&all[m.sessionId]?.values?.agentPreset;
+            const current=typeof preset==='string'&&preset?{...m,agentPreset:preset}:m;
+            return x?.provider&&x.model?{...current,provider:x.provider,model:x.model,effort:x.reasoningEffort||''}:current;
           })};
         }
         function Manager({sessionId,central=false}){
@@ -1095,7 +1125,7 @@ window.__ModuleLoader__.load({
             if(active(room)){fail('请先停止群内讨论，再解散群聊');return}
             void dissolve();
           },[intent,room,busy,central,workspaceId,roomId]);
-          const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};
+          const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,presets:catalog?.presets||[],navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};
           const choose=id=>{if(id!==workspaceId)setSource(null);navigate(id)};
           const visibleWs=all.filter(w=>(!ws||ws.id===w.id)&&[w.title,w.path,...w.rooms.map(r=>r.name)].join(' ').toLowerCase().includes(query.toLowerCase()));
           const ordered=w=>w.rooms.filter(r=>!r.archived).sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned));
@@ -1110,7 +1140,7 @@ window.__ModuleLoader__.load({
             !visibleWs.length&&sub(query?'没有匹配的工作区':catalog?'请在 DSH 侧栏添加工作区。':'读取中…'));
           const toggleRail=()=>showRail(x=>!x);
           const intro=()=>!catalog?title('正在连接工作区…')
-            :importingRoom?h(ImportToRoom,{key:importingRoom,workspaces:all,sourceWsId:workspaceId,source,sourceSessionId:importingRoom,fail,notify,navigate,onDone:async(wsId,res)=>{await refresh();navigate(wsId,res?.room?.id);if(res?.room?.anchorId)await enter(res.room).catch(()=>{})}})
+            :importingRoom?h(ImportToRoom,{key:importingRoom,presets:common.presets,workspaces:all,sourceWsId:workspaceId,source,sourceSessionId:importingRoom,fail,notify,navigate,onDone:async(wsId,res)=>{await refresh();navigate(wsId,res?.room?.id);if(res?.room?.anchorId)await enter(res.room).catch(()=>{})}})
             :!ws?stack(title('选择工作区'),sub('从侧栏选择一个已登记的 DSH 工作区。'),...all.map(w=>btn(w.title||w.path,()=>choose(w.id),'nav',false,{key:w.id})))
             :templating&&ws.enabled?h(QuickTemplates,{ws,workspaces:all,models,busy,fail,notify,confirm,navigate,onApply:p=>navigate(ws.id,null,true,'',false,p)})
             :creating&&ws.enabled?h(Create,{...common,preset,key:ws.id+':'+(common.source?.importBranch||'')+':'+(preset?.key||'')})
@@ -1132,7 +1162,8 @@ window.__ModuleLoader__.load({
             question&&h(Dialog,{question,finish:value=>{ask(null);question.done(value)}}));
         }
         // --- client/views-setup.js ---
-        function ImportToRoom({workspaces,sourceWsId,source,sourceSessionId,fail,notify,navigate,onDone}){
+        function ImportToRoom({workspaces,sourceWsId,source,sourceSessionId,fail,notify,navigate,onDone,presets=[]}){
+          const [agentPreset,setPreset]=state('');
           const [query,setQuery]=state(''),[picked,setPicked]=state(null),[nick,setNick]=state(()=>cleanNick([],source?.title||source?.model?.model||'')),[submitting,setSubmitting]=state(false);
           const edited=ref(false);
           effect(()=>{
@@ -1155,7 +1186,7 @@ window.__ModuleLoader__.load({
             if(!picked||submitting)return;
             setSubmitting(true);fail('');notify('');
             try{
-              const res=await quickImportBranch(picked.ws.id,picked.room,sourceSessionId,nick);
+              const res=await quickImportBranch(picked.ws.id,picked.room,sourceSessionId,nick,agentPreset);
               await onDone(picked.ws.id,res);
             }catch(e){fail(e?.message||'导入分支失败')}
             finally{setSubmitting(false)}
@@ -1168,6 +1199,7 @@ window.__ModuleLoader__.load({
               sub([source?.workspaceTitle,source?.model?.model].filter(Boolean).join(' · ')||'当前会话分支'),
               sub('使用 DSH 原生分支复制截至最近已完成轮次的上下文，原对话不受影响，也不会自动公开给其他群成员。')),
             field('导入后的成员昵称（可改）',input(nick,v=>{edited.current=true;setNick(v)},'留空则自动生成',{maxLength:32})),
+            presetField(presets,agentPreset,setPreset,true),
             div('slab',
               row(title(`选择目标群聊 · 共 ${rows.length} 个`),grow()),
               input(query,setQuery,'搜索群聊名称或工作区',{type:'search',className:'memberSearch'}),
@@ -1414,7 +1446,7 @@ window.__ModuleLoader__.load({
                     btn(loading===k+':tpl'?'读取中…':'存为模板',()=>cloneRoom(item,true),'bare',busy||Boolean(loading)));
                 }))));
         }
-        function Create({ws,source,models,busy,act,navigate,preset,fail,notify}){
+        function Create({ws,source,models,busy,act,navigate,preset,fail,notify,presets}){
           const branchId=source?.importBranch||'';
           const [name,setName]=state(()=>preset?.name||(branchId&&source?.title?`${source.title.slice(0,24)} · 讨论`:''));
           const [members,set]=state(()=>preset?.members?.length?preset.members:branchId?[{...makeMember(models,cleanNick([],source?.title||source?.model?.model),source?.model),sourceSessionId:branchId,sourceTitle:source?.title||'',sourceWorkspaceTitle:source?.workspaceTitle||''}]:[makeMember(models,'A',source?.model)]);
@@ -1445,7 +1477,7 @@ window.__ModuleLoader__.load({
             members.map((m,i)=>h('div',{key:i,className:'slab'},
               row(avatar(m.name),title(`成员 ${i+1}`),m.sourceSessionId&&sub('导入分支'),grow(),members.length>1&&ib('close','删除此成员',()=>set(members.filter((_,j)=>i!==j)))),
               m.sourceSessionId&&div('hint',`分支来源：${m.sourceTitle||m.sourceSessionId}${m.sourceWorkspaceTitle?' · '+m.sourceWorkspaceTitle:''}（不修改原对话，仅作该成员私聊记忆）`),
-              editor(models,m,v=>set(members.map((x,j)=>i===j?{...x,...v}:x))))),
+              editor(models,m,v=>set(members.map((x,j)=>i===j?{...x,...v}:x)),false,presets,!!m.sourceSessionId))),
             row(btn('＋ 添加成员',()=>set([...members,makeMember(models,memberName(members))])),
               btn(picking?'收起对话列表':'＋ 导入对话分支',()=>setPicking(x=>!x),'soft')),
             picking&&h(BranchPicker,{workspaceId:ws.id,models,onPick:addBranch,onCancel:()=>setPicking(false)}),
@@ -1977,7 +2009,7 @@ window.__ModuleLoader__.load({
             adding&&shareGoal&&r.goalHistory?.length>0&&check('允许查询历史范围内的旧版目标',shareGoalHistory,shareHistory),
             adding&&old&&!old.sessionReleased&&check('恢复原有会话',reuse,keep),reuse&&div('hint','原会话可能保留旧记忆。更改历史范围无法撤回已经接收的内容。'),
             bound&&div('slab',title('会话模型'),sub(modelLabel(old))),
-            !old&&!importing&&source?.model&&sub('已填入来源会话的模型配置，不继承历史。'),editor(models,m,set,bound),sub('昵称仅限文字、数字、短横线和下划线，最多 32 字。'),
+            !old&&!importing&&source?.model&&sub('已填入来源会话的模型配置，不继承历史。'),editor(models,m,set,bound,p.presets,importing),sub('昵称仅限文字、数字、短横线和下划线，最多 32 字。'),
             adding&&h(Fragment,null,field('历史范围',select(history,[['none','仅加入后'],['recent','最近消息'],['selected','指定消息及附件'],['summary','仅以下摘要'],['all','全部公开历史']],scope,'加入前历史')),
               history==='selected'&&rights,history==='summary'&&area(summary,summarize,'输入允许成员查看的背景'),history==='recent'&&input(count,amount,'条数',{type:'number',min:1,max:10000}),sub('群公告与当前讨论对象对所有有效成员可见。')),
             btn(adding?old?'重新加入':importing?'导入分支成员':'添加成员':'保存设置',save,'solid',disabled||!m.name.trim()||(!adding&&live)||!m.model||(importing&&!branch)),
