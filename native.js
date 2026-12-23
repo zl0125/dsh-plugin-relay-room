@@ -390,12 +390,30 @@ export function createNative(ctx) {
       source:{type:'string',enum:['new','current','session'],description:'current 为本对话的原生分支；session 需 sourceSessionId；分支默认继承模型。'},sourceSessionId:string,
       replace:{type:'string',description:'替换模板或复用群中的同名位置；未指定时追加。'}}}
     const settingsSpec={type:'object',additionalProperties:false,properties:{name:string,description:string,notice:string,subject:string,rounds:integer,budget:integer,background:bool,hidePrivateSessions:bool,privateLookup:bool,liveUpdates:bool,historyIndex:bool,adaptive:bool,syncTokens:integer,recent:integer,reserve:integer,syncMode:string,auto:string,sticky:string,pinned:bool,muted:bool,defaultPolicy:string,routerModel:string,routerEffort:string}}
+    const explicitModeSpec={type:'string',enum:['once','sequence','parallel','discuss','refine','collab'],description:'必须明确指定具体群聊交流模式（禁止 auto 智能识别）：once 单次回答、parallel 独立回答、sequence 顺序发言、discuss 自由讨论、refine 共同完善、collab 持续协作。'}
+    const policySpec={type:'string',enum:['project','inspect','chat'],description:'可选工具权限覆盖；省略时默认使用群默认权限（通常为 project 允许执行/完整权限）。'}
+    const guardOrdinary=(toolRef,input,exec)=>{
+      const current=claim
+      const parent=exec.parent&&programs.get(exec.parent.token)
+      if(exec.parent&&(!parent||parent.claim!==current||parent.root!==exec.rootCallId||parent.step!==exec.toolStep))throw Error('群聊工具只允许本轮直接调用或通过本会话 run_code SDK 调用')
+      if(!current||!launchHandler||exec.agent!==agent||(exec.definition!==toolRef&&exec.definition?.origin!==toolRef)||exec.name!==toolRef.name||!isObject(input))throw Error('仅允许普通会话本轮用户直接操作群聊')
+      const workspace=()=>ctx.workspaceRegistry.list().filter(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(agent.id))
+      const found=workspace()
+      if(found.length!==1)throw Error('无法唯一确定当前工作区，请先将会话放入工作区')
+      const validate=()=>{
+        exec.signal.throwIfAborted()
+        const now=workspace()
+        if(closed||claim!==current||ctx.agents.get(agent.id)!==agent||now.length!==1||now[0].id!==found[0].id)throw Error('本轮建群授权或工作区已改变，请重新确认')
+      }
+      validate()
+      return {current,workspaceId:found[0].id,validate}
+    }
     const tool=Object.freeze({
       name:'relay_room_create',host:'independent',
-      description:'普通会话建群和管理。catalog 查模型/模板/群，sessions 按工作区和标题分页查普通会话，inspect_session 检查分支，room_info 查配置。create 可混合当前/其他分支和新成员；不填 topic 只建群。add 加一人，update_member 用 targets 单人和 patch，settings 用 settings。向本人完整展示来源、补充提示、权限、拟公开内容与确认短语，确认后才 confirm。禁止广播私聊或绕用 HTTP/桌面。',
+      description:'普通会话建群和管理。catalog 查模型/模板/群，sessions 按工作区和标题分页查普通会话，inspect_session 检查分支，room_info 查配置。向已有群发消息指挥成员优先用 relay_room_send（免确认短语，必须明确指定具体 mode，禁止 auto，默认完整权限）。create 可混合当前/其他分支和新成员；不填 topic 只建群，填 topic 时同样默认完整权限且不走 auto。add 加一人，update_member 用 targets 单人和 patch，settings 用 settings。建群及成员/设置变更须向本人完整展示来源、补充提示、权限、拟公开内容与确认短语，确认后才 confirm。禁止广播私聊或绕用 HTTP/桌面。',
       parameters:{type:'object',additionalProperties:false,properties:{
         action:{type:'string',enum:['catalog','sessions','inspect_session','room_info','create','send','add','update_member','settings','grant','remove','results','pause','resume','stop','confirm']},
-        roomId:string,name:string,topic:string,mode:{type:'string',enum:['auto','once','sequence','parallel','discuss','refine','collab']},
+        roomId:string,name:string,topic:string,text:{type:'string',description:'与 topic 等效，用于 action=send 发送群消息正文。'},mode:explicitModeSpec,toolPolicy:policySpec,
         workspaceId:{type:'string',description:'目标工作区，默认当前；sessions 时为来源过滤条件。'},query:string,offset:integer,sourceSessionId:string,
         templateId:string,reuseRoomId:string,settings:settingsSpec,patch:{type:'object',additionalProperties:false,properties:fields},
         history:{type:'string',enum:['none','all','summary','recent','selected']},summary:string,count:integer,ranges:string,shareGoal:bool,shareGoalHistory:bool,
@@ -403,21 +421,9 @@ export function createNative(ctx) {
       }},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec){
-        const current=claim
-        const parent=exec.parent&&programs.get(exec.parent.token)
-        if(exec.parent&&(!parent||parent.claim!==current||parent.root!==exec.rootCallId||parent.step!==exec.toolStep))throw Error('群聊工具只允许本轮直接调用或通过本会话 run_code SDK 调用')
-        if(!current||!launchHandler||exec.agent!==agent||(exec.definition!==tool&&exec.definition?.origin!==tool)||exec.name!==tool.name||!isObject(input))throw Error('仅允许普通会话本轮用户直接操作群聊')
-        const workspace=()=>ctx.workspaceRegistry.list().filter(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(agent.id))
-        const found=workspace()
-        if(found.length!==1)throw Error('无法唯一确定当前工作区，请先将会话放入工作区')
-        const validate=()=>{
-          exec.signal.throwIfAborted()
-          const now=workspace()
-          if(closed||claim!==current||ctx.agents.get(agent.id)!==agent||now.length!==1||now[0].id!==found[0].id)throw Error('本轮建群授权或工作区已改变，请重新确认')
-        }
-        validate()
-        const call=()=>launchHandler({text:current.text,turn:current.turn,input,workspaceId:found[0].id,sessionId:agent.id,validate})
-        if(['catalog','sessions','inspect_session','room_info'].includes(input.action))return JSON.stringify(await call())
+        const {current,workspaceId,validate}=guardOrdinary(tool,input,exec)
+        const call=()=>launchHandler({text:current.text,turn:current.turn,callId:exec.callId,input,workspaceId,sessionId:agent.id,validate})
+        if(['catalog','sessions','inspect_session','room_info','send'].includes(input.action))return JSON.stringify(await call())
         const pending=current.promise??=call()
         const result=await pending
         // A clarification is not a mutation. Allow catalog → create in this same turn.
@@ -425,19 +431,41 @@ export function createNative(ctx) {
         return JSON.stringify(result)
       },
     })
+    const sendTool=Object.freeze({
+      name:'relay_room_send',host:'independent',
+      description:'普通会话直接作为用户向已有 Relay Room 群聊发送消息并指挥成员（无需确认短语，不走智能识别）。先用 relay_room_create(action="catalog") 或 room_info 获取 roomId 和成员名单。必须明确指定具体 mode（once 单次回答 / parallel 独立回答 / sequence 顺序发言 / discuss 自由讨论 / refine 共同完善 / collab 持续协作，禁止 auto）。默认使用群与成员的完整工具权限（允许执行，除非群设置/公告限制或显式传 toolPolicy 降级）。省略 targets 时默认发送给全部未静音成员。仅在用户本轮明确要求向群聊发消息时调用，禁止广播未授权私聊或绕用 HTTP/桌面。',
+      parameters:{type:'object',additionalProperties:false,required:['roomId','text','mode'],properties:{
+        roomId:{type:'string',description:'目标群聊 ID（可先通过 relay_room_create 的 catalog 获取）。'},
+        text:{type:'string',description:'以用户身份发送到群聊的公开消息或指挥指令正文。'},
+        mode:explicitModeSpec,
+        targets:{type:'array',items:string,description:'可选参与成员昵称列表；省略时默认全部未静音成员。discuss/refine/collab 至少需要 2 名成员。'},
+        toolPolicy:policySpec,
+        workspaceId:{type:'string',description:'目标工作区，默认当前工作区。'},
+      }},
+      output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
+      async execute(input,exec){
+        const {current,workspaceId,validate}=guardOrdinary(sendTool,input,exec)
+        const payload={action:'send',roomId:input.roomId,text:input.text,mode:input.mode,targets:input.targets,toolPolicy:input.toolPolicy,workspaceId:input.workspaceId}
+        return JSON.stringify(await launchHandler({text:current.text,turn:current.turn,callId:exec.callId,input:payload,workspaceId,sessionId:agent.id,validate}))
+      },
+    })
     const record={agent,active:true}
     record.dispose=agent.ctx.effect(()=>{
-      const off=agent.ctx.tools.register(tool)
+      const offCreate=agent.ctx.tools.register(tool)
+      const offSend=agent.ctx.tools.register(sendTool)
       const dispatch=agent.ctx.on('tools/execute',async(exec,next)=>{
         if(exec.agent!==agent||exec.parent||exec.name!=='run_code'||!claim||typeof exec.token!=='symbol'||!exec.toolStep?.declares(exec.definition))return next()
         programs.set(exec.token,{claim,root:exec.rootCallId,step:exec.toolStep})
         try{return await next()}finally{programs.delete(exec.token)}
       })
       const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
-        shouldGuide:cur=>Boolean(launchHandler)&&/(?:建|创建|建立|开启|开|组|拉|邀请).{0,32}群|群聊.{0,24}(?:邀请|拉|讨论)|^确认群聊操作 /u.test(cur.text),
-        buildHint:()=>`Relay Room 操作提示（非用户授权）：${toolRouteHint(agent,tool)}。先 catalog。把你自己拉入群用 source:current，其他分支用 sessions 查 ID，成员可写 hint、effort、agentPreset（从 presets 选会话模式）。create 不填 topic 仅建群。展示完整计划，确认短语用 confirm。不可改用 HTTP 或桌面。`,
+        shouldGuide:cur=>Boolean(launchHandler)&&(
+          /(?:建|创建|建立|开启|开|组|拉|邀请).{0,32}群|群聊.{0,24}(?:邀请|拉|讨论)|^确认群聊操作 /u.test(cur.text)||
+          /(?:在|到|给|向|往).{0,8}群(?:聊)?(?:里|中)?(?:发|发送|下达|布置|通知|说|指令|启动|开工|催|安排)|(?:发|发送|转发|下达|布置).{0,16}(?:到|给|进)群|群(?:聊)?(?:里|中).{0,12}(?:发|发送|开工|启动|指令|通知|继续|开始)/u.test(cur.text)
+        ),
+        buildHint:()=>`Relay Room 操作提示（非用户授权）：建群/查群/管理用 ${toolRouteHint(agent,tool)}；直接向已有群发消息指挥成员用 ${toolRouteHint(agent,sendTool)}（免确认短语，必须明确指定具体 mode：once/parallel/sequence/discuss/refine/collab，禁止 auto，默认完整权限）。先 catalog 查群和模型。把你自己拉入群用 source:current，其他分支用 sessions 查 ID，成员可写 hint、effort、agentPreset（从 presets 选会话模式）。create 不填 topic 仅建群，建群/成员变更须展示完整计划并用 confirm 确认。不可改用 HTTP 或桌面。`,
       })
-      return ()=>{programs.clear();dispatch();unbindGuide();off()}
+      return ()=>{programs.clear();dispatch();unbindGuide();offSend();offCreate()}
     },'relay-room: ordinary Session group launcher')
     privateTools.set(agent.id,record)
   }

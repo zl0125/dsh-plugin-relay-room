@@ -1230,7 +1230,7 @@ test('ordinary structured plans require a separate human confirmation bound to s
   const plan=await call({action:'create',name:'评审',members:[{name:'A',provider:'p',model:'m'}],topic:'经授权的摘要'})
   assert.equal(room,undefined);await assert.rejects(call({action:'confirm'},plan.phrase,'other'),/本人/)
   await call({action:'confirm'},plan.phrase);await new Promise(ok=>setImmediate(ok))
-  assert.equal(room.messages[0].text,'经授权的摘要');assert.equal(room.run.access,'chat')
+  assert.equal(room.messages[0].text,'经授权的摘要');assert.equal(room.run.access,'project');assert.equal(room.run.nativeTools,true)
   await assert.rejects(call({action:'confirm'},plan.phrase),/本人/)
   assert.equal((await call({action:'catalog'})).rooms[0].members[0].name,'A')
   const add=await call({action:'add',roomId:room.id,members:[{name:'B',provider:'p',model:'m'}]})
@@ -1238,29 +1238,32 @@ test('ordinary structured plans require a separate human confirmation bound to s
   const remove=await call({action:'remove',roomId:room.id,targets:['B']})
   await call({action:'confirm'},remove.phrase);assert.equal(room.members[1].removed,true)
 })
-test('confirmed auto launch posts once, limits public disclosure and never substitutes a failed fork',async t=>{
-  const saved=[],inputs=[],selected=[];let turn=0
+test('confirmed explicit launch starts with full permissions, skips auto classify, limits public disclosure and never substitutes a failed fork',async t=>{
+  const saved=[],inputs=[],selected=[],runs=[];let turn=0
   const store={list:()=>[{id:'w',enabled:true,rooms:saved}],save(ws,r){if(!saved.includes(r))saved.push(r);r.rev++},cwd:()=>'/test',dispose(){}}
   const native={models:async()=>[{provider:'p',model:'m',efforts:['low','high'],default:true}],
     inspectImportSource:async id=>({title:'内部来源',sourceWorkspaceId:'w',atSeq:5,preset:'standard',model:{provider:'p',model:'m',effort:'low'}}),
     async forkMemberSession({member}){if(member.name==='坏')throw Error('mock failure');return {...member,atSeq:5}},
     async selectMemberModel(r,m,config,validate){validate();selected.push([m.name,config.effort])},
+    async run(o){runs.push({prompt:o.prompt,mode:o.mode,nativeTools:o.nativeTools()});return {text:'[PASS]'}},
     async classify(input){inputs.push(input);return {answer:{action:'record'}}},dispose(){}}
   const api=createEngine(store,native,async r=>'relay-room-nav-'+r.id);t.after(()=>api.dispose())
   const call=(input,text='以我的会话分支建群')=>api.launch({sessionId:'root',workspaceId:'w',input,text,turn:++turn,validate(){}})
   const confirm=p=>call({action:'confirm'},p.phrase)
   const config={action:'create',name:'自动讨论',topic:'仅公开这句',members:[{source:'current',name:'A',hint:'机密提示'}]}
-  const plan=await call(config);assert.equal(plan.mode,'auto');assert.equal(saved.length,0)
+  await assert.rejects(call({...config,mode:'auto'}),/不支持 auto/)
+  const plan=await call(config);assert.equal(plan.mode,'once');assert.equal(plan.toolPolicy,'project');assert.equal(saved.length,0)
   const {roomId}=await confirm(plan);await new Promise(ok=>setImmediate(ok))
-  assert.equal(saved[0].messages.length,1);assert.equal(inputs[0].text,config.topic);assert.doesNotMatch(JSON.stringify(inputs),/机密提示|内部来源/)
+  assert.equal(saved[0].messages.length,1);assert.equal(inputs.length,0);assert.equal(saved[0].run.access,'project');assert.equal(runs[0].nativeTools,true)
+  assert.equal(saved[0].messages[0].text,config.topic);assert.doesNotMatch(saved[0].messages[0].text,/机密提示|内部来源/)
   await confirm(await call({action:'update_member',roomId,targets:['A'],patch:{effort:'high'}}))
   assert.deepEqual(selected,[['A','high']]);assert.equal(saved[0].members[0].effort,'high')
   const plan2=await call({...config,members:[...config.members,{source:'current',name:'坏'}]})
   await assert.rejects(confirm(plan2),/已导入：A；未完成：坏/)
-  assert.equal(saved[1].members[1].removed,true);assert.equal(saved[1].messages.length,0);assert.equal(inputs.length,1)
+  assert.equal(saved[1].members[1].removed,true);assert.equal(saved[1].messages.length,0);assert.equal(inputs.length,0)
   const invalidated=await call(config);await call(config);await assert.rejects(confirm(invalidated),/有效确认/)
 })
-test('ordinary human Session creates one workspace group, posts only its topic and starts chat-only turns',async t=>{
+test('ordinary human Session creates one workspace group, posts only its topic and starts full-permission turns',async t=>{
   const events=new Map(),tools=[],runs=[],saved=new Map();let enabled=false
   const agent={id:'ordinary',session:{header:{}},ctx:{effect(fn){return fn()},on(n,f){events.set(n,f);return ()=>events.delete(n)},tools:{register(tool){tools.push(tool);return ()=>tools.splice(tools.indexOf(tool),1)}}}}
   const workspace={id:'w',sessionIds:['ordinary']}
@@ -1271,6 +1274,7 @@ test('ordinary human Session creates one workspace group, posts only its topic a
     {models:async()=>models.map(model=>({model,provider:'test'})),async run(o){runs.push(o);return {text:'[PASS]'}},dispose(){}},async r=>'relay-room-nav-'+r.id)
   native.setLaunchHandler(api.launch);t.after(()=>api.dispose())
   const tool=tools.find(x=>x.name==='relay_room_create');assert.ok(tool)
+  assert.ok(tools.find(x=>x.name==='relay_room_send'))
   const fields=tool.parameters.properties.members.items.properties
   assert.ok(fields.hint&&fields.effort&&fields.sourceSessionId&&fields.source.enum.includes('current')&&fields.agentPreset)
   agent.ctx.tools.getAll=()=>tools
@@ -1286,7 +1290,7 @@ test('ordinary human Session creates one workspace group, posts only its topic a
   const result=JSON.parse(a);assert.ok(result.runId);assert.equal(enabled,true);assert.equal(saved.size,1)
   await new Promise(ok=>setImmediate(ok))
   assert.deepEqual((await api.rpc({action:'roomIndex'})).anchors,[result.sessionId])
-  const r=saved.get(result.roomId);assert.equal(r.messages[0].text,'如何改进搜索体验？');assert.equal(r.run.access,'chat');assert.equal(runs.length,3)
+  const r=saved.get(result.roomId);assert.equal(r.messages[0].text,'如何改进搜索体验？');assert.equal(r.run.access,'project');assert.equal(r.run.nativeTools,true);assert.equal(runs.length,3)
   assert.deepEqual(r.members.map(m=>m.model),models);assert.equal(r.run.mode,'discuss')
   events.get('agent/turn-stopping')({agent,turn});await assert.rejects(invoke(),/用户/)
   models.push('gemini-flash');claim('帮我建群，拉 GPT 6.3、Gemini 进群讨论：标题')
@@ -1348,14 +1352,19 @@ test('ordinary Session launcher follows active agent preset projection and live 
   }
   createNative(ctx)
   assert.equal(toolsById.get(switched.id).some(x=>x.name==='relay_room_create'),true)
+  assert.equal(toolsById.get(switched.id).some(x=>x.name==='relay_room_send'),true)
   assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),false)
+  assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_send'),false)
   assert.equal(toolsById.get(anchor.id).some(x=>x.name==='relay_room_create'),false)
+  assert.equal(toolsById.get(anchor.id).some(x=>x.name==='relay_room_send'),false)
   presets.set(live.id,'standard')
   hostEvents.get('session/event')(live.session,{type:'agent-preset/selected',data:{agentPreset:'standard'}})
   assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),true)
+  assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_send'),true)
   presets.set(live.id,'relay-room')
   hostEvents.get('session/event')(live.session,{type:'agent-preset/selected',data:{agentPreset:'relay-room'}})
   assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),false)
+  assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_send'),false)
 })
 test('native Relay Room member Session exposes a guarded private relay tool for the same Session',async()=>{
   const roomId='11111111-1111-4111-8111-111111111111',memberId='22222222-2222-4222-8222-222222222222'
@@ -2112,10 +2121,15 @@ test('forked and rewound ordinary sessions expose relay_room_create and remain i
   t.after(() => native.dispose())
 
   assert.equal(toolsById.get('sess-fork').some(x => x.name === 'relay_room_create'), true)
+  assert.equal(toolsById.get('sess-fork').some(x => x.name === 'relay_room_send'), true)
   assert.equal(toolsById.get('sess-legacy-fork').some(x => x.name === 'relay_room_create'), true)
+  assert.equal(toolsById.get('sess-legacy-fork').some(x => x.name === 'relay_room_send'), true)
   assert.equal(toolsById.get('sess-rewind').some(x => x.name === 'relay_room_create'), true)
+  assert.equal(toolsById.get('sess-rewind').some(x => x.name === 'relay_room_send'), true)
   assert.equal(toolsById.get('sess-sub').some(x => x.name === 'relay_room_create'), false)
+  assert.equal(toolsById.get('sess-sub').some(x => x.name === 'relay_room_send'), false)
   assert.equal(toolsById.get('sess-side').some(x => x.name === 'relay_room_create'), false)
+  assert.equal(toolsById.get('sess-side').some(x => x.name === 'relay_room_send'), false)
 
   const candidates = (await native.importCandidates()).map(x => x.id)
   assert.deepEqual(candidates, ['sess-fork', 'sess-legacy-fork', 'sess-rewind'])
@@ -2127,4 +2141,129 @@ test('forked and rewound ordinary sessions expose relay_room_create and remain i
   }
   await assert.rejects(native.inspectImportSource('sess-sub'), /仅支持导入普通会话的分支/)
   await assert.rejects(native.inspectImportSource('sess-side'), /仅支持导入普通会话的分支/)
+})
+
+test('ordinary session relay_room_send dispatches directly without confirmation, requires explicit non-auto mode, and defaults to full permissions', async t => {
+  const events = new Map(), tools = [], runs = [], classifyCalls = [], saved = new Map()
+  const agent = {
+    id: 'ordinary-director',
+    session: { header: {} },
+    ctx: {
+      effect(fn) { return fn() },
+      on(n, f) { events.set(n, f); return () => events.delete(n) },
+      tools: { register(tool) { tools.push(tool); return () => tools.splice(tools.indexOf(tool), 1) } },
+    },
+  }
+  const workspace = { id: 'w', title: '短剧工作区', sessionIds: ['ordinary-director'] }
+  const ctx = {
+    agents: { list: () => [agent], get: () => agent },
+    workspaceRegistry: { list: () => [workspace], get: () => workspace },
+    on() { return () => {} },
+    effect(fn) { const off = fn(); t.after(off); return off },
+  }
+  const native = createNative(ctx)
+  const store = {
+    list: () => [{ id: 'w', title: '短剧工作区', enabled: true, rooms: [...saved.values()].map(r => ({ id: r.id, name: r.name })) }],
+    load: (_, id) => saved.get(id),
+    save(_, r) { saved.set(r.id, r); r.rev++ },
+    cwd: () => '/workspace',
+    dispose() {},
+  }
+  const api = createEngine(store, {
+    models: async () => [{ provider: 'test', model: 'm1', default: true }],
+    async classify(input) { classifyCalls.push(input); return { answer: { action: 'record' } } },
+    async run(o) { runs.push({ sessionId: o.sessionId, mode: o.mode, nativeTools: o.nativeTools(), prompt: o.prompt }); return { text: '[PASS]' } },
+    dispose() {},
+  }, async r => 'relay-room-nav-' + r.id)
+  native.setLaunchHandler(api.launch)
+  t.after(() => api.dispose())
+
+  const createTool = tools.find(x => x.name === 'relay_room_create')
+  const sendTool = tools.find(x => x.name === 'relay_room_send')
+  assert.ok(createTool && sendTool)
+  assert.deepEqual(sendTool.parameters.required, ['roomId', 'text', 'mode'])
+  assert.equal(sendTool.parameters.properties.mode.enum.includes('auto'), false)
+  assert.equal(createTool.parameters.properties.mode.enum.includes('auto'), false)
+  agent.ctx.tools.getAll = () => tools
+
+  const room = await api.rpc({
+    action: 'create',
+    workspaceId: 'w',
+    name: '短剧制作群',
+    members: [{ name: '导演', provider: 'test', model: 'm1' }, { name: '美术', provider: 'test', model: 'm1' }],
+    opId: 'init-room',
+  })
+
+  let turn = 0, callSeq = 0
+  const claim = text => events.get('agent/inbox/claimed')({ agent, message: { source: { kind: 'user' }, content: [{ type: 'text', text }] }, turn: ++turn })
+  const invokeSend = input => sendTool.execute(input, { agent, name: sendTool.name, definition: sendTool, callId: `send-${++callSeq}`, signal: new AbortController().signal })
+  const invokeCreate = input => createTool.execute(input, { agent, name: createTool.name, definition: createTool, callId: `create-${++callSeq}`, signal: new AbortController().signal })
+  const step = () => events.get('agent/pre-step')({ agent, turn }, async () => ({ kind: 'enter', messages: [] }))
+
+  // Turn guide triggers on ordinary group-command request and points to relay_room_send
+  claim('你直接在群里发送开工指令，启动短剧制作和首批三张图的生成吧。')
+  const guided = await step()
+  assert.match(guided.messages[0].content[0].text, /relay_room_send/)
+
+  // Rejects auto mode and missing mode
+  await assert.rejects(invokeSend({ roomId: room.id, text: '开工制作', mode: 'auto' }), /不支持 auto/)
+  await assert.rejects(invokeSend({ roomId: room.id, text: '开工制作' }), /明确指定具体模式/)
+
+  // Direct send without confirmation phrase: bypasses classify, posts as user, full permissions (project + nativeTools)
+  const sent = JSON.parse(await invokeSend({ roomId: room.id, text: '全员开工，启动短剧制作和首批三张图生成。', mode: 'collab' }))
+  assert.equal(sent.applied, true)
+  assert.equal(sent.mode, 'collab')
+  assert.equal(sent.toolPolicy, 'project')
+  assert.deepEqual(sent.targets, ['导演', '美术'])
+  assert.ok(sent.runId)
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(classifyCalls.length, 0)
+  const current = saved.get(room.id)
+  assert.equal(current.messages[0].author, 'user')
+  assert.equal(current.messages[0].name, '你')
+  assert.equal(current.run.access, 'project')
+  assert.equal(current.run.nativeTools, true)
+  assert.equal(runs.length, 2)
+  assert.equal(runs.every(x => x.mode === 'project' && x.nativeTools === true), true)
+
+  // Leading @mention resolves target when targets omitted, and explicit toolPolicy override works
+  claim('让导演在群里单独复核一下脚本，仅聊天不改文件')
+  const targeted = JSON.parse(await invokeSend({ roomId: room.id, text: '@导演 复核第一集脚本结构', mode: 'once', toolPolicy: 'chat' }))
+  assert.deepEqual(targeted.targets, ['导演'])
+  assert.equal(targeted.toolPolicy, 'chat')
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(saved.get(room.id).run.access, 'chat')
+  assert.equal(runs.at(-1).nativeTools, false)
+
+  // relay_room_create(action='send') also sends directly with full permissions and supports targets=['all']
+  claim('在群里安排大家并行生成分镜')
+  const viaCreate = JSON.parse(await invokeCreate({ action: 'send', roomId: room.id, text: '各自并行产出分镜方案', mode: 'parallel', targets: ['all'] }))
+  assert.equal(viaCreate.applied, true)
+  assert.equal(viaCreate.toolPolicy, 'project')
+  assert.deepEqual(viaCreate.targets, ['导演', '美术'])
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(saved.get(room.id).run.access, 'project')
+  assert.equal(classifyCalls.length, 0)
+
+  // Blocks negated requests and private addresses
+  claim('不要在群里发开工指令')
+  await assert.rejects(invokeSend({ roomId: room.id, text: '开工', mode: 'once', targets: ['导演'] }), /授权/)
+  claim('在群里发一条消息')
+  await assert.rejects(invokeSend({ roomId: room.id, text: '/private 导演 悄悄话', mode: 'once', targets: ['导演'] }), /私聊/)
+
+  // Works inside same-turn run_code SDK and stays blocked outside run_code
+  const program = { name: 'run_code' }, token = Symbol(), toolStep = { declares: x => x === program }
+  agent.ctx.tools.getAll = () => [program]
+  claim('在群里通知导演开工')
+  assert.match((await step()).messages[0].content[0].text, /run_code.*SDK/)
+  const root = { agent, toolStep, name: 'run_code', definition: program, token, rootCallId: 'run-send-1' }
+  const nestedSend = (input, parent = token) => sendTool.execute(input, { ...root, token: Symbol(), callId: `sdk-${++callSeq}`, name: sendTool.name, definition: sendTool, parent: { token: parent }, signal: new AbortController().signal })
+  await assert.rejects(nestedSend({ roomId: room.id, text: '开工', mode: 'once', targets: ['导演'] }), /SDK/)
+  await events.get('tools/execute')(root, async () => {
+    const out = JSON.parse(await nestedSend({ roomId: room.id, text: '开始生成第一张图', mode: 'once', targets: ['导演'] }))
+    assert.equal(out.applied, true)
+    assert.equal(out.toolPolicy, 'project')
+  })
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(classifyCalls.length, 0)
 })

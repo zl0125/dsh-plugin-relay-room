@@ -235,7 +235,7 @@ function addressed(r,text){
 }
 // Resolve against the roster before guessing intent. Never fall back to sticky
 // routing for an unrecognised leading address (including a removed member).
-function addresses(r,raw){
+export function addresses(r,raw){
   let text=raw.trimStart().replace(/^(?:请|麻烦|请让|让|这次只让|麻烦你)\s*(?=[@＠])/u,'')
   const names=['all',...r.members.map(m=>m.handle)].sort((a,b)=>b.length-a.length)
   const tokens=[]

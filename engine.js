@@ -1,6 +1,6 @@
 import { randomUUID as uuid } from 'node:crypto'
 import path from 'node:path'
-import {recordSync,syncLimits,readable,frozen,lookupHint,speech,privateAddress} from './room.js'
+import {recordSync,syncLimits,readable,frozen,lookupHint,speech,privateAddress,addresses} from './room.js'
 import {lookup,lookupActions} from './lookup.js'
 import {bounded,infer,manualPlan} from './intent.js'
 import {anchorId as makeAnchorId,dmId as makeDmId,isDmId,parseDmId} from './protocol.js'
@@ -1785,7 +1785,7 @@ export function createEngine(store,native,ensure){
     }
     return out
   }
-  async function launch({workspaceId,sessionId,text,turn,validate,input={}}){
+  async function launch({workspaceId,sessionId,text,turn,callId,validate,input={}}){
     validate()
     const catalog=await native.models()
     validate()
@@ -1808,6 +1808,8 @@ export function createEngine(store,native,ensure){
       const room=ws.enabled&&ws.rooms.some(x=>x.id===id)&&open(workspaceId,id).r
       check(room&&!room.dissolved&&!room.dissolving,'当前工作区未找到此群');return room
     }
+    const explicitModes=['once','sequence','parallel','discuss','refine','collab']
+    const policyLevels=['chat','inspect','project']
     const {action,roomId}=input
     if(['catalog','sessions','inspect_session','room_info'].includes(action)){
       check(/群|模型|成员|模板|会话|分支|对话|relay room|session|group/iu.test(text),'请明确要求查询群聊、会话、模板或模型')
@@ -1839,7 +1841,7 @@ export function createEngine(store,native,ensure){
       }
       validate();return {workspaceId,items,nextOffset:next<list.length?next:null}
     }
-    let parsed,selectedMode
+    let parsed,selectedMode,selectedPolicy
     if(action){
       check(['create','send','add','remove','results','pause','resume','stop','update_member','grant','settings'].includes(action),'无效群聊操作')
       const r=action==='create'?null:lookup(roomId)
@@ -1849,11 +1851,18 @@ export function createEngine(store,native,ensure){
       if(!confirmed){
         check(!input.members&&!input.templateId&&!input.reuseRoomId||['create','add'].includes(action),'请将成员配置用于 create 或 add，修改单人使用 update_member 和 patch')
         check(!input.sourceSessionId,'请在 members 内指定分支来源')
-        check(!input.topic||['create','send'].includes(action),'主题仅适用于建群或群消息')
+        check(!(input.topic||input.text)||['create','send'].includes(action),'正文或主题仅适用于建群或群消息')
+        check(input.toolPolicy===undefined||['create','send'].includes(action),'工具权限仅适用于建群或群消息')
+        if(input.toolPolicy!==undefined)check(policyLevels.includes(input.toolPolicy),'无效工具权限，可选 project / inspect / chat')
       }
-      const targets=(input.targets||[]).map(n=>r?resolve(r,str(n,32)).name:str(n,32))
       const members=confirmed?input.members:['create','add'].includes(action)?await resolveMembers(input,sessionId,r,catalog,validate,lookup):[]
       validate()
+      const rawTargets=(input.targets||[]).map(n=>str(n,32))
+      const targets=['send','create'].includes(action)
+        ?[...new Set(rawTargets.flatMap(n=>/^@?all$/i.test(n)
+          ?(r?r.members.filter(m=>!m.removed&&!m.muted).map(m=>m.name):members.filter(m=>!m.muted).map(m=>m.name))
+          :[r?resolve(r,n).name:n]))]
+        :rawTargets.map(n=>r?resolve(r,n).name:n)
       for(const m of members){
         checkedRoute(m,catalog)
         if(!confirmed&&m.sourceSessionId&&m.sourceSessionId!==sessionId&&m.boundary.sourceWorkspaceId!==origin)check(/跨|其他|其它|别的|工作区|workspace/iu.test(text)||m.sourceWorkspaceTitle&&text.includes(m.sourceWorkspaceTitle),'请明确授权跨工作区导入')
@@ -1897,7 +1906,9 @@ export function createEngine(store,native,ensure){
       }else if(action==='settings'){
         check(Object.keys(config).length,'请输入群设置');settings(structuredClone(r),config);op={action,patch:config}
       }else if(action==='send'||action==='create'){
-        topic=action==='create'&&!input.topic?.trim()?undefined:str(input.topic,16000)
+        const rawText=input.text??input.topic
+        topic=action==='create'&&!rawText?.trim()?undefined:str(rawText,16000)
+        selectedPolicy=input.toolPolicy??(r?r.settings.defaultPolicy:config.defaultPolicy)??'project'
         if(!r){
           check(members.length,'请至少选择一名成员')
           parsed={name:str(input.name||topic?.slice(0,32)||'AI 群聊',80),members,topic,targets,settings:config}
@@ -1906,21 +1917,39 @@ export function createEngine(store,native,ensure){
         }
         if(topic){
           check(!privateAddress(r||{members:[]},topic),'禁止发布私聊')
-          if(!targets.length&&r&&input.mode&&input.mode!=='auto')targets.push(...r.members.filter(m=>!m.removed&&!m.muted).map(m=>m.name))
-          selectedMode=input.mode||(targets.length||!native.classify?((targets.length||members.length)===1?'once':'discuss'):'auto')
-          check(['auto','once','sequence','parallel','discuss','refine','collab'].includes(selectedMode),'请选择明确的交流方式')
-          if(selectedMode==='auto')check(!targets.length&&!!native.classify,'自动识别需要可用的识别服务且不指定名单')
-          else check((targets.length||!r&&members.filter(m=>!m.muted).length)>=(multi(selectedMode)?2:1),'参与成员不足')
-          op={action:selectedMode==='auto'?'post':'send',manual:selectedMode!=='auto',text:topic,targets,mode:selectedMode,toolPolicy:'chat'}
+          if(action==='send'){
+            check(explicitModes.includes(input.mode),'普通会话发送群消息必须明确指定具体模式（once / parallel / sequence / discuss / refine / collab），不支持 auto')
+            selectedMode=input.mode
+            if(!targets.length){
+              const leading=addresses(r,topic).tokens
+              const allActive=r.members.filter(m=>!m.removed&&!m.muted).map(m=>m.name)
+              const resolved=leading.length?[...new Set(leading.flatMap(n=>n==='all'?allActive:[resolve(r,n).name]))]:allActive
+              targets.push(...resolved)
+            }
+            check(targets.length>=(multi(selectedMode)?2:1),'参与成员不足')
+          }else{
+            if(input.mode!==undefined)check(explicitModes.includes(input.mode),'首轮主题必须指定具体模式（once / parallel / sequence / discuss / refine / collab），不支持 auto')
+            const activeCount=targets.length||members.filter(m=>!m.muted).length
+            selectedMode=input.mode||(activeCount===1?'once':'discuss')
+            check(activeCount>=(multi(selectedMode)?2:1),'参与成员不足')
+          }
+          op={action:'send',manual:true,text:topic,targets,mode:selectedMode,toolPolicy:selectedPolicy}
         }
       }else op={action:'control',command:action,runId:r.run?.id}
+      if(action==='send'){
+        check(!/^(?:不要|别|如果|假设|举例)/u.test(text.trim()),'没有明确操作授权')
+        validate()
+        const sendOpId=str('send:'+sessionId+':'+number(turn,0,Number.MAX_SAFE_INTEGER)+':'+(callId||uuid()),128)
+        const result=await rpc({...op,workspaceId,roomId,rev:r.rev,opId:sendOpId,[launchAuth]:validate})
+        return {action:'send',workspaceId,roomId,name:r.name,mode:selectedMode,targets,toolPolicy:selectedPolicy,runId:result.run?.id,status:result.run?.status,applied:true}
+      }
       if(!confirmed){
         check(!/^(?:不要|别|如果|假设|举例)/u.test(text.trim()),'没有明确操作授权')
         const phrase='确认群聊操作 '+uuid().slice(0,8)
         for(const [k,v] of proposals)if(v.until<Date.now())proposals.delete(k)
-        const data={...input,workspaceId,path:store.cwd(workspaceId),name:parsed?.name,members,targets,topic,mode:selectedMode,stamp:stamp()}
+        const data={...input,workspaceId,path:store.cwd(workspaceId),name:parsed?.name,members,targets,topic,mode:selectedMode,toolPolicy:topic?selectedPolicy:undefined,stamp:stamp()}
         proposals.set(scope,{phrase,turn,until:Date.now()+300000,input:structuredClone(data)})
-        return {status:'尚未执行。展示全部配置、来源与分支点、权限及公开正文，5 分钟内本人回复确认短语。分支继承历史但不自动广播，跨模型时可能将历史发送给新提供方。',action,workspaceId,workspace:ws.title,roomId,room:r?.name||parsed?.name,members,targets,publicText:topic,mode:selectedMode,settings:input.settings,operation:r?op:undefined,startsDiscussion:!!topic,phrase}
+        return {status:'尚未执行。展示全部配置、来源与分支点、权限及公开正文，5 分钟内本人回复确认短语。分支继承历史但不自动广播，跨模型时可能将历史发送给新提供方。',action,workspaceId,workspace:ws.title,roomId,room:r?.name||parsed?.name,members,targets,publicText:topic,mode:selectedMode,toolPolicy:topic?selectedPolicy:undefined,settings:input.settings,operation:r?op:undefined,startsDiscussion:!!topic,phrase}
       }
       if(r){
         check(input.stamp===stamp(),'群聊状态已变化，请重新确认')
@@ -1941,8 +1970,12 @@ export function createEngine(store,native,ensure){
     if(parsed.missing)return {status:'尚未建群，请用 catalog 核对配置，再用 create 提交拟选模型和主题供本人确认',unresolved:parsed.missing}
     const {members,name,topic}=parsed
     const draft=createRoom(workspaceId,{name,members})
-    const payload={action:selectedMode==='auto'?'post':'send',manual:selectedMode!=='auto',workspaceId,text:topic,targets:parsed.targets?.length?parsed.targets:members.filter(m=>!m.muted).map(m=>m.name),mode:selectedMode||(members.length>1?'discuss':'once'),toolPolicy:'chat'}
-    if(topic&&selectedMode!=='auto')manualPlan(draft,payload)
+    if(parsed.settings)settings(draft,parsed.settings)
+    const activeNames=members.filter(m=>!m.muted).map(m=>m.name)
+    const createPolicy=selectedPolicy??parsed.settings?.defaultPolicy??'project'
+    const createMode=selectedMode||(activeNames.length>1?'discuss':'once')
+    const payload={action:'send',manual:true,workspaceId,text:topic,targets:parsed.targets?.length?parsed.targets:activeNames,mode:createMode,toolPolicy:createPolicy}
+    if(topic)manualPlan(draft,payload)
     validate()
     if(!ws.enabled)await rpc({action:'enable',workspaceId,enabled:true})
     validate()
