@@ -60,7 +60,7 @@ export function checkDependencyCycle(r, memberId, targetId) {
   }
 }
 
-export function registerWatch(r, m, args = {}, runId = null) {
+export function registerWatch(r, m, args = {}, runId = null, after = null) {
   ensureEventState(r)
   check(r.settings.allowWatch !== false && m.canWatch !== false, '当前群聊或成员未开启关注后续消息权限')
   const kind = str(args.kind || '', 32)
@@ -87,9 +87,10 @@ export function registerWatch(r, m, args = {}, runId = null) {
     return dup
   }
   check(active.length < 16, '单个成员最多同时保持 16 项活跃关注')
+  const anchorAfter = Number.isSafeInteger(after) && after >= 0 ? Math.min(after, r.messages.length) : r.messages.length
   const watch = {
     id: uuid(), memberId: m.id, epoch: m.epoch, kind, target, seq, fileId, label, repeat,
-    runId, after: r.messages.length, status: 'active', at: Date.now(), lastSeq: 0,
+    runId, after: anchorAfter, status: 'active', at: Date.now(), lastSeq: 0,
   }
   r.watches.push(watch)
   return watch
@@ -104,7 +105,7 @@ export function removeWatch(r, memberId, id, force = false) {
   return w
 }
 
-export function registerWait(r, m, args = {}, runId = null) {
+export function registerWait(r, m, args = {}, runId = null, after = null) {
   ensureEventState(r)
   const target = resolve(r, args.target)
   checkDependencyCycle(r, m.id, target.id)
@@ -116,9 +117,10 @@ export function registerWait(r, m, args = {}, runId = null) {
     return dup
   }
   check(r.waits.filter(w => w.status === 'waiting' && w.memberId === m.id).length < 16, '单个成员最多同时等待 16 项结果')
+  const anchorAfter = Number.isSafeInteger(after) && after >= 0 ? Math.min(after, r.messages.length) : r.messages.length
   const w = {
     id: uuid(), memberId: m.id, epoch: m.epoch, target: target.id, label, repeat,
-    runId, after: r.messages.length, status: 'waiting', at: Date.now(),
+    runId, after: anchorAfter, status: 'waiting', at: Date.now(),
   }
   r.waits.push(w)
   return w
@@ -230,6 +232,89 @@ export function fanOut(r, q, event) {
     }
   }
   return [...new Set(woken)]
+}
+
+export function catchUpWatch(r, q, w, cut) {
+  ensureEventState(r)
+  if (!w || w.status !== 'active' || r.settings.allowWatch === false) return false
+  if (!Number.isSafeInteger(cut) || cut >= r.messages.length) return false
+  const m = r.members.find(x => x.id === w.memberId && !x.removed && !x.muted)
+  if (!m || m.epoch !== w.epoch || m.autoReply === false || m.canWatch === false) return false
+  let woke = false
+  const tryEvent = (ev, msg) => {
+    if (w.status !== 'active' || !watchMatches(w, ev)) return false
+    if (msg && !visible(m, msg)) return false
+    w.lastSeq = ev.seq || w.lastSeq
+    if (!w.repeat) w.status = 'triggered'
+    const text = ev.summary || `关注的事件已更新（${w.kind}${ev.seq ? ` · #${ev.seq}` : ''}）`
+    if (enqueue(r, m.id, { kind: 'watch', watchId: w.id, watchKind: w.kind, seq: ev.seq, from: ev.authorId, text, auto: ev.kind !== 'user', key: `watch:${w.id}:${ev.seq || ev.kind}` })) {
+      woke = true
+    }
+    return true
+  }
+  for (let seq = cut + 1; seq <= r.messages.length; seq++) {
+    const x = r.messages[seq - 1]
+    if (!x || x.channel !== 'public' || x.author === 'system' || x.author === m.id) continue
+    if (x.author === 'user') {
+      tryEvent({ kind: 'user', seq: x.seq, authorId: 'user', summary: `用户发表了新消息（#${x.seq}）` }, x)
+    } else {
+      const evKind = x.replyTo ? 'reply' : 'message'
+      tryEvent({ kind: evKind, seq: x.seq, authorId: x.author, replyTo: x.replyTo, sourceSeq: x.sourceSeq, summary: `${x.name} 发表了新消息（#${x.seq}）` }, x)
+      if (x.versions?.length || x.output?.files?.length) {
+        const files = [...(x.versions || []).map(v => v.path), ...(x.output?.files || []).map(f => f.path)]
+        tryEvent({ kind: 'file', seq: x.seq, authorId: x.author, files, summary: `${x.name} 更新了文件（#${x.seq}）` }, x)
+      }
+    }
+    if (w.status !== 'active') break
+  }
+  if (w.status === 'active') {
+    for (const rev of r.revisions || []) {
+      if (rev.seq <= cut) continue
+      const x = r.messages[rev.seq - 1]
+      tryEvent({ kind: 'revision', seq: rev.seq, authorId: rev.author, label: rev.title, revisionId: rev.id, summary: `${x?.name || '成员'} 提交候选版本「${rev.title}」（#${rev.seq}）` }, x)
+      if (w.status !== 'active') break
+    }
+  }
+  if (w.status === 'active') {
+    for (const out of r.outcomes || []) {
+      if (out.seq <= cut) continue
+      const x = r.messages[out.seq - 1]
+      tryEvent({ kind: 'outcome', seq: out.seq, authorId: out.author, label: out.label, outcomeId: out.id, summary: `${x?.name || '成员'} 提交成果「${out.label}」（#${out.seq}）` }, x)
+      if (w.status !== 'active') break
+    }
+  }
+  if (w.status === 'active') {
+    for (const inv of r.invites || []) {
+      if (!inv.reviewSeq || inv.reviewSeq <= cut) continue
+      const x = r.messages[inv.reviewSeq - 1]
+      tryEvent({ kind: 'review', seq: inv.reviewSeq, authorId: inv.from, targetId: inv.to, summary: `${x?.name || '成员'} 复查了 #${inv.resultSeq}` }, x)
+      if (w.status !== 'active') break
+    }
+  }
+  return woke
+}
+
+export function catchUpWait(r, q, w, cut) {
+  ensureEventState(r)
+  if (!w || w.status !== 'waiting') return false
+  if (!Number.isSafeInteger(cut) || cut >= r.messages.length) return false
+  const m = r.members.find(x => x.id === w.memberId && !x.removed && !x.muted)
+  if (!m || (w.epoch && m.epoch !== w.epoch)) return false
+  let woke = false
+  for (const out of r.outcomes || []) {
+    if (out.seq <= cut || out.author !== w.target || out.label !== w.label) continue
+    const msg = r.messages[out.seq - 1]
+    if (msg && !visible(m, msg)) continue
+    if (w.last === out.id) continue
+    w.last = out.id
+    if (!w.repeat) w.status = 'triggered'
+    const fromName = r.members.find(x => x.id === out.author)?.name || '成员'
+    if (enqueue(r, m.id, { kind: 'wait', waitId: w.id, seq: out.seq, from: out.author, text: `等待的「${w.label}」已由 ${fromName} 提交（#${out.seq}）`, auto: true, key: `wait:${w.id}:${out.seq}` })) {
+      woke = true
+    }
+    if (w.status !== 'waiting') break
+  }
+  return woke
 }
 
 export function activeWaitCount(r) {

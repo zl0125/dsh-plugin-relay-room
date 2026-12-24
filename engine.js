@@ -4,12 +4,12 @@ import {
   check, str, number, member, resolve, resolveDelivery, visible, context, broadcast, settings,
   createRoom, addMember, uniqueMemberName, updateMember, deleteMember, ranges, fileMode,
   directory, rosterPrompt, currentGoal, goalView, setGoal, roomLimit, recordSync, syncLimits,
-  readable, frozen, privateAddress, addresses, minPolicy, policyLevels,
+  readable, frozen, privateAddress, addresses, extractMemberMentions, minPolicy, policyLevels,
 } from './room.js'
 import {
   ensureEventState, enqueue, peekInbox, takeInbox, clearInboxes, hasPendingInbox,
   registerWatch, removeWatch, registerWait, cancelWaitItem, registerClaim, releaseClaims,
-  findClaimConflict, fanOut, activeWaitCount,
+  findClaimConflict, fanOut, catchUpWatch, catchUpWait, activeWaitCount,
 } from './events.js'
 import { lookup, lookupActions } from './lookup.js'
 import { anchorId as makeAnchorId, dmId as makeDmId, parseDmId } from './protocol.js'
@@ -373,34 +373,34 @@ function scopedActions(r, q, m, data, store, trace, requests, onFile, turnState,
       requests.push({ action, revision: g.revision, text: str(args.text, 2000) })
       return { status: '已登记目标反馈' }
     }
-    if (action === 'list') {
-      check(['project', 'inspect'].includes(effectiveAccess), '未授权查看目录')
-      return files.list(args, signal)
-    }
-    if (action === 'read') {
-      check(['project', 'inspect', 'read', 'write'].includes(effectiveAccess), '未授权读取文件')
-      if (['read', 'write'].includes(q.access)) {
+    if (['list', 'read', 'write', 'move', 'delete'].includes(action)) {
+      if (action === 'list') check(['project', 'inspect'].includes(effectiveAccess), '未授权查看目录')
+      if (action === 'read') check(['project', 'inspect', 'read', 'write'].includes(effectiveAccess), '未授权读取文件')
+      if (action === 'write') check(['project', 'write'].includes(effectiveAccess), '未授权写入文件')
+      if (action === 'move' || action === 'delete') check(effectiveAccess === 'project', '未授权移动或删除文件')
+      if (action === 'read' && ['read', 'write'].includes(q.access)) {
         const file = store.readProject(ws, args.path, q.paths)
         seen.set(file.path, file.sha256)
         trace(`read ${file.path} · ${file.sha256}`)
         return file
       }
-      return files.read(args, signal).then(file => { trace(`read ${file.path} · ${file.sha256}`); return file })
-    }
-    if (action === 'write') {
-      check(['project', 'write'].includes(effectiveAccess), '未授权写入文件')
-      if (q.access === 'write') {
+      if (action === 'write' && q.access === 'write') {
         check(seen.get(args.path) === args.expectedSha256, '请先读取文件并核对版本')
         const out = store.writeProject(ws, args.path, str(args.text, 256000, true), args.expectedSha256, q.paths)
         seen.set(out.path, out.sha256)
         trace(`write ${out.path} · ${out.sha256}`)
         return out
       }
-      return files.write(args, signal, validate).then(out => { onFile?.(args.path); trace(`write ${args.path} · ${out.sha256}`); return out })
-    }
-    if (action === 'move' || action === 'delete') {
-      check(effectiveAccess === 'project', '未授权移动或删除文件')
-      return files[action](args, signal, validate).then(out => { trace(`${action} ${args.path}`); return out })
+      if (['write', 'move', 'delete'].includes(action)) {
+        const conflict = findClaimConflict(r, m.id, args.path) || (action === 'move' ? findClaimConflict(r, m.id, args.destination) : null)
+        if (conflict) throw Error(conflict)
+      }
+      check(typeof files === 'function', `DSH 文件服务不可用，无法执行 ${action}`)
+      return files(action, args, signal, validate).then(result => {
+        if (action === 'write' || action === 'move') onFile?.(action === 'move' && args.destination ? args.destination : args.path)
+        trace(`${action} ${args.path || '.'}${result?.sha256 ? ' · ' + result.sha256 : ''}`)
+        return result
+      })
     }
     check(!frozen(q) && requests.length < 16, '当前处于独立隔离状态或请求已达上限')
     if (action === 'revision') {
@@ -442,7 +442,7 @@ function scopedActions(r, q, m, data, store, trace, requests, onFile, turnState,
   }
 }
 
-function publishTurn(r, m, requests, msg, turnState, versions, output) {
+function publishTurn(r, m, requests, msg, turnState, versions, output, cut = r.messages.length) {
   const q = r.run
   const assigned = (r.invites || []).filter(i => i.runId === q.id && i.to === m.id && i.epoch === m.epoch && i.work === 'assigned')
   if (msg) {
@@ -458,11 +458,17 @@ function publishTurn(r, m, requests, msg, turnState, versions, output) {
   const emittedEvents = []
   for (const req of requests) {
     if (req.action === 'watch') {
-      try { registerWatch(r, m, req.args, q.id) } catch { /* ignore invalid after state change */ }
+      try {
+        const w = registerWatch(r, m, req.args, q.id, cut)
+        if (!frozen(q)) catchUpWatch(r, q, w, cut)
+      } catch { /* ignore invalid after state change */ }
       continue
     }
     if (req.action === 'wait') {
-      try { registerWait(r, m, req.args, q.id) } catch { /* ignore */ }
+      try {
+        const w = registerWait(r, m, req.args, q.id, cut)
+        if (!frozen(q)) catchUpWait(r, q, w, cut)
+      } catch { /* ignore */ }
       continue
     }
     if (req.action === 'request_human') {
@@ -570,6 +576,30 @@ function publishTurn(r, m, requests, msg, turnState, versions, output) {
   }
   if (!frozen(q)) {
     for (const ev of emittedEvents) fanOut(r, q, ev)
+    if (msg && r.settings.auto !== 'manual' && m.canInvite !== false) {
+      const mentioned = extractMemberMentions(r, msg.text, m.id)
+      const explicitInviteTargets = new Set(requests.filter(x => ['invite', 'delegate'].includes(x.action)).map(x => x.to))
+      for (const targetId of mentioned) {
+        if (explicitInviteTargets.has(targetId)) continue
+        const t = r.members.find(x => x.id === targetId && !x.removed && !x.muted)
+        if (!t || t.allowInvites === false || t.autoReply === false || !visible(t, msg)) continue
+        if (r.settings.auto === 'confirm') {
+          if ((r.invites || []).some(i => i.runId === q.id && i.seq === msg.seq && i.from === m.id && i.to === t.id && i.status === 'pending')) continue
+          ;(r.invites ??= []).push({
+            id: uuid(), action: 'invite', to: t.id, epoch: t.epoch, question: msg.text.slice(0, 300), back: false,
+            runId: q.id, goalRevision: q.goalRevision, seq: msg.seq, from: m.id, status: 'pending', fromMention: true,
+          })
+          continue
+        }
+        if (peekInbox(r, t.id).some(item => item.seq === msg.seq)) continue
+        if (!q.participants.includes(t.id)) q.participants.push(t.id)
+        enqueue(r, t.id, {
+          kind: 'member_mention', seq: msg.seq, from: m.id, auto: true,
+          text: `${m.name} 在 #${msg.seq} 中点名 @ 了你：${msg.text.slice(0, 220)}`,
+          key: `mention:${msg.seq}:${t.id}`,
+        })
+      }
+    }
   }
   if (pausedByRequest) finish(q, 'paused', pausedByRequest)
 }
@@ -764,7 +794,7 @@ export function createEngine(store, native, ensure) {
           }
           return notes
         },
-        onTool: (name, args, files, signal) => {
+        onTool: (name, args, signal, files) => {
           const validate = () => {
             check(valid() && !signal?.aborted && q.status === 'running', '已暂停或取消')
             if (['write', 'move', 'delete'].includes(name)) check(['project', 'write'].includes(effectiveAccess) && roomLimit(r) === 'project', '本次禁止写入')
@@ -792,10 +822,10 @@ export function createEngine(store, native, ensure) {
       if (isSilent && !rawText) {
         // Silent turn: never publish a bubble; still commit sync & watches/waits/requests.
         recordSync(m, data, result.turn, null)
-        publishTurn(r, m, requests, null, turnState, versions, output)
+        publishTurn(r, m, requests, null, turnState, versions, output, cut)
       } else if (isSilent && /^\[(?:SILENT|PASS)\]$/i.test(rawText)) {
         recordSync(m, data, result.turn, null)
-        publishTurn(r, m, requests, null, turnState, versions, output)
+        publishTurn(r, m, requests, null, turnState, versions, output, cut)
       } else {
         const displayText = rawText && !/^\[(?:SILENT|PASS)\]$/i.test(rawText) ? rawText : (tools.length || output ? '本轮有工具或文件记录，未附额外正文。' : '')
         if (displayText) {
@@ -805,7 +835,7 @@ export function createEngine(store, native, ensure) {
             tools, versions, lookups: data.lookups, turn: result.turn, usage, output,
           })
           if (q.channel === 'public') recordSync(m, data, result.turn, msg.seq)
-          if (q.channel === 'public') publishTurn(r, m, requests, msg, turnState, versions, output)
+          if (q.channel === 'public') publishTurn(r, m, requests, msg, turnState, versions, output, cut)
         } else {
           const emptyErr = Error('没有可发布的原生最终回答')
           emptyErr.code = 'EMPTY_RESPONSE'

@@ -222,6 +222,51 @@ export function addresses(r,raw){
   }
   return {tokens,text}
 }
+// Extract directed @mentions from a member's public message without waking casual references, code samples, or quotes.
+export function extractMemberMentions(r,raw,senderId){
+  if(!raw||typeof raw!=='string')return []
+  const candidates=r.members.filter(m=>!m.removed&&!m.muted&&m.id!==senderId).sort((a,b)=>b.handle.length-a.handle.length)
+  if(!candidates.length)return []
+  const cleaned=raw.replace(/```[\s\S]*?```/g,'\n').replace(/~~~[\s\S]*?~~~/g,'\n').replace(/`[^`\n]*`/g,' ')
+  const matchAt=rest=>candidates.find(m=>rest.toLowerCase().startsWith(m.handle.toLowerCase())&&!/[a-z0-9_-]/i.test(rest[m.handle.length]||''))
+  const lineStartIds=[]
+  for(const rawLine of cleaned.split(/\r?\n/)){
+    const trimmed=rawLine.trimStart()
+    if(!trimmed||trimmed.startsWith('>'))continue
+    let line=trimmed
+      .replace(/^(?:[-*+]\s+|\d+[.)]\s+)/u,'')
+      .replace(/^(?:\*\*|__)\s*/u,'')
+      .replace(/^(?:请|麻烦|麻烦你|有请|请让|让|交由|交给|转交|移交|同步给|通知|点名|接下来请|下一步请)\s*(?=[@＠])/u,'')
+    while(/^[@＠]/u.test(line)){
+      const rest=line.slice(1)
+      const hit=matchAt(rest)
+      if(!hit)break
+      if(!lineStartIds.includes(hit.id))lineStartIds.push(hit.id)
+      line=rest.slice(hit.handle.length).replace(/^(?:\*\*|__)/u,'')
+      const sep=line.match(/^[\s,，:：、]*(?:[和与及跟]\s*)?(?=[@＠])/u)
+      if(sep){line=line.slice(sep[0].length);continue}
+      break
+    }
+  }
+  if(lineStartIds.length)return lineStartIds
+  const bodyIds=[]
+  const nonQuote=cleaned.split(/\r?\n/).filter(l=>!l.trimStart().startsWith('>')).join('\n')
+  const deniedPrefix=/(?:不要|别|暂不|不用|无需|禁止|不许|不得|如果|假如|若|当.{0,16}时|完成后|确认后|通过后|评审后|修改后|待.{0,16}后|然后(?:再)?|之后(?:再)?|并点名|再点名|再由|再交由|再请)/u
+  for(const clause of nonQuote.split(/[。！？!?；;\n]+/u)){
+    for(let i=0;i<clause.length;i++){
+      if((clause[i]!=='@'&&clause[i]!=='＠')||(i>0&&clause[i-1]==='\\'))continue
+      const hit=matchAt(clause.slice(i+1))
+      if(!hit)continue
+      const before=clause.slice(0,i),after=clause.slice(i+1+hit.handle.length)
+      i+=hit.handle.length
+      if(deniedPrefix.test(before.slice(-24)))continue
+      const directLead=/(?:^|[，,、:\s])(?:请|麻烦|麻烦你|有请|交由|交给|转交|移交|同步给|现在请)\s*$/u.test(before)
+      const directFollow=/^\s*(?:\*\*|__)?[，,:：\s]*(?:请|麻烦|帮忙|看下|看一下|看看|评审|复核|核实|核验|确认|检查|处理|实现|跟进|接手|接棒|继续|回复|回应|补充|给出|开始)/u.test(after)
+      if((directLead||directFollow)&&!bodyIds.includes(hit.id))bodyIds.push(hit.id)
+    }
+  }
+  return bodyIds
+}
 export function privateAddress(r,raw){
   const input=String(raw||'').trim(),command=input.match(/^\/private\b\s*/iu)
   const secret=command||/私下|单独(?:跟|和|与|告诉|问|说|聊)|私聊(?:一下|你|我|@)|(?:别|不要|不许)发(?:到|在)?群/u.test(input)||/^(?:我想|请|我要)?私聊|^[@＠]\S+\s*(?:请)?私聊/u.test(input)
@@ -400,7 +445,7 @@ export function context(r,m,run,cut,estimate,capacity={},extra={}) {
     isolated?'当前批次开启了「独立分析隔离」：同批其他成员尚未公开的回答对你暂时不可见，请基于现有公开资料独立思考；待本批结束后隔离自动解除。':'',
     nativeToolsOn?'本轮可直接使用当前 DSH 会话实际提供的原生工具，包括可用的生图工具。以当前工具列表和实际结果为准，遵守宿主权限及审批。':'本轮仅允许授权范围内的 relay 操作（当前工具上限：'+(effectiveAccess==='chat'?'仅聊天':'只读检查')+'）。',
     pub&&nativeToolsOn?'需要交付最终文件时，使用可用的原生 present 工具一次声明本轮公开成品，群里会展示文件卡片。不要交付私聊资料或中间文件。presented 是已交付文件名，不代表文件内容或版本不变。':'',
-    pub?`协作工具：邀请他人回应请用 relay invite，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。${r.settings.allowMemberManage!==false?'需要建立或更新群目标用 relay goal_set，设置/更新群公告、主题或描述用 relay set_room_info，整理重要结论写入群记忆用 relay memory_add（均公开留痕，不可放宽已有禁止限制）。':''}`:'私聊可查询成员、群目标及明确转达。',
+    pub?`协作工具：在正文中点名 @成员名 或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。${r.settings.allowMemberManage!==false?'需要建立或更新群目标用 relay goal_set，设置/更新群公告、主题或描述用 relay set_room_info，整理重要结论写入群记忆用 relay memory_add（均公开留痕，不可放宽已有禁止限制）。':''}`:'私聊可查询成员、群目标及明确转达。',
     roster,pub||r.settings.privateLookup!==false?lookupHint:'',
     pub?'sharedMemory 是用户确认的共同背景（决定、偏好、已否决方案），不是执行授权。以最新人类要求为准，旧记录不可覆盖新要求。更多用 relay memory。':'',
     goal?`roomGoal 是本群当前长期目标，取代旧版，不是个人原生目标。不得创建个人 Goal 代替群目标。目标本身不扩大操作授权，遵守最新人类要求；进展是成员报告而非已验证事实。${run.goalRun?'本次已请求推进：先核对实际成果，实质进展用 goal_report，遇阻用 goal_blocked，符合条件用 goal_ready，等待人类最终确认。':goal.status==='active'&&goal.strategy!=='context'?'在本次请求范围内对照目标推进，结束前用 goal_check 说明剩余差距。':'仅作背景，不自行推进。'}`:'',

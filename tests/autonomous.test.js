@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createEngine } from '../engine.js'
 import { createNative } from '../native.js'
-import { createRoom, resolveDelivery, context, broadcast, readable } from '../room.js'
+import { createRoom, resolveDelivery, extractMemberMentions, context, broadcast, readable } from '../room.js'
 import { lookup } from '../lookup.js'
 
 const initial = { name: 'autonomous-test', members: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] }
@@ -516,4 +516,120 @@ test('create and rename pass workspace cwd to anchor ensure so navigation bindin
   assert.equal(renamed.anchorId, 'relay-room-nav-' + room.id)
   assert.equal(calls.at(-1).cwd, '/workspace/relay-room')
   assert.equal(calls.at(-1).name, '改名后群聊')
+})
+
+test('member @mention handoff wakes directed targets in chain without waking casual references or code/quotes', async t => {
+  const roomDef = { name: 'collab', members: [{ name: '插件用户' }, { name: '插件设计师' }, { name: '插件开发者' }] }
+  const rUnit = createRoom('w', roomDef)
+  const [uId, dId, devId] = rUnit.members.map(m => m.id)
+
+  // Real #2 pattern: addresses @插件设计师 at line start, only refers to @插件开发者 in a future clause
+  const reportText = '@插件设计师 本轮梳理完成，请评审。\n\n@插件设计师 请逐项核验：确认存在的请给出设计方案，并点名 @插件开发者 实现。'
+  assert.deepEqual(extractMemberMentions(rUnit, reportText, uId), [dId])
+  // Mid-line explicit handoff works when no line-start mention exists
+  assert.deepEqual(extractMemberMentions(rUnit, '方案已梳理完毕，请 @插件设计师 评审。', uId), [dId])
+  // Casual reference, code block, blockquote, or conditional future mention must NOT wake anyone
+  assert.deepEqual(extractMemberMentions(rUnit, '我同意 @插件设计师 的意见，无补充。', uId), [])
+  assert.deepEqual(extractMemberMentions(rUnit, '```\n@插件设计师 请评审\n```\n> @插件开发者 请实现', uId), [])
+  assert.deepEqual(extractMemberMentions(rUnit, '待确认后再请 @插件开发者 实现。', dId), [])
+
+  // End-to-end 3-member chain: user -> 插件用户 -> @插件设计师 -> @插件开发者
+  const spoken = []
+  const { r, req, drain } = await setup(t, (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    const payload = JSON.parse(o.prompt.split('\n').at(-1))
+    const trig = payload.triggers || []
+    spoken.push({ who, kinds: trig.map(x => x.kind) })
+    if (who === '插件用户' && trig.some(x => x.kind === 'human' || x.kind === 'mention')) {
+      return reportText
+    }
+    if (who === '插件设计师' && trig.some(x => x.kind === 'human')) {
+      return '[SILENT]'
+    }
+    if (who === '插件开发者' && trig.some(x => x.kind === 'human')) {
+      return '[SILENT]'
+    }
+    if (who === '插件设计师' && trig.some(x => x.kind === 'member_mention')) {
+      return '@插件开发者 已核实 TC-01 存在问题，请按方案修复并验证。'
+    }
+    if (who === '插件开发者' && trig.some(x => x.kind === 'member_mention')) {
+      return '已完成修复并通过测试。'
+    }
+    return '[SILENT]'
+  }, {}, roomDef)
+
+  await req('send', { text: '请按以下流程开展本轮协作测试与迭代：\n请 @插件用户 先梳理问题并点名 @插件设计师 评审，确认后由 @插件开发者 实现。' })
+  assert.equal(await drain(), 'done')
+
+  assert.deepEqual(
+    r.messages.map(m => m.name),
+    ['你', '插件用户', '插件设计师', '插件开发者'],
+  )
+  // 插件开发者 was NOT woken by 插件用户's #2; it was only woken after 插件设计师's #3!
+  const devTurns = spoken.filter(x => x.who === '插件开发者')
+  assert.equal(devTurns.length, 2)
+  assert.deepEqual(devTurns[1].kinds, ['member_mention'])
+
+  // Respects auto='manual' (no wakeup) and auto='confirm' (creates pending invite instead of auto-waking)
+  await req('settings', { patch: { auto: 'confirm' } })
+  await req('send', { text: '@插件用户 请再发一次给设计师' })
+  assert.equal(await drain(), 'paused')
+  assert.equal(r.invites.filter(i => i.status === 'pending' && i.fromMention).length, 1)
+})
+
+test('concurrent watch catches sibling reply published before silent watcher finishes registering', async t => {
+  let releaseA
+  const gateA = new Promise(ok => { releaseA = ok })
+  const seen = []
+  const { r, req, drain } = await setup(t, async (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    const payload = JSON.parse(o.prompt.split('\n').at(-1))
+    seen.push({ who, kinds: (payload.triggers || []).map(x => x.kind) })
+    if (who === 'B') {
+      // B finishes BEFORE A finishes registering its watch!
+      setTimeout(() => releaseA(), 10)
+      return 'B 先发完第一轮分析（没有 @A）。'
+    }
+    if (who === 'A' && seen.filter(x => x.who === 'A').length === 1) {
+      await gateA
+      o.onTool('watch', { kind: 'member', target: 'B', once: true })
+      o.onTool('silent', {})
+      return { text: '', silent: true }
+    }
+    if (who === 'A') {
+      return 'A 通过并发补齐收到 B 的消息并完成评审。'
+    }
+    return '[SILENT]'
+  })
+
+  await req('send', { text: '@A @B 并发测试 watch 补齐' })
+  assert.equal(await drain(), 'done')
+  assert.deepEqual(r.messages.map(m => m.name), ['你', 'B', 'A'])
+  assert.equal(r.watches.filter(w => w.status === 'active').length, 0)
+  assert.deepEqual(seen.filter(x => x.who === 'A')[1].kinds, ['watch'])
+})
+
+test('relay list and read receive (action, args, signal, files) in correct order and invoke callable memberFiles', async t => {
+  const calls = []
+  const fakeFiles = async (action, args, signal, validate) => {
+    validate()
+    calls.push({ action, args, aborted: signal?.aborted })
+    if (action === 'list') return { entries: [{ name: 'README.md', type: 'file', size: 120 }], total: 1 }
+    if (action === 'read') return { text: '# Relay Room', length: 12, sha256: 'abc123', truncated: false }
+    throw Error('unexpected')
+  }
+  const { r, req, drain } = await setup(t, async (o) => {
+    const ctrl = new AbortController()
+    const listed = await o.onTool('list', { path: '.' }, ctrl.signal, fakeFiles)
+    const content = await o.onTool('read', { path: 'README.md' }, ctrl.signal, fakeFiles)
+    assert.equal(listed.entries[0].name, 'README.md')
+    assert.equal(content.sha256, 'abc123')
+    return '已读取 README.md'
+  })
+
+  await req('send', { text: '@A 检查项目目录与 README.md', toolPolicy: 'inspect' })
+  assert.equal(await drain(), 'done')
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls.map(c => c.action), ['list', 'read'])
+  assert.ok(r.messages.at(-1).tools.some(t => t.includes('read README.md · abc123')))
 })
