@@ -97,6 +97,74 @@ function textBytes(text, max) {
   return Buffer.from(text)
 }
 
+function memberPolicy(m) {
+  const policy = { toolPolicy: m.toolPolicy === undefined ? 'project' : m.toolPolicy }
+  check(['chat', 'inspect', 'project'].includes(policy.toolPolicy), '无效的成员工具范围')
+  for (const key of ['participate', 'canWatch', 'autoReply', 'allowDelegation']) {
+    check(m[key] === undefined || typeof m[key] === 'boolean', `${key} 需要开关值`)
+    policy[key] = m[key] ?? true
+  }
+  return policy
+}
+
+function upgradeRoom(r) {
+  check(r.settings && typeof r.settings === 'object' && !Array.isArray(r.settings) &&
+    Array.isArray(r.members) && Array.isArray(r.messages), '旧群聊结构无效，无法升级')
+  const s = r.settings
+  for (const key of ['defaultMode', 'routerModel', 'routerEffort', 'rounds', 'sticky', 'budget', 'minutes', 'routing', 'routerHistory']) delete s[key]
+  s.auto ??= 'auto'
+  check(['manual', 'confirm', 'auto'].includes(s.auto), '旧群邀请设置无效')
+  for (const key of ['allowWatch', 'allowDelegate', 'allowReview', 'allowMemberManage']) {
+    s[key] ??= true
+    check(typeof s[key] === 'boolean', `${key} 需要开关值`)
+  }
+  s.autoLimit ??= 50
+  check(Number.isSafeInteger(s.autoLimit) && s.autoLimit >= 1 && s.autoLimit <= 1000, '自动发言上限无效')
+  for (const m of r.members) Object.assign(m, memberPolicy(m))
+  for (const key of ['invites', 'waits', 'outcomes']) {
+    r[key] ??= []
+    check(Array.isArray(r[key]), '旧群协作记录无效')
+  }
+  const reason = '升级已停止旧版调度，请核对未完成的消息、协作和实际操作，必要时重新发起。'
+  let needsReview = ['running', 'paused', 'stopping'].includes(r.run?.status) || !!r.run?.inflight?.length
+  for (const row of r.messages) {
+    const d = row.delivery
+    if (!d) continue
+    if (['queued', 'recognizing', 'approval'].includes(d.state)) {
+      needsReview = true
+      d.state = 'failed'
+      d.reason = reason
+    }
+    for (const key of ['plan', 'stamp', 'until', 'selection', 'result']) delete d[key]
+  }
+  for (const i of r.invites) {
+    if (i.status !== 'pending' && !['assigned', 'submitted', 'unconfirmed'].includes(i.work)) continue
+    needsReview = true
+    if (i.status === 'pending') i.status = 'cancelled'
+    if (i.work) { i.previousWork = i.work; i.work = 'cancelled' }
+    i.reason = reason
+  }
+  for (const w of r.waits) if (w.status === 'waiting') {
+    needsReview = true
+    w.status = 'cancelled'
+    w.reason = reason
+  }
+  for (const goal of [...(r.goalHistory ?? []), r.goal]) if (goal) {
+    delete goal.rounds
+    if (goal.usage) delete goal.usage.rounds
+    if (goal.lastRun) delete goal.lastRun.round
+  }
+  if (r.goal?.status === 'active' && r.goal.strategy !== 'context') {
+    r.goal.status = 'paused'
+    needsReview = true
+  }
+  delete r.run
+  delete r.topic
+  delete r.lastPublic
+  r.migration = { at: Date.now(), fromRev: r.rev, needsReview, reason: needsReview ? reason : '' }
+  Object.assign(r, { schemaVersion: 2, inboxes: {}, watches: [], claims: [] })
+}
+
 export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay-room')) {
   let db, closed = false
   check(path.isAbsolute(privateRoot), '缺少可信 DSH 数据目录')
@@ -218,13 +286,46 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     })
   }
   function load(wid, rid) {
-    return use(wid, b => {
+    let previous
+    const result = use(wid, b => {
       const h = current(b, rid)
-      const file = path.join(roomDir(b, rid), h.token + '.room')
-      const room = JSON.parse(open(b.secret, `room:${rid}:${h.token}`, read(file, 128 * MiB + 28)))
+      const dir = roomDir(b, rid), file = path.join(dir, h.token + '.room')
+      const bytes = read(file, 128 * MiB + 28)
+      const room = JSON.parse(open(b.secret, `room:${rid}:${h.token}`, bytes))
       check(room.id === rid && room.rev === h.rev, '房间版本与索引不一致')
+      if (room.schemaVersion === 2) return room
+      check(room.schemaVersion === undefined || room.schemaVersion === 1, '无法读取此版本的群聊，请升级插件')
+      check(room.workspaceId === wid, '群聊与工作区绑定不匹配')
+      // Keep the original token (part of the authenticated data). A prior failed
+      // upgrade may have left a backup; only reuse an exact, regular-file copy.
+      const backup = path.join(directory(dir, 'backups', true), h.token + '.room')
+      if (!stat(backup)) create(backup, bytes)
+      check(read(backup, bytes.length).equals(bytes), '群聊升级备份校验失败，已保留原数据')
+      upgradeRoom(room)
+      room.rev = commit(b, room, h, dir)
+      previous = file
       return room
     }, true)
+    discard(previous)
+    return result
+  }
+  function commit(b, room, h, dir) {
+    const rid = room.id, next = (h?.rev ?? 0) + 1
+    const token = randomUUID()
+    const payload = textBytes(JSON.stringify({ ...room, rev: next }), 128 * MiB)
+    const label = JSON.stringify({ id: rid, name: room.name, archived: !!room.archived, dissolved:!!room.dissolved,
+      anchorId: room.anchorId, pinned: !!room.settings?.pinned, muted: !!room.settings?.muted,
+      hidePrivateSessions: room.settings?.hidePrivateSessions!==false, rev:next,
+      lastSeq: room.messages?.findLast(x=>x.channel==='public')?.seq || 0 })
+    // Only a fully flushed snapshot can become the trusted committed head.
+    create(path.join(dir, token + '.room'), seal(b.secret, `room:${rid}:${token}`, payload))
+    db.prepare('INSERT OR REPLACE INTO heads VALUES(?,?,?,?,?)').run(b.sid, rid, next, token, seal(b.secret, `label:${rid}:${token}`, label))
+    return next
+  }
+  function discard(previous) {
+    if (previous) {
+      try { validateFile(previous, Infinity); fs.unlinkSync(previous) } catch { /* Unreferenced ciphertext is never loaded. */ }
+    }
   }
   function save(wid, room) {
     let previous
@@ -232,24 +333,12 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       const rid = room.id
       const h = head(b, rid)
       check((room.rev ?? 0) === (h?.rev ?? 0), '群聊版本冲突，请刷新后再试')
-      const next = (h?.rev ?? 0) + 1
       const dir = roomDir(b, rid, !h)
       if (h) previous = path.join(dir, h.token + '.room')
-      const token = randomUUID()
-      const payload = textBytes(JSON.stringify({ ...room, rev: next }), 128 * MiB)
-      const label = JSON.stringify({ id: rid, name: room.name, archived: !!room.archived, dissolved:!!room.dissolved,
-        anchorId: room.anchorId, pinned: !!room.settings?.pinned, muted: !!room.settings?.muted,
-        hidePrivateSessions: room.settings?.hidePrivateSessions!==false, rev:next,
-        lastSeq: room.messages?.findLast(x=>x.channel==='public')?.seq || 0 })
-      // Only a fully flushed snapshot can become the trusted committed head.
-      create(path.join(dir, token + '.room'), seal(b.secret, `room:${rid}:${token}`, payload))
-      db.prepare('INSERT OR REPLACE INTO heads VALUES(?,?,?,?,?)').run(b.sid, rid, next, token, seal(b.secret, `label:${rid}:${token}`, label))
-      return next
+      return commit(b, room, h, dir)
     }, true)
     room.rev = rev
-    if (previous) {
-      try { validateFile(previous, Infinity); fs.unlinkSync(previous) } catch { /* Unreferenced ciphertext is never loaded. */ }
-    }
+    discard(previous)
     return room
   }
   function original(root,relative) {
@@ -421,7 +510,7 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       const hint = typeof m.hint === 'string' ? m.hint.trim() : ''
       check(provider.length <= 256 && model.length <= 256 && effort.length <= 256 && hint.length <= 3000, '成员配置超出长度限制')
       check(Boolean(provider) === Boolean(model), '提供方和模型须同时选择或同时留空')
-      return { name: mname, provider, model, effort: model ? effort : '', hint }
+      return { name: mname, provider, model, effort: model ? effort : '', hint, ...memberPolicy(m) }
     })
     return { id, name, desc, members }
   }
@@ -429,21 +518,23 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     const writing = op && op.mode && op.mode !== 'list'
     const conn = database(writing)
     const readCurrent = () => {
-      if (!conn) return structuredClone(defaultTemplates)
+      if (!conn) return defaultTemplates.map(normalizeTemplate)
       conn.exec('CREATE TABLE IF NOT EXISTS room_templates (id INTEGER PRIMARY KEY, data TEXT NOT NULL) STRICT')
       const row = conn.prepare('SELECT data FROM room_templates WHERE id=1').get()
-      if (!row) return structuredClone(defaultTemplates)
+      if (!row) return defaultTemplates.map(normalizeTemplate)
       try {
         const parsed = JSON.parse(row.data)
-        return Array.isArray(parsed) ? parsed : structuredClone(defaultTemplates)
-      } catch { return structuredClone(defaultTemplates) }
+        if (Array.isArray(parsed)) return parsed.map(normalizeTemplate)
+      } catch { /* Never overwrite unreadable user templates on the next save. */ }
+      throw Error('群聊模板格式无效，请核对原始数据')
+    }
+    if (op?.mode === 'reset') {
+      conn.exec('CREATE TABLE IF NOT EXISTS room_templates (id INTEGER PRIMARY KEY, data TEXT NOT NULL) STRICT')
+      conn.prepare('DELETE FROM room_templates WHERE id=1').run()
+      return defaultTemplates.map(normalizeTemplate)
     }
     const list = readCurrent()
     if (!writing) return list
-    if (op.mode === 'reset') {
-      conn.prepare('DELETE FROM room_templates WHERE id=1').run()
-      return structuredClone(defaultTemplates)
-    }
     let next
     if (op.mode === 'save') {
       const item = normalizeTemplate(op.template)

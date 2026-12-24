@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Relay Room · AI group chat",
-    "description": "Right-click a workspace → AI 群聊 · 开启与管理. Add members in the right sidebar and open the group to compare independent answers or run a review. Members use their native tools by default and may edit files. Model providers receive context and may charge per turn. Private and group replies share a session per member. Disabling the plugin keeps .relay-room data.",
+    "description": "Right-click a workspace → New / Manage group chat to run autonomous multi-agent discussions in native DSH sessions. Messages without @ go to all active participating members, who decide whether to reply, stay silent, or watch follow-up events; explicit @ targets specific members. No external routing model or preset chat modes. Native tools are enabled by default; switch to chat-only to prevent edits. Disabling keeps .relay-room data.",
     "detail": "docs/screenshots/preview.md"
   }
 }

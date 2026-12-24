@@ -1,4 +1,4 @@
-    const CLIENT_API_VERSION = 2;
+    const CLIENT_API_VERSION = 3;
     const ANCHOR_PREFIX = 'relay-room-nav-';
     const DM_PREFIX = 'relay-dm-';
     const isRoom = id => /^relay-room-nav-[0-9a-f-]{36}$/i.test(id || '');
@@ -30,9 +30,9 @@
     const toggle = (a,k)=>a.includes(k)?a.filter(v=>v!==k):[...a,k];
     const keyOf = m=>`${m.provider}/${m.model}`;
     const modelLabel=m=>`${m.model} · ${m.provider} · ${m.effort||'默认强度'}`;
-    const makeMember = (models,name,source)=>{const model=source||models.find(m=>m.default)||models[0];return {name,provider:model?.provider||'',model:model?.model||'',effort:model?.effort||'',hint:''}};
+    const makeMember = (models,name,source)=>{const model=source||models.find(m=>m.default)||models[0];return {name,provider:model?.provider||'',model:model?.model||'',effort:model?.effort||'',hint:'',participate:true,canWatch:true,autoReply:true,canInvite:true,allowInvites:true,canDirect:true,allowDelegation:true,toolPolicy:'project'}};
     const memberName = list=>Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ').find(n=>!list.some(m=>m.name===n))||'AI'+(list.length+1);
-    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||'',agentPreset:m.agentPreset||''});
+    const pickMember = m=>({name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||'',agentPreset:m.agentPreset||'',participate:m.participate!==false,canWatch:m.canWatch!==false,autoReply:m.autoReply!==false,canInvite:m.canInvite!==false,allowInvites:m.allowInvites!==false,canDirect:m.canDirect!==false,allowDelegation:m.allowDelegation!==false,toolPolicy:m.toolPolicy||'project'});
     const presetCopy=new Map([
       ['standard',['标准模式','处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。']],
       ['chat',['聊天模式','接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。']],

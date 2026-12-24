@@ -105,7 +105,7 @@
                 btn(selectedId===item.id?'已选':loading===item.id?'读取中…':'选择',()=>pick(item),selectedId===item.id?'sel':'bare accent',Boolean(loading),{key:item.id})
               ))
             ),
-            sub('将使用 DSH 原生分支（fork）复制截至最近已完成轮次的上下文，原对话不受影响。'));
+            sub('将使用 DSH 原生分支（fork）复制最近已完成的对话上下文，原对话不受影响。'));
         }
         function pickDiverseModels(models,count){
           if(!models.length)return Array.from({length:count},()=>null);

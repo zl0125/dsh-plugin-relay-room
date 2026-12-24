@@ -41,7 +41,7 @@ export function lookup(r,m,can,store,action,a,data){
   const audit=(rows,kind=action)=>{
     if(data)(data.lookups??=[]).push({kind,seqs:rows.map(x=>x.seq),at:Date.now()})
   }
-  const attachments=r.files.filter(f=>allowed(f.seq)&&(!data?.blind||data.files.some(x=>x.id===f.id)))
+  const attachments=r.files.filter(f=>allowed(f.seq)&&(!(data?.isolated||data?.blind)||data.files.some(x=>x.id===f.id)))
   const ids=new Set(attachments.map(f=>f.id))
   const meta=x=>({seq:x.seq,at:x.at,author:x.author,name:x.name,topicId:x.topicId,
     replyTo:allowed(x.replyTo)?x.replyTo:undefined,source:allowed(x.sourceSeq)?x.sourceSeq:undefined,

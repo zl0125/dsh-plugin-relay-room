@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import {createEngine} from '../engine.js'
 import {lookup} from '../lookup.js'
 import {createNative} from '../native.js'
-import {classify} from '../intent.js'
 import {memberFiles} from '../member-files.js'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -99,24 +98,13 @@ test('derived work and version lookups cannot disclose inaccessible evidence or 
   const versions=ask('revisions',4);assert.equal(versions.length,1);assert.equal(versions[0].base,undefined);assert.equal(versions[0].adopted,true)
   m.grants.push([1,1]);assert.equal(ask('work',4)[0].versions[0].path,'secret.txt')
 })
-test('natural addressees narrow dispatch without turning references into invitations',()=>{
-  const r=createRoom('w',{name:'room',members:['GPT','DeepSeek','Gemini','GPT4'].map(name=>({name}))})
-  const [g,d,f,g4]=r.members.map(x=>x.id)
-  const plan=route(r,{text:'GPT 提出意见，DeepSeek 修改并反馈'})
-  assert.equal(plan.mode,'collab');assert.deepEqual(plan.ids,[g,d]);assert.deepEqual(plan.eligible,[g,d])
-  assert.deepEqual(route(r,{text:'GPT和Gemini一起分析'}).ids,[g,f])
-  assert.deepEqual(route(r,{text:'GPT4 你怎么看 DeepSeek 的意见'}).ids,[g4])
-  assert.deepEqual(route(r,{text:'@Gemini GPT 提出意见，DeepSeek 修改并反馈'}).ids,[f])
-  assert.equal(route(r,{text:'@GPT @DeepSeek 不要只讨论，直接修改后互相复查'}).mode,'collab')
-  assert.equal(route(r,{text:'@all 只讨论如何修改并复查'}).access,'inspect')
-})
 test('ordinary questions obey goal limits without changing global completion state',async t=>{
   const {r,req,end}=await setup(t,o=>{
     assert.equal(o.nativeTools(),false);assert.equal(o.mode,'inspect')
     o.onTool('goal_ready',{text:'已核对'});return '认可'
   })
   await req('goalSave',{revision:0,objective:'检查项目',requirements:'禁止修改文件',strategy:'discussion'})
-  await req('preview',{text:'@A 看一下'});assert.equal(r.access,'inspect')
+  assert.equal(route(r,{text:'@A 看一下'}).access,'inspect')
   await req('send',{text:'@A 看一下'});assert.equal(await end(),'done');assert.equal(r.goal.status,'active')
   await assert.rejects(req('send',{text:'@A 更新',access:'write',paths:['x'],confirmed:true}),/限制/)
 })
@@ -125,20 +113,9 @@ test('shared memories require both source and confirmation; retirement stops inj
   const {r,req,end}=await setup(t,o=>{seen.push(o.onTool('memory'));return '[PASS]'})
   await req('opinion',{text:'old'});await req('add',{member:{name:'C'}})
   await req('remember',{source:1,kind:'决定',text:'保留原生能力'})
-  await req('send',{text:'@all hello',mode:'once'});await end()
+  await req('send',{text:'@all hello'});await end()
   assert.equal(seen[0][0].text,'保留原生能力');assert.deepEqual(seen[2],[])
   await req('forget',{seq:r.memory[0].seq});await req('send',{text:'@A hello'});await end();assert.deepEqual(seen.at(-1),[])
-})
-test('a confirmed phase change retains the topic and limits; an ordinary continue does not elevate',async t=>{
-  const {r,req,end,runs}=await setup(t,()=> '[PASS]')
-  await req('send',{text:'@all 先只讨论，不要改代码'});await end()
-  const topicId=r.topic.id,deadline=r.topic.deadline
-  await req('preview',{text:'直接修改后互相检查',topicId});assert.equal(r.access,'inspect')
-  await req('send',{text:'直接修改后互相检查',topicId,implement:true,confirmed:true});await end()
-  assert.equal(r.run.mode,'collab');assert.equal(r.run.access,'project');assert.equal(r.run.used,4);assert.equal(r.run.deadline,deadline)
-  assert.match(runs.at(-1).prompt,/确认由讨论转入实施/)
-  await req('settings',{patch:{notice:'禁止修改文件'}})
-  await assert.rejects(req('send',{text:'修改',topicId,implement:true,confirmed:true}),/不能进入实施/)
 })
 test('a three-way wait cycle is rejected before any extra subscription is created',async t=>{
   const {r,req}=await setup(t,()=> '[PASS]');await req('add',{member:{name:'C'}})
@@ -166,7 +143,7 @@ test('shared goal is persistent context, not a session goal; old material is sep
   },{save(ws,x){x.rev++;saved=JSON.parse(JSON.stringify(x))}})
   await req('opinion',{text:'early-only'})
   await req('goalSave',{revision:0,objective:'long-term',refs:[1]})
-  await assert.rejects(req('goalStart',{revision:1,confirmed:true}),/确认/)
+  await assert.rejects(req('goalStart',{revision:1,confirmed:true}),/随讨论推进|有界自动推进/)
   assert.equal(runs.length,0)
   await req('add',{member:{name:'C'}});await req('add',{member:{name:'D'},shareGoal:false})
   await req('send',{text:'@all hello',mode:'once'});await end()
@@ -207,97 +184,33 @@ test('goal blocker pauses, human resume uses original budget and excludes unshar
   await req('goalStart',{revision:1,confirmed:true});assert.equal(await end(),'paused',r.run.reason)
   assert.equal(r.goal.status,'blocked');assert.equal(r.run.participants.length,2)
   await assert.rejects(req('goalSave',{revision:1,objective:'new'}),/停止/)
-  await req('control',{command:'supplement',text:'选第二种'})
-  await req('control',{command:'resume'});assert.equal(await end(),'done',r.run.reason)
-  assert.equal(r.goal.usage.turns,3);assert.equal(runs.length,3);assert.equal(r.run.reason,'达到发言额度')
-  assert.match(runs[1].prompt,/选第二种/);assert.equal(r.goal.status,'active')
-})
-test('ordinary input does not requeue speakers; directed response keeps mode and original budget',async t=>{
-  let release
-  const {req,r,runs,end}=await setup(t,(_,i)=>i===1?new Promise(ok=>release=ok):'[PASS]')
-  await req('settings',{patch:{budget:5}})
-  await req('send',{text:'@all 设计',mode:'discuss'})
-  await new Promise(ok=>setImmediate(ok));await req('get')
-  const {id,deadline}=r.run,queue=[...r.run.queue]
-  await req('control',{command:'pause',runId:id})
-  await req('control',{command:'supplement',text:'独立分析只是举例，不要修改代码'})
-  await req('control',{command:'opinion',text:'我更喜欢第二个'})
-  assert.deepEqual(r.run.queue,queue);assert.equal(r.run.access,'inspect');assert.equal(r.run.status,'paused')
-  await req('control',{command:'respond',text:'@A 请再解释一下'})
-  assert.equal(r.run.id,id);assert.equal(r.run.mode,'discuss');assert.deepEqual(r.run.queue,[r.members[0].id])
-  release('[PASS]');await end();await req('control',{command:'resume'});assert.equal(await end(),'done')
-  assert.equal(runs.length,3);assert.match(runs[2].prompt,/用户补充/);assert.match(runs[2].prompt,/用户请你回应/)
-  const topicId=r.topic.id
-  await req('opinion',{text:'我再想想'});assert.equal(runs.length,3)
-  await req('settings',{patch:{defaultPolicy:'chat'}})
-  await req('preview',{topicId,text:'继续'});assert.equal(r.access,'chat')
-  await req('settings',{patch:{defaultPolicy:'project'}})
-  await req('preview',{topicId,text:'继续'});assert.equal(r.access,'inspect')
-  await req('send',{topicId,text:'继续',toolPolicy:'project'});await end()
-  assert.equal(r.run.deadline,deadline);assert.equal(r.run.used,5);assert.equal(r.run.access,'inspect');assert.match(runs[3].prompt,/originalTopic/)
-  await assert.rejects(req('send',{topicId,text:'继续'}),/额度/)
-  await req('endTopic',{topicId});assert.ok(!r.topic)
-})
-test('silent public notes never restart stopped topics or trigger a model',async t=>{
-  const {r,req,runs,end}=await setup(t,()=> '[PASS]')
-  await req('opinion',{text:'@all 仅记录，不讨论'});assert.equal(runs.length,0)
-  await req('send',{text:'@all 讨论'});await req('control',{command:'stop'});await end()
-  const n=runs.length
-  await req('opinion',{text:'继续讨论只是例子'});assert.equal(runs.length,n)
-  await assert.rejects(req('send',{topicId:r.topic.id,text:'继续'}),/停止/)
-})
-test('mode preview is read-only; overrides, narrower permissions and conflicts match dispatch',async t=>{
-  const {r,req,runs,end}=await setup(t,(o,i)=>{
-    assert.equal(o.nativeTools(),false)
-    if(i<=4)assert.throws(()=>o.onTool('invite',{target:'B',question:'more'}),/一轮/)
-    return `reply-${i}`
-  })
-  const draft={text:'@all 互相讨论，不要修改代码',mode:'once',toolPolicy:'project',saveDefault:true}
-  const rev=r.rev
-  await req('preview',draft)
-  assert.equal(r.rev,rev);assert.equal(r.mode,'once');assert.equal(r.access,'inspect');assert.equal(runs.length,0)
-  assert.equal(r.messageLimit,'inspect')
-  await req('send',draft);assert.equal(await end(),'done');assert.deepEqual(r.run.participants,r.ids)
-  assert.equal(r.settings.defaultPolicy,'inspect')
-  assert.equal(r.settings.defaultMode,'once');assert.doesNotMatch(runs[1].prompt,/reply-1/)
-  await req('send',{text:'@all 讨论',mode:'sequence',toolPolicy:'chat'});assert.equal(await end(),'done')
-  assert.match(runs[3].prompt,/reply-3/);assert.equal(r.run.access,'chat');assert.equal(r.run.used,2)
-  assert.equal(r.settings.defaultPolicy,'inspect')
-  await req('preview',{text:'@A 再看看'});assert.equal(r.access,'inspect');assert.equal(r.messageLimit,'project')
-  await assert.rejects(req('preview',{text:'@A --parallel 看看',mode:'sequence'}),/冲突/)
-  await assert.rejects(req('send',{text:'@A 看看',targets:['B']}),/冲突/)
-  assert.equal(route(r,{text:'@all 不要独立分析，互相讨论',mode:'auto'}).mode,'discuss')
-  assert.equal(route(r,{text:'@all 每人只回答一次'}).mode,'once')
-  assert.equal(route(r,{text:'@all 讨论',action:'send'}).mode,'once')
-  assert.equal(route(r,{text:'你们各自说说自己的观点'}).mode,'parallel')
-  const ordered=route(r,{text:'B 先说，A 再补充'})
-  assert.equal(ordered.mode,'sequence');assert.deepEqual(ordered.ids,['B','A'].map(handle=>r.members.find(m=>m.handle===handle).id))
-  assert.equal(route(r,{text:'A 负责开发，B 负责检查'}).mode,'collab')
-  await req('send',{text:'@A 继续',mode:'auto',toolPolicy:'chat',saveDefault:true});await end()
-  assert.equal(r.settings.defaultPolicy,'chat')
-  await req('preview',{text:'@all 请执行修改'});assert.equal(r.access,'chat')
-  await req('send',{text:'@A 再检查'});await end();assert.equal(r.run.access,'chat')
+  await req('send',{text:'@B 选第二种'})
+  assert.equal(await end(),'done',r.run.reason)
+  assert.equal(r.goal.usage.turns,3);assert.equal(runs.length,3)
+  assert.match(runs.at(-1).prompt,/选第二种/)
 })
 test('refinement exposes a candidate without adopting it; collaboration waits for a named result',async t=>{
   const {r,req,runs,end}=await setup(t,(o,i)=>{
+    const who=o.roster.match(/当前身份：@(\S+?)。/)[1]
     if(i===1)o.onTool('revision',{title:'v1',text:'improved'})
-    if(o.prompt.includes('持续协作：')&&!o.prompt.includes('submitted')){
-      if(o.prompt.includes('当前身份：@A'))o.onTool('wait',{target:'B',label:'design'})
+    if(o.prompt.includes('开始协作')&&!o.prompt.includes('submitted')){
+      if(who==='A')o.onTool('wait',{target:'B',label:'design'})
       else o.onTool('outcome',{label:'design',text:'submitted'})
       return 'update'+i
     }
     return i===1?'update':'[PASS]'
   })
-  await req('send',{text:'改进',mode:'refine'});assert.equal(await end(),'done',r.run.reason)
+  await req('send',{text:'@A 改进'});assert.equal(await end(),'done',r.run.reason)
+  await req('send',{text:'@B 看方案'});assert.equal(await end(),'done',r.run.reason)
   assert.match(runs[1].prompt,/"candidate":\{"id"/);assert.equal(r.adopted,null)
-  await req('send',{text:'@A @B 协作',mode:'collab'});assert.equal(await end(),'done')
-  assert.equal(r.waits[0].status,'triggered');assert.equal(runs.filter(o=>o.prompt.includes('请检查 B 提交的「design」：submitted')).length,1)
+  await req('send',{text:'@A @B 开始协作'});assert.equal(await end(),'done')
+  assert.equal(r.waits[0].status,'triggered');assert.ok(runs.some(o=>o.prompt.includes('submitted')))
 })
 test('natural collaboration keeps native tools; outcomes, rework and reviews refer to exact handoffs',async t=>{
   let version='v1'
   const {r,req,end,runs}=await setup(t,(o,i)=>{
     assert.equal(o.nativeTools(),true)
-    const data=JSON.parse(o.prompt.split('\n').at(-1)),item=data.handoffs[0]
+    const data=JSON.parse(o.prompt.split('\n').at(-1)),item=data.handoffs?.[0]
     if(i===1)o.onTool('delegate',{target:'B',task:'修复布局'})
     if(i===2||i===4){
       assert.equal(item.action,'outcome')
@@ -308,39 +221,20 @@ test('natural collaboration keeps native tools; outcomes, rework and reviews ref
     if(i===3||i===5){
       assert.equal(item.action,'review');assert.match(o.prompt,/view.js/)
       o.onTool('review',{id:item.id,verdict:i===3?'rework':'pass',text:i===3?'再修窄屏':'核对通过'})
+      if(i===5)o.onTool('invite',{target:'B',question:'确认最终文件状态'})
     }
-    if(i===6)version='external'
+    if(i===6){version='external';o.onFile('view.js')}
     return i<=5?'第'+i+'次':'[PASS]'
   },{readProject(){return {sha256:version}}})
-  const text='@A @B 一起讨论优化项目，A 提出意见，B 修改，反馈给 A 复查'
-  await req('preview',{text});assert.equal(r.mode,'collab');assert.equal(runs.length,0)
+  const text='@A 一起讨论优化项目，A 提出意见，委派 B 修改并复查'
   await req('send',{text});assert.equal(await end(),'done',r.run.reason)
-  assert.deepEqual(r.invites.map(i=>i.work),['rework','pass']);assert.equal(r.invites[1].parentId,r.invites[0].id)
+  assert.deepEqual(r.invites.filter(i=>i.work).map(i=>i.work),['rework','pass']);assert.equal(r.invites[1].parentId,r.invites[0].id)
   assert.equal(r.invites[1].stale,true);assert.ok(r.messages.some(x=>x.text.includes('原结论不代表当前版本')))
-  assert.equal(route(r,{text:'@all 只讨论如何修改和复查'}).mode,'discuss')
-  assert.equal(route(r,{text:'@all 修改后互相检查',mode:'once'}).mode,'once')
   const split='@all A 只检查，B 负责修改，修改后互相反馈'
   assert.equal(route(r,{text:split}).access,'project')
   assert.equal(route(r,{text:split+'。目前所有人都不要修改'}).access,'inspect')
   assert.equal(route(r,{text:'@all 不要只讨论，直接修改后互相复查'}).access,'project')
   assert.equal(route(r,{text:'@all 不要读取项目目录'}).access,'chat')
-})
-test('a supplement can start work in place; casual replies do not certify work',async t=>{
-  let release,assigned=false,attempts=0,checked=false
-  const {r,req,end,runs}=await setup(t,(o,i)=>{
-    if(i===1)return new Promise(ok=>release=ok)
-    if(!o.prompt.includes('现在直接改吧'))return '[PASS]'
-    if(o.prompt.includes('当前身份：@B')&&!assigned){assigned=true;o.onTool('delegate',{target:'A',task:'更新说明'});return '请处理'}
-    if(o.prompt.includes('当前身份：@A')&&assigned&&attempts<2)return ++attempts===1?'我先看看':'已修改，请复查'
-    if(o.prompt.includes('未明确提交')){assert.equal(attempts,2);assert.match(o.prompt,/当前身份：@B/);checked=true}
-    return '[PASS]'
-  })
-  await req('send',{text:'@all 讨论方案'});await new Promise(ok=>setImmediate(ok));await req('get')
-  const {id,deadline}=r.run
-  await req('control',{command:'supplement',text:'现在直接改吧，改好后互相检查'})
-  assert.equal(r.run.mode,'collab');assert.equal(r.run.id,id);assert.equal(r.run.deadline,deadline)
-  release('[PASS]');assert.equal(await end(),'done',r.run.reason)
-  assert.ok(checked);assert.equal(r.invites[0].work,'unconfirmed');assert.match(runs[2].prompt,/humanUpdates/)
 })
 async function setup(t,fn,extra={}){
   const runs=[]
@@ -377,7 +271,8 @@ test('full room roster is visible even when only A is in this turn; invite and d
 test('one Session, private text excluded from public context, idempotent dispatch',async t=>{
   const {runs,req,end}=await setup(t,(_,i)=>['secret','firstAnswer','secondAnswer'][i-1])
   await req('send',{text:'confidential',targets:['A'],channel:'private'});await end()
-  const b={text:'@all hi',mode:'sequence',opId:'same'};await req('send',b);await end();await req('send',b)
+  const b={text:'@A hi',opId:'same'};await req('send',b);await end();await req('send',b)
+  await req('send',{text:'@B hi'});await end()
   assert.equal(runs.length,3);assert.equal(runs[0].sessionId,runs[1].sessionId);assert.notEqual(runs[1].sessionId,runs[2].sessionId)
   assert.match(runs[2].prompt,/firstAnswer/);assert.doesNotMatch(runs[2].prompt,/secret|confidential/)
 })
@@ -390,7 +285,7 @@ test('private member relays only the explicit text to one public recipient, resp
       return '我会替你转达。'
     }
     assert.equal(o.channel,'public')
-    assert.match(o.prompt,/"currentRequest":"请为我画一只蓝色的猫"/)
+    assert.match(o.prompt,/"text":"请为我画一只蓝色的猫"/)
     assert.doesNotMatch(o.prompt,/私聊口令777|不要公开这句话/)
     return '我来画一只蓝猫。'
   })
@@ -500,32 +395,6 @@ test('active discussion sees new replies without waking anyone or recording prev
   }finally{release('my answer')}
   await end();assert.equal(runs.length,2);assert.deepEqual(r.messages.at(-1).lookups.map(x=>x.seqs),[[2],[2]])
 })
-test('live independent analysis accepts public input, new speakers and queued same-session followups',async t=>{
-  let release
-  const slow=new Promise(ok=>release=ok)
-  const {r,req,end,runs}=await setup(t,async(o,i)=>{
-    o.onDelta('typing '+i)
-    if(i===1)return slow
-    return 'answer-'+i
-  })
-  try{
-    await req('add',{member:{name:'C'}})
-    await req('send',{text:'@A @B analyze',mode:'parallel'})
-    await end();assert.equal(runs.length,2);assert.ok(runs.every(o=>o.mode==='project'))
-    assert.equal(r.live[0].text,'typing 1');assert.equal(r.messages.at(-1).text,'answer-2')
-    assert.deepEqual(runs[0].supplements(0),[]);assert.deepEqual(runs[0].onTool('history_updates',{}).items,[])
-    assert.throws(()=>runs[0].onTool('history_read',{seq:r.messages.length}),/不可用/)
-    const runId=r.run.id
-    await req('control',{command:'supplement',runId,rev:r.rev-1,text:'also check mobile'})
-    assert.equal(r.messages.at(-1).text,'also check mobile');assert.match(runs[0].supplements(0)[0].text,/mobile/)
-    await req('control',{command:'respond',runId,text:'@C check layout'})
-    await end();assert.equal(runs.length,3);assert.match(runs[2].prompt,/check layout/);assert.doesNotMatch(runs[2].prompt,/answer-2/)
-    await req('control',{command:'respond',runId,text:'@A follow up'})
-    await end();assert.equal(runs.length,3);assert.equal(r.live.length,1)
-  }finally{release('answer-1')}
-  assert.equal(await end(),'done',r.run.reason);assert.equal(runs.length,4)
-  assert.equal(runs[3].sessionId,runs[0].sessionId);assert.match(runs[3].prompt,/follow up/);assert.doesNotMatch(runs[3].prompt,/answer-3/)
-})
 test('native inference overlaps; mutating tools wait for the previous writer and stop cancels waiters',async t=>{
   for(const stop of [false,true]){
     let release
@@ -559,7 +428,7 @@ test('large rooms can launch all selected members before any reply completes',as
 })
 test('parallel snapshot excludes other replies and commits once',async t=>{
   const {runs,req,end}=await setup(t,async o=>{assert.equal(o.onTool('history',{}).length,1);return 'snapshot-answer'})
-  await req('send',{text:'@all inputs',mode:'parallel'});assert.equal(await end(),'done');assert.equal(runs.length,2)
+  await req('send',{text:'@all inputs',isolated:true});assert.equal(await end(),'done');assert.equal(runs.length,2)
   assert.doesNotMatch(runs[1].prompt,/snapshot-answer/)
 })
 test('removed sender and late callback cannot restart or publish',async t=>{
@@ -580,11 +449,9 @@ test('matching outcome wakes checker without inheriting writer authority',async 
   await req('send',{text:'@B update',access:'write',confirmed:true,paths:['spec.md']});await end()
   assert.equal(runs.length,2);assert.equal(runs[1].mode,'chat');assert.match(runs[1].prompt,/ready/)
 })
-test('bounded discussion, reject unconfirmed writes',async t=>{
-  const {req,end,runs}=await setup(t,(_,i)=>String(i))
+test('reject unconfirmed writes',async t=>{
+  const {req}=await setup(t,(_,i)=>String(i))
   await assert.rejects(req('send',{text:'@A change',paths:['x'],access:'write'}))
-  await req('settings',{patch:{budget:3}});await req('send',{text:'@all talk',mode:'discuss'})
-  assert.equal(await end(),'done');assert.equal(runs.length,3)
 })
 test('member preset is passed to native creation and mount, without changing the default or an existing session',async t=>{
   const modes=[],attached=['anchor'],ws={path:'/w',sessionIds:attached,attachSession:id=>attached.push(id)}
@@ -650,108 +517,6 @@ test('attachments are linked to the sent public message, not separate posts',asy
   const result=await api.rpc(send)
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(result.files[0].seq,1);assert.deepEqual(result.messages[0].fileIds,['file1']);assert.match(prompt,/docs\/check\.txt/)
-})
-test('automatic routing, explicit overrides, no default round cap and no-progress stop',async t=>{
-  const {r,req,runs,end}=await setup(t,(_,i)=>i>14?'[PASS]':'answer'+i)
-  await req('member',{id:r.members[1].id,patch:{hint:'数据统计'}})
-  await req('send',{text:'统计数据'});await end();assert.equal(runs[0].sessionId,r.members[1].sessionId)
-  await req('send',{text:'@A 统计数据'});await end();assert.equal(runs[1].sessionId,r.members[0].sessionId)
-  await req('send',{text:'大家讨论方案'});assert.equal(await end(),'done');assert.equal(r.run.used,14);assert.equal(r.run.round,7)
-  assert.ok(!r.messages.some(x=>x.text==='[PASS]'))
-})
-test('sticky routing follows the selected member or last public reply without overriding quotes or mute',async t=>{
-  const {r,req,end}=await setup(t,(_,i)=>'answer'+i)
-  const [a,b]=r.members
-  await req('send',{text:'@A first'});await end()
-  await req('send',{text:'@all second'});await end()
-  assert.deepEqual(route(r,{text:'继续'}).ids,[a.id])
-  assert.deepEqual(route(r,{text:'继续',replyTo:r.messages.at(-1).seq}).ids,[b.id])
-  await req('settings',{patch:{sticky:'last'}})
-  assert.deepEqual(route(r,{text:'继续'}).ids,[b.id])
-  await req('member',{id:b.id,patch:{muted:true}})
-  assert.deepEqual(route(r,{text:'继续'}).ids,[a.id])
-  assert.deepEqual(route(r,{text:'@all 继续'}).ids,[a.id])
-  assert.deepEqual(route(r,{text:'@B @A @B 继续'}).ids,[b.id,a.id])
-  await req('send',{text:'@A @B 依次回答'});await end()
-  assert.equal(r.run.used,2)
-})
-test('automatic discussion uses only distinct leading mentions for preview and scheduling',async t=>{
-  const {r,req,end,runs}=await setup(t,o=>{
-    assert.throws(()=>o.onTool('invite',{target:'C',question:'加入？'}),/参与名单/)
-    return 'ok'
-  })
-  await req('add',{member:{name:'C'}})
-  await req('settings',{patch:{rounds:1}})
-  const [a,b]=r.members
-  for(const text of ['@A @B 大家看看 @C 的建议','@A、@B 看看','＠A和＠B 一起想想','@A@B @A 继续']){
-    const plan=route(r,{text})
-    assert.equal(plan.mode,'discuss');assert.deepEqual(plan.ids,[a.id,b.id]);assert.deepEqual(plan.eligible,plan.ids)
-  }
-  assert.equal(route(r,{text:'@A @A 讨论'}).mode,'auto')
-  assert.equal(route(r,{text:'@A @B 每人一次'}).mode,'once')
-  assert.equal(route(r,{text:'@A @B 独立回答'}).mode,'parallel')
-  const draft={text:'@A、@B 大家看看 @C 的建议',mode:'auto'}
-  await req('preview',draft);assert.deepEqual(r.ids,[a.id,b.id]);assert.equal(r.mode,'discuss')
-  await req('send',draft);assert.equal(await end(),'done');assert.deepEqual(r.run.participants,[a.id,b.id]);assert.equal(runs.length,2)
-})
-test('ordinary speech resolves real names, ordering, exclusions and tool limits',()=>{
-  const r=createRoom('w',{name:'test',members:['GPT','Gemini','Deepseek'].map(name=>({name}))})
-  const [a,b,c]=r.members.map(m=>m.id);r.selectedMember=c
-  for(const text of ['@GPT你觉得呢？','@GPT？','@GPT 参考 @Gemini 的观点','@GPT @Gemini 只让GPT回答'])assert.deepEqual(route(r,{text}).ids,[a])
-  for(const text of ['请 @GPT 和 @Gemini 一起讨论','@GPT、Gemini 你俩聊聊','@GPT，@Gemini你怎么看？','@GPT @Gemini？','除了Deepseek，其他人都说说','@all Deepseek先别说话，其他人说说','这次只让GPT和Gemini参加','让GPT跟Gemini聊聊这个问题'])assert.deepEqual(route(r,{text}).ids,[a,b],text)
-  assert.throws(()=>route(r,{text:'@GPT5 你好'}),/未找到/)
-  for(const [body,mode] of [['你俩一人说一句就行','once'],['你们俩只聊一轮','once'],['各自回答，不要互相参考','parallel'],['分别独立分析','parallel'],['GPT先说，Gemini再补充','sequence']])assert.equal(route(r,{text:'@GPT @Gemini '+body}).mode,mode,body)
-  assert.deepEqual(route(r,{text:'@Gemini @GPT GPT先说，Gemini再补充'}).ids,[a,b])
-  assert.equal(route(r,{text:'@GPT 不要碰文件，随便聊聊'}).access,'chat')
-  assert.equal(route(r,{text:'@GPT 给我建议就好，不要操作'}).access,'inspect')
-})
-test('private navigation, silence and stop never initiate public inference; collection keeps roster and cap',async t=>{
-  const {req,r,runs,end}=await setup(t,()=> '[PASS]')
-  await req('add',{member:{name:'C'}})
-  for(const text of ['@A 私下告诉我就好','/private @A 内容','我想单独和A聊一下']){
-    const p=await req('preview',{text});assert.equal(p.kind,'private');assert.equal(p.memberId,r.members[0].id)
-    await assert.rejects(req('send',{text}),/未公开/)
-  }
-  await assert.rejects(req('send',{text:'@all 停止讨论'}),/没有正在/)
-  assert.equal(r.messages.length,0)
-  for(const text of ['大家先不要回答，我只补充一点','@A @B 等我说开始再讨论','不要碰文件，随便聊聊','第二份材料'])await req('send',{text})
-  assert.equal(runs.length,0);assert.equal(r.messages.length,4)
-  await req('send',{text:'好了，现在开始讨论。'});await end()
-  assert.equal(runs.length,2);assert.equal(r.run.access,'chat');assert.equal(r.collecting,null)
-  assert.deepEqual(route(r,{text:'你俩接着聊'}).ids,r.members.slice(0,2).map(m=>m.id))
-})
-test('spoken pause, resume and stop affect the live run without publishing commands',async t=>{
-  let release
-  const gate=new Promise(resolve=>{release=resolve})
-  const {r,req,runs,end}=await setup(t,async()=>{await gate;return 'ok'})
-  try{
-    await req('send',{text:'@A @B 依次回答'})
-    const control=text=>req('control',{runId:r.run.id,command:'supplement',text})
-    await control('先停一下。');assert.equal(r.run.status,'paused')
-    await control('继续吧');assert.equal(r.run.status,'running')
-    await control('@B 先停一下');assert.deepEqual(r.run.queue,[])
-    await control('@all 停止讨论');assert.ok(['stopping','stopped'].includes(r.run.status))
-    assert.equal(r.messages.filter(m=>m.author==='user').length,1)
-  }finally{release()}
-  assert.equal(await end(),'stopped');assert.equal(runs.length,1)
-})
-test('independent first stage precedes a summary with both public results',async t=>{
-  const {req,r,runs,end}=await setup(t,(_,i)=>'stage-result-'+i)
-  await req('add',{member:{name:'C'}})
-  await req('send',{text:'@C @A @B A和B先分别分析，等他们两个说完，C再对比一下谁说得更有道理。'})
-  assert.equal(await end(),'done');assert.equal(runs.length,3);assert.equal(runs[2].sessionId,r.members[2].sessionId)
-  assert.doesNotMatch(runs[1].prompt,/stage-result-1/);assert.match(runs[2].prompt,/stage-result-1/);assert.match(runs[2].prompt,/stage-result-2/)
-})
-test('expired invitations do not survive the discussion budget',async t=>{
-  const {r,req,end}=await setup(t,o=>{o.onTool('invite',{target:'B',question:'意见？'});return 'ask'})
-  await req('settings',{patch:{budget:1,auto:'confirm'}})
-  await req('send',{text:'@A first'});assert.equal(await end(),'done')
-  assert.equal(r.invites[0].status,'cancelled')
-})
-test('one round includes both speakers but not another reply',async t=>{
-  const {r,req,end,runs}=await setup(t,(_,i)=>String(i))
-  await req('settings',{patch:{rounds:1}});await req('send',{text:'互相讨论'});await end()
-  assert.equal(runs.length,2);assert.equal(r.run.round,1);assert.match(r.run.reason,/上限/)
 })
 test('dissolve checks scope, freezes admission, and verifies all sessions gone',async t=>{
   let ids=['dm','anchor']
@@ -944,7 +709,7 @@ test('one open avatar and group turns refresh the same directory without waking 
   assert.match(fresh,/完整群成员目录：A、B/);assert.doesNotMatch(fresh,/secret-hint/)
   assert.equal(await step(2),undefined)
   await req('member',{id:b.id,patch:{name:'小蓝',muted:true,canDirect:false}})
-  assert.match(await step(2),/小蓝（已暂停自动参与）（不能委派任务）/)
+  assert.match(await step(2),/小蓝（已静音）（不能委派任务）/)
   assert.equal((await members())[1].canDirect,false)
   await req('member',{id:b.id,patch:{removed:true}})
   assert.doesNotMatch(await step(3),/小蓝/);assert.equal((await members()).length,1)
@@ -960,267 +725,6 @@ test('one open avatar and group turns refresh the same directory without waking 
   await native.dispose()
 })
 
-test('AI routing sends no drafts, filters history, validates and binds staged proposals',async t=>{
-  const calls=[],turns=[]
-  let answer={mode:'sequence',members:['A','B'],access:'inspect',stages:[{members:['A','B'],task:'独立分析'},{members:['B'],task:'综合意见'}]}
-  const llm={async *stream(options){calls.push(options);yield {type:'text-delta',text:JSON.stringify(answer)};yield {type:'finish',reason:{kind:'stop'}}}}
-  const api=createEngine({save(ws,r){r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'test',model:'router',default:true,efforts:['low']}],classify:(...args)=>classify({get:()=>llm},...args),async run(o){turns.push(o);return {text:'reply-'+turns.length}},dispose(){}})
-  t.after(()=>api.dispose())
-  let r=await api.rpc({...initial,workspaceId:'w',action:'create'})
-  const req=(action,args={})=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,opId:crypto.randomUUID(),action,...args})
-  r=await req('opinion',{text:'before C'})
-  r=await req('add',{member:{name:'C'}})
-  r=await req('opinion',{text:'shared note'})
-  r=await req('settings',{patch:{routerEffort:'low',defaultPolicy:'chat'}})
-  for(const text of ['@A 你好','@A @B 讨论一下','停止讨论','继续'])assert.ok((await req('preview',{text})).smart)
-  assert.equal((await req('preview',{text:'/private @A 私聊内容'})).kind,'private')
-  const draft={text:'先各自憋个答案，最后让他总结',mode:'auto'}
-  assert.ok((await req('preview',draft)).smart);assert.equal(calls.length,0)
-  const ai=await req('recognize',draft);assert.equal(ai.access,'chat');assert.equal(turns.length,0)
-  assert.equal(calls[0].reasoningEffort,'low');assert.deepEqual(calls[0].tools,[])
-  assert.doesNotMatch(JSON.stringify(calls[0].messages),/before C/);assert.match(JSON.stringify(calls[0].messages),/shared note/)
-  await assert.rejects(req('send',{...draft,text:'different',ticket:ai.ticket}),/过期/)
-  await assert.rejects(req('send',{...draft,ticket:ai.ticket,order:[1,1]}),/阶段顺序/)
-  r=await req('send',{...draft,ticket:ai.ticket});await new Promise(ok=>setImmediate(ok));r=await req('get')
-  assert.equal(r.run.status,'done');assert.equal(turns.length,3);assert.match(turns[2].prompt,/reply-1/);assert.equal(r.run.access,'chat')
-  answer={clarify:true};assert.ok((await req('recognize',draft)).clarify)
-  answer={mode:'once',members:['missing']};assert.ok((await req('recognize',draft)).manual)
-  const stream=llm.stream
-  for(let i=0;i<7;i++)broadcast(r,'recent '+i,{author:r.members[0].id,name:'A'})
-  answer={mode:'sequence',members:['A','B'],stages:[{members:['B'],task:'回答'},{members:['A'],task:'复查'}]}
-  const next=await req('recognize',draft)
-  const context=JSON.parse(calls.at(-1).messages[0].content[0].text).history
-  assert.ok(context.some(x=>x.name==='你'));assert.ok(context.reduce((n,x)=>n+x.text.length,0)<=2200)
-  r=await req('send',{...draft,ticket:next.ticket,order:[1,0]});await new Promise(ok=>setImmediate(ok));r=await req('get')
-  assert.equal(turns.at(-2).sessionId,r.members[0].sessionId);assert.equal(turns.at(-1).sessionId,r.members[1].sessionId)
-  const retry={text:'@A @B 根据刚才的意见互相讨论',mode:'auto'}
-  llm.stream=()=>{throw Error('offline')}
-  assert.ok((await req('recognize',retry)).manual)
-  llm.stream=async function*(){yield {type:'text-delta',text:'invalid JSON'};yield {type:'finish',reason:{kind:'stop'}}}
-  assert.ok((await req('recognize',retry)).manual)
-  await assert.rejects(req('send',retry),/智能识别/)
-  r=await req('send',{manual:true,text:'@A 继续讨论',mode:'once',targets:['A']});await new Promise(ok=>setImmediate(ok));r=await req('get')
-  assert.deepEqual(r.run.participants,[r.members[0].id]);assert.equal(r.run.mode,'once')
-  llm.stream=stream;answer={mode:'parallel',members:['A','B']}
-  r=await req('settings',{patch:{routerModel:'missing',routing:'local'}})
-  assert.ok((await req('recognize',retry)).ticket)
-  assert.equal((await req('preview',retry)).smart,true)
-})
-
-test('router preserves the original brief, corrections and pending work outside recent replies without private text',async()=>{
-  const {infer}=await import('../intent.js')
-  const r=createRoom('w',initial),[a,b]=r.members
-  r.settings.routerHistory=false
-  const origin=broadcast(r,'优化 PPT，先讨论',{author:'user',name:'你'})
-  broadcast(r,'限制为五分钟',{author:'user',name:'你'})
-  for(let i=0;i<24;i++)broadcast(r,'第'+i+'轮'+'内容'.repeat(500),{author:a.id,name:a.name,runId:'old'})
-  broadcast(r,'私聊内容不可见',{author:b.id,channel:'private'})
-  r.run={id:'old',channel:'public',status:'stopped',mode:'discuss',seq:origin.seq,participants:[a.id,b.id],completed:[a.id],remaining:[b.id],queue:[]}
-  r.waits.push({runId:'old',memberId:a.id,target:b.id,status:'waiting',after:2,label:'设计稿'})
-  let input
-  const native={models:async()=>[{provider:'p',model:'m',default:true,efforts:['high','low']}],classify:async(x,route)=>{input=x;assert.equal(route.reasoningEffort,'low');return {answer:{mode:'discuss',members:['A','B'],continueRun:true}}}}
-  const text='继续讨论ppt优化'
-  const result=await infer(native,r,{text},{text,access:'project'},new AbortController().signal)
-  assert.equal(result.continueId,'old');assert.equal(input.current.pending[0].label,'设计稿')
-  assert.deepEqual(input.current.unfinished,['B']);assert.deepEqual(input.current.completed,['A'])
-  assert.match(JSON.stringify(input),/优化 PPT/);assert.match(JSON.stringify(input),/限制为五分钟/)
-  assert.match(JSON.stringify(input),/第23轮/);assert.doesNotMatch(JSON.stringify(input),/私聊内容不可见/)
-  assert.ok(input.history.reduce((n,x)=>n+x.text.length,0)<=2200)
-})
-
-test('bounded recognition releases stalled calls and forwards cancellation',async()=>{
-  const {bounded}=await import('../intent.js')
-  let child
-  await assert.rejects(bounded(new AbortController().signal,5,signal=>{child=signal;return new Promise(()=>{})}),/超时/)
-  assert.ok(child.aborted)
-})
-
-test('classify waits for active streaming beyond idle window and only times out when stalled or errored',async()=>{
-  const {bounded}=await import('../intent.js')
-  const run=(llm,ms)=>bounded(new AbortController().signal,ms,(signal,progress)=>classify({get:()=>llm},{},{provider:'p',model:'m'},signal,progress))
-  const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
-  const streaming={async *stream(){
-    for(const chunk of [{type:'reasoning-delta',text:'...'},{type:'text-delta',text:'{"action":'},{type:'text-delta',text:'"record"}'},{type:'finish',reason:{kind:'stop'}}]){
-      await wait(25);yield chunk
-    }
-  }}
-  const ok=await run(streaming,60)
-  assert.deepEqual(ok.answer,{action:'record'})
-  let stalledSignal
-  const stalled={stream({signal}){stalledSignal=signal;return {[Symbol.asyncIterator](){return {next:()=>new Promise(()=>{})}}}}}
-  await assert.rejects(run(stalled,30),/无响应超时/)
-  await assert.rejects(run({async *stream(){yield {type:'text-delta',text:'{'};await new Promise(()=>{})}},30),/无响应超时/)
-  assert.ok(stalledSignal.aborted)
-  const errored={async *stream(){yield {type:'error',message:'upstream 502'}}}
-  await assert.rejects(run(errored,1000),/upstream 502/)
-})
-
-test('manual delivery honors selection order and one-message policy without changing defaults',async t=>{
-  let r
-  const calls=[]
-  const api=createEngine({save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){}},{classify(){throw Error('unexpected')},async run(o){calls.push(o);return {text:'answer'}},dispose(){}})
-  t.after(()=>api.dispose())
-  await api.rpc({...initial,workspaceId:'w',action:'create'})
-  const req=(action,data)=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,action,opId:crypto.randomUUID(),...data})
-  await req('send',{text:'@B @A 讨论',manual:true,mode:'sequence',targets:['b','a'],toolPolicy:'chat'})
-  await new Promise(ok=>setImmediate(ok))
-  assert.deepEqual(calls.map(o=>o.sessionId),r.members.map(m=>m.sessionId).reverse())
-  assert.ok(calls.every(o=>o.mode==='chat'));assert.equal(r.settings.defaultPolicy,'project')
-  await req('opinion',{manual:true,text:'继续'})
-  assert.equal(r.messages.at(-1).intent,'opinion');assert.equal(calls.length,2)
-  await assert.rejects(req('send',{text:'下一条'}),/智能识别/)
-})
-
-async function postedRoom(t){
-  let r
-  const calls=[],requests=[]
-  const store={save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){},load:()=>structuredClone(r)}
-  const native={models:async()=>[{provider:'p',model:'m',default:true}],classify:(input,route,signal)=>new Promise(resolve=>requests.push({input,signal,answer:answer=>resolve({answer})})),async run(o){calls.push(o);return {text:'reply'}},dispose(){}}
-  const api=createEngine(store,native)
-  t.after(()=>api.dispose())
-  await api.rpc({...initial,workspaceId:'w',action:'create'})
-  const req=(action,data)=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,action,opId:crypto.randomUUID(),...data})
-  return {r,calls,requests,req,store,native,tick:()=>new Promise(ok=>setImmediate(ok))}
-}
-test('public post is saved before AI, serializes consecutive inputs and reuses both original rows',async t=>{
-  const {r,calls,requests,req,tick}=await postedRoom(t)
-  const rev=r.rev,opId=crypto.randomUUID()
-  await req('post',{text:'继续讨论ppt优化',rev,opId})
-  await req('post',{text:'继续讨论ppt优化',rev,opId})
-  await req('post',{text:'五分钟以内',rev});await tick()
-  assert.equal(r.messages.length,2);assert.equal(requests.length,1);assert.equal(calls.length,0)
-  assert.equal(r.messages[1].delivery.state,'queued');assert.ok(!visible(r.members[0],r.messages[0]))
-  requests[0].answer({mode:'once',members:['A']});await tick()
-  assert.equal(calls.length,0);assert.equal(r.run.seq,1);assert.equal(requests.length,2)
-  assert.ok(!visible(r.members[0],r.messages[1]))
-  requests[1].answer({action:'record'});await tick()
-  assert.equal(calls.length,1)
-  assert.equal(r.messages.filter(x=>x.author==='user').length,2)
-  assert.equal(r.messages[1].delivery.state,'applied');assert.ok(visible(r.members[0],r.messages[0]))
-})
-test('post failure, retry, cancellation and manual dispatch do not duplicate or revive a message',async t=>{
-  const {r,calls,requests,req,tick}=await postedRoom(t)
-  await assert.rejects(req('post',{text:'私下告诉 A 不要发到群'}),/私聊/)
-  await req('post',{text:'请帮忙',toolPolicy:'chat'});await tick()
-  requests[0].answer({});await tick();assert.equal(r.messages[0].delivery.state,'failed')
-  await req('delivery',{seq:1,attempt:1,command:'retry'});await tick()
-  await assert.rejects(req('delivery',{seq:1,attempt:1,command:'retry'}),/状态已变化/)
-  await req('delivery',{seq:1,attempt:2,command:'cancel'});await tick()
-  assert.ok(requests[1].signal.aborted);requests[1].answer({mode:'once',members:['B']});await tick()
-  assert.equal(calls.length,0);assert.equal(r.messages.length,1)
-  await req('delivery',{seq:1,attempt:2,command:'manual',mode:'once',targets:['A']});await tick()
-  assert.equal(calls.length,1);assert.equal(r.run.seq,1);assert.equal(r.messages.length,2)
-  await assert.rejects(req('delivery',{seq:1,attempt:2,command:'retry'}),/已处理/)
-})
-test('project posts wait for approval and restart does not replay uncertain requests',async t=>{
-  const {r,calls,requests,req,tick,store,native}=await postedRoom(t)
-  await req('post',{text:'请修改代码'});await tick();requests[0].answer({mode:'once',members:['A'],access:'project'});await tick()
-  assert.equal(calls.length,0);assert.equal(r.messages[0].delivery.state,'approval')
-  const recovered=createEngine({...store,save(ws,x){x.rev++}},native);t.after(()=>recovered.dispose())
-  const view=await recovered.rpc({workspaceId:'w',roomId:r.id,action:'get'})
-  assert.equal(view.messages[0].delivery.state,'failed');assert.equal(requests.length,1)
-  await req('delivery',{seq:1,attempt:1,command:'approve'});await tick()
-  assert.equal(calls.length,1);assert.equal(r.run.seq,1)
-})
-
-test('later stop suppresses unscheduled speakers and keeps subsequent messages queued',async t=>{
-  const {r,calls,requests,req,tick}=await postedRoom(t)
-  for(const text of ['讨论','停一下','等我补充'])await req('post',{text})
-  await tick();requests[0].answer({mode:'discuss',members:['A','B']});await tick()
-  assert.equal(calls.length,0);assert.equal(requests[1].input.current.status,'running')
-  requests[1].answer({action:'stop'});await tick()
-  assert.equal(r.run.status,'stopped');assert.equal(requests[2].input.text,'等我补充')
-  requests[2].answer({action:'collect'});await tick()
-  assert.equal(calls.length,0);assert.equal(r.messages.length,3);assert.ok(r.collecting)
-})
-test('post rolled back on failed persistence never starts recognition',async t=>{
-  const {r,store,req,tick,requests}=await postedRoom(t)
-  const save=store.save;store.save=()=>{throw Error('disk full')}
-  await assert.rejects(req('post',{text:'失败草稿'}),/disk full/);store.save=save
-  await tick();assert.equal(r.messages.length,0);assert.equal(requests.length,0)
-})
-test('AI route tries member models in order once, default last, and cancels retry',async t=>{
-  const {infer}=await import('../intent.js')
-  const catalog=['default','B','A'].map(model=>({provider:'p',model,default:model==='default',efforts:model==='A'?['low']:[]}))
-  const r=createRoom('w',{name:'order',members:['A','A','B'].map((model,i)=>({name:'m'+i,model,provider:'p'}))})
-  const attempts=[],controller=new AbortController()
-  r.settings.routerEffort='low'
-  const native={models:async()=>catalog,async classify(payload,route){attempts.push(route);if(route.model==='A')throw Error('offline');return {answer:route.model==='B'?{}:{action:'record'}}}}
-  const ask=()=>infer(native,r,{text:'谢谢'},{access:'chat',text:'谢谢'},controller.signal)
-  assert.equal((await ask()).action,'record');assert.deepEqual(attempts.map(x=>x.model),['A','B','default'])
-  assert.equal(attempts[0].reasoningEffort,'low');assert.equal(attempts[1].reasoningEffort,undefined)
-  attempts.length=0
-  native.classify=async(_,route)=>{attempts.push(route.model);throw Error('offline')}
-  assert.equal((await ask()).manual,true);assert.deepEqual(attempts,['A','B','default'])
-  attempts.length=0;r.settings.routerModel=JSON.stringify(['p','B'])
-  native.classify=async(_,route)=>{attempts.push(route.model);controller.abort();throw Error('stop')}
-  await assert.rejects(ask(),{name:'AbortError'});assert.deepEqual(attempts,['B'])
-})
-
-test('stop while recognizing aborts only this room and prevents stale tickets',async t=>{
-  const requests=[]
-  const api=createEngine({save(ws,r){r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m',default:true}],classify:(input,route,signal)=>new Promise(resolve=>requests.push({signal,resolve})),dispose(){}})
-  t.after(()=>api.dispose())
-  const create=name=>api.rpc({...initial,name,workspaceId:'w',action:'create',opId:crypto.randomUUID()})
-  const a=await create('one'),b=await create('two')
-  const req=(room,action)=>api.rpc({action,workspaceId:'w',roomId:room.id,rev:room.rev,opId:crypto.randomUUID(),text:'继续',command:'stop'})
-  const first=req(a,'recognize'),second=req(b,'recognize')
-  await new Promise(ok=>setImmediate(ok));await req(a,'control')
-  await assert.rejects(first,{name:'AbortError'})
-  assert.ok(requests[0].signal.aborted);assert.ok(!requests[1].signal.aborted)
-  for(const request of requests)request.resolve({answer:{action:'record'}})
-  assert.ok((await second).ticket)
-})
-
-test('switching to manual while catalog is stalled releases the draft without stopping the discussion',async t=>{
-  let r,finish
-  const api=createEngine({save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){}},{models:()=>new Promise(()=>{}),classify(){throw Error('unexpected')},run:()=>new Promise(ok=>{finish=ok}),dispose(){}})
-  t.after(()=>{finish?.({text:'[PASS]'});return api.dispose()})
-  await api.rpc({...initial,workspaceId:'w',action:'create'})
-  const req=(action,data)=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,action,opId:crypto.randomUUID(),...data})
-  await req('send',{text:'@A 先发言',manual:true,mode:'once',targets:['A'],toolPolicy:'chat'})
-  await new Promise(ok=>setImmediate(ok))
-  const job=req('recognize',{text:'继续讨论ppt优化',requestId:'current'})
-  assert.equal((await req('cancelRecognition',{requestId:'obsolete'})).cancelled,false)
-  assert.equal((await req('cancelRecognition',{requestId:'current'})).cancelled,true)
-  await assert.rejects(job,{name:'AbortError'})
-  assert.equal(r.run.status,'running');assert.equal(r.messages.length,1)
-  finish({text:'[PASS]'});await new Promise(ok=>setImmediate(ok))
-  assert.equal(r.run.status,'done')
-})
-
-test('stop retains unfinished speakers, suppresses late replies and lets AI choose different continuations',async t=>{
-  const calls=[],inputs=[];let answer={members:['A','B'],mode:'discuss'},release,r
-  const api=createEngine({save(ws,x){r=x;x.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m',default:true}],async classify(input){inputs.push(input);return {answer}},async run(o){calls.push(o);if(calls.length===2)return new Promise(ok=>{release=()=>ok({text:'late'})});return {text:calls.length===1?'first':'[PASS]'}},dispose(){}})
-  t.after(()=>api.dispose())
-  await api.rpc({...initial,workspaceId:'w',action:'create'})
-  const req=(action,params)=>api.rpc({action,workspaceId:'w',roomId:r.id,rev:r.rev,opId:crypto.randomUUID(),...params})
-  const send=async text=>{const ai=await req('recognize',{text});assert.ok(ai.ticket);return req('send',{text,ticket:ai.ticket})}
-  const tick=()=>new Promise(ok=>setImmediate(ok))
-  await send('一起讨论');await tick();assert.equal(calls.length,2);assert.equal(r.run.deadline,undefined)
-  await req('control',{command:'stop',runId:r.run.id});assert.ok(calls[1].signal.aborted);assert.equal(r.run.status,'stopping')
-  answer={members:['A','B'],first:['B'],mode:'discuss',continueRun:true}
-  const pending=send('继续');release();await pending;await tick()
-  assert.deepEqual(inputs[1].current.unfinished,['B']);assert.deepEqual(inputs[1].current.completed,['A'])
-  assert.equal(calls[2].sessionId,r.members[1].sessionId);assert.equal(r.messages.some(x=>x.text==='late'),false)
-  assert.equal(r.run.used,calls.length);assert.equal(r.run.status,'done')
-  answer={members:['A'],mode:'once',continueRun:true};await send('继续');await tick()
-  assert.deepEqual(r.run.participants,[r.members[0].id]);assert.equal(r.run.used,calls.length)
-  answer={action:'record'};const count=calls.length;await send('收到');await tick();assert.equal(calls.length,count)
-})
-test('local routing enforces short replies, observers and bounded discussions without an AI call',async t=>{
-  const {r,req,end,runs}=await setup(t,(o,i)=>'reply'+i)
-  await req('add',{member:{name:'C'}});await req('settings',{patch:{routing:'local',rounds:3}})
-  for(const text of ['每人只说一句话','每个人回答一次','每人只回答一次']){
-    await req('send',{text:'@A @B @C 各给出一个建议。'+text});await end();assert.equal(r.run.used,3)
-  }
-  await req('send',{text:'@A @B @C C 这轮当观众，另外两位先别串供，各自憋个答案。'});await end()
-  assert.equal(r.run.used,2);assert.equal(r.run.mode,'parallel');assert.deepEqual(r.run.participants,r.members.slice(0,2).map(m=>m.id))
-  for(const [s,n] of [['只讨论两轮',2],['最多讨论10轮',3],['2轮以后结束',2]]){
-    await req('send',{text:'@A @B '+s});await end();assert.equal(r.run.used,2*n);assert.equal(r.settings.rounds,3)
-  }
-
-})
 test('ordinary structured plans require a separate human confirmation bound to session and workspace',async t=>{
   let room
   const api=createEngine({list:()=>[{id:'w',enabled:true,rooms:room?[{id:room.id,name:room.name}]:[]}],save(ws,r){room=r;r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m'}],async run(){return {text:'[PASS]'}},dispose(){}},async r=>'relay-room-nav-'+r.id)
@@ -1251,8 +755,7 @@ test('confirmed explicit launch starts with full permissions, skips auto classif
   const call=(input,text='以我的会话分支建群')=>api.launch({sessionId:'root',workspaceId:'w',input,text,turn:++turn,validate(){}})
   const confirm=p=>call({action:'confirm'},p.phrase)
   const config={action:'create',name:'自动讨论',topic:'仅公开这句',members:[{source:'current',name:'A',hint:'机密提示'}]}
-  await assert.rejects(call({...config,mode:'auto'}),/不支持 auto/)
-  const plan=await call(config);assert.equal(plan.mode,'once');assert.equal(plan.toolPolicy,'project');assert.equal(saved.length,0)
+  const plan=await call(config);assert.equal(plan.toolPolicy,'project');assert.equal(saved.length,0)
   const {roomId}=await confirm(plan);await new Promise(ok=>setImmediate(ok))
   assert.equal(saved[0].messages.length,1);assert.equal(inputs.length,0);assert.equal(saved[0].run.access,'project');assert.equal(runs[0].nativeTools,true)
   assert.equal(saved[0].messages[0].text,config.topic);assert.doesNotMatch(saved[0].messages[0].text,/机密提示|内部来源/)
@@ -1261,7 +764,7 @@ test('confirmed explicit launch starts with full permissions, skips auto classif
   const plan2=await call({...config,members:[...config.members,{source:'current',name:'坏'}]})
   await assert.rejects(confirm(plan2),/已导入：A；未完成：坏/)
   assert.equal(saved[1].members[1].removed,true);assert.equal(saved[1].messages.length,0);assert.equal(inputs.length,0)
-  const invalidated=await call(config);await call(config);await assert.rejects(confirm(invalidated),/有效确认/)
+  const invalidated=await call(config);await call(config);await assert.rejects(confirm(invalidated),/本人/)
 })
 test('ordinary human Session creates one workspace group, posts only its topic and starts full-permission turns',async t=>{
   const events=new Map(),tools=[],runs=[],saved=new Map();let enabled=false
@@ -1291,7 +794,7 @@ test('ordinary human Session creates one workspace group, posts only its topic a
   await new Promise(ok=>setImmediate(ok))
   assert.deepEqual((await api.rpc({action:'roomIndex'})).anchors,[result.sessionId])
   const r=saved.get(result.roomId);assert.equal(r.messages[0].text,'如何改进搜索体验？');assert.equal(r.run.access,'project');assert.equal(r.run.nativeTools,true);assert.equal(runs.length,3)
-  assert.deepEqual(r.members.map(m=>m.model),models);assert.equal(r.run.mode,'discuss')
+  assert.deepEqual(r.members.map(m=>m.model),models)
   events.get('agent/turn-stopping')({agent,turn});await assert.rejects(invoke(),/用户/)
   models.push('gemini-flash');claim('帮我建群，拉 GPT 6.3、Gemini 进群讨论：标题')
   assert.equal(JSON.parse(await invoke()).unresolved[0].candidates.length,2);assert.equal(saved.size,1)
@@ -1526,7 +1029,7 @@ test('cross-workspace ordinary session branch import creates native forked membe
   await confirm(await call({...target,action:'update_member',targets:['维护'],patch:{hint:'更新提示',allowInvites:false}}))
   const updated=await call({...target,action:'room_info'})
   assert.equal(updated.members.at(-1).hint,'更新提示');assert.equal(updated.members.at(-1).allowInvites,false)
-  await confirm(await call({...target,action:'settings',settings:{budget:6}}));assert.equal(savedRooms.get(mixed.id).settings.budget,6)
+  await confirm(await call({...target,action:'settings',settings:{autoLimit:6}}));assert.equal(savedRooms.get(mixed.id).settings.autoLimit,6)
   const reused=await confirm(await call({workspaceId:'ws-a',action:'create',name:'复用群',reuseRoomId:mixed.id}))
   assert.ok(savedRooms.get(reused.roomId).members.every(m=>m.fresh&&!m.importedFrom))
   assert.equal(savedRooms.get(reused.roomId).members.at(-1).hint,'更新提示')
@@ -2040,20 +1543,20 @@ test('member failure isolates siblings, pauses discussion with attribution, and 
   assert.ok(cur.messages.some(m => m.author === mA.id && m.text.includes('claude-sonnet')))
   assert.equal(cur.messages.find(m => m.seq === failMsg.seq).failure.resolved.status, 'switched')
 
-  // 3) Sequential run: A fails -> skip A -> B immediately runs and finishes
+  // 3) Corrupt failure -> skip A cleanly completes run while sibling B succeeds
   aMode = 'corrupt'
-  cur = await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'send-2', text: '@导演 @美术 顺序检查', mode: 'sequence', toolPolicy: 'chat' })
+  cur = await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'send-2', text: '@导演 @美术 再次检查', toolPolicy: 'chat' })
   cur = await waitRun(v => v.run?.status === 'paused')
   assert.equal(cur.run.failures[0].kind, 'corrupt')
-  assert.deepEqual(cur.run.queue, [mB.id])
   // Attempting switchModel on corrupt session rejects with clear guidance to reset
   await assert.rejects(
     api.rpc({ action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'rec-bad-sw', runId: cur.run.id, memberId: mA.id, mode: 'switchModel', provider: 'anthropic', model: 'claude-sonnet', effort: 'high' }),
     /重置会话并重试/,
   )
-  // Skip A -> B completes cleanly
+  // Skip A -> run completes cleanly
   cur = await api.rpc({ action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: cur.rev, opId: 'rec-skip', runId: cur.run.id, memberId: mA.id, mode: 'skip' })
   cur = await waitRun(v => v.run?.status === 'done')
+  assert.deepEqual(cur.run.skipped, [mA.id])
   assert.equal(cur.messages.filter(m => m.author === mB.id && m.text === 'B正常完成').length, 2)
 
   // 4) Corrupt session -> reset & retry creates generation 2, keeps group history intact, and completes
@@ -2181,9 +1684,9 @@ test('ordinary session relay_room_send dispatches directly without confirmation,
   const createTool = tools.find(x => x.name === 'relay_room_create')
   const sendTool = tools.find(x => x.name === 'relay_room_send')
   assert.ok(createTool && sendTool)
-  assert.deepEqual(sendTool.parameters.required, ['roomId', 'text', 'mode'])
-  assert.equal(sendTool.parameters.properties.mode.enum.includes('auto'), false)
-  assert.equal(createTool.parameters.properties.mode.enum.includes('auto'), false)
+  assert.deepEqual(sendTool.parameters.required, ['roomId', 'text'])
+  assert.equal(sendTool.parameters.properties.mode, undefined)
+  assert.equal(createTool.parameters.properties.mode, undefined)
   agent.ctx.tools.getAll = () => tools
 
   const room = await api.rpc({
@@ -2205,14 +1708,9 @@ test('ordinary session relay_room_send dispatches directly without confirmation,
   const guided = await step()
   assert.match(guided.messages[0].content[0].text, /relay_room_send/)
 
-  // Rejects auto mode and missing mode
-  await assert.rejects(invokeSend({ roomId: room.id, text: '开工制作', mode: 'auto' }), /不支持 auto/)
-  await assert.rejects(invokeSend({ roomId: room.id, text: '开工制作' }), /明确指定具体模式/)
-
-  // Direct send without confirmation phrase: bypasses classify, posts as user, full permissions (project + nativeTools)
-  const sent = JSON.parse(await invokeSend({ roomId: room.id, text: '全员开工，启动短剧制作和首批三张图生成。', mode: 'collab' }))
+  // Direct send without confirmation phrase: mode-less, posts as user, full permissions (project + nativeTools)
+  const sent = JSON.parse(await invokeSend({ roomId: room.id, text: '全员开工，启动短剧制作和首批三张图生成。' }))
   assert.equal(sent.applied, true)
-  assert.equal(sent.mode, 'collab')
   assert.equal(sent.toolPolicy, 'project')
   assert.deepEqual(sent.targets, ['导演', '美术'])
   assert.ok(sent.runId)
@@ -2228,17 +1726,18 @@ test('ordinary session relay_room_send dispatches directly without confirmation,
 
   // Leading @mention resolves target when targets omitted, and explicit toolPolicy override works
   claim('让导演在群里单独复核一下脚本，仅聊天不改文件')
-  const targeted = JSON.parse(await invokeSend({ roomId: room.id, text: '@导演 复核第一集脚本结构', mode: 'once', toolPolicy: 'chat' }))
+  const targeted = JSON.parse(await invokeSend({ roomId: room.id, text: '@导演 复核第一集脚本结构', toolPolicy: 'chat' }))
   assert.deepEqual(targeted.targets, ['导演'])
   assert.equal(targeted.toolPolicy, 'chat')
   await new Promise(ok => setImmediate(ok))
   assert.equal(saved.get(room.id).run.access, 'chat')
   assert.equal(runs.at(-1).nativeTools, false)
 
-  // relay_room_create(action='send') also sends directly with full permissions and supports targets=['all']
+  // relay_room_create(action='send') also sends directly with full permissions and supports isolated + targets=['all']
   claim('在群里安排大家并行生成分镜')
-  const viaCreate = JSON.parse(await invokeCreate({ action: 'send', roomId: room.id, text: '各自并行产出分镜方案', mode: 'parallel', targets: ['all'] }))
+  const viaCreate = JSON.parse(await invokeCreate({ action: 'send', roomId: room.id, text: '各自并行产出分镜方案', isolated: true, targets: ['all'] }))
   assert.equal(viaCreate.applied, true)
+  assert.equal(viaCreate.isolated, true)
   assert.equal(viaCreate.toolPolicy, 'project')
   assert.deepEqual(viaCreate.targets, ['导演', '美术'])
   await new Promise(ok => setImmediate(ok))
@@ -2247,9 +1746,9 @@ test('ordinary session relay_room_send dispatches directly without confirmation,
 
   // Blocks negated requests and private addresses
   claim('不要在群里发开工指令')
-  await assert.rejects(invokeSend({ roomId: room.id, text: '开工', mode: 'once', targets: ['导演'] }), /授权/)
+  await assert.rejects(invokeSend({ roomId: room.id, text: '开工', targets: ['导演'] }), /授权/)
   claim('在群里发一条消息')
-  await assert.rejects(invokeSend({ roomId: room.id, text: '/private 导演 悄悄话', mode: 'once', targets: ['导演'] }), /私聊/)
+  await assert.rejects(invokeSend({ roomId: room.id, text: '/private 导演 悄悄话', targets: ['导演'] }), /私聊/)
 
   // Works inside same-turn run_code SDK and stays blocked outside run_code
   const program = { name: 'run_code' }, token = Symbol(), toolStep = { declares: x => x === program }
@@ -2258,9 +1757,9 @@ test('ordinary session relay_room_send dispatches directly without confirmation,
   assert.match((await step()).messages[0].content[0].text, /run_code.*SDK/)
   const root = { agent, toolStep, name: 'run_code', definition: program, token, rootCallId: 'run-send-1' }
   const nestedSend = (input, parent = token) => sendTool.execute(input, { ...root, token: Symbol(), callId: `sdk-${++callSeq}`, name: sendTool.name, definition: sendTool, parent: { token: parent }, signal: new AbortController().signal })
-  await assert.rejects(nestedSend({ roomId: room.id, text: '开工', mode: 'once', targets: ['导演'] }), /SDK/)
+  await assert.rejects(nestedSend({ roomId: room.id, text: '开工', targets: ['导演'] }), /SDK/)
   await events.get('tools/execute')(root, async () => {
-    const out = JSON.parse(await nestedSend({ roomId: room.id, text: '开始生成第一张图', mode: 'once', targets: ['导演'] }))
+    const out = JSON.parse(await nestedSend({ roomId: room.id, text: '开始生成第一张图', targets: ['导演'] }))
     assert.equal(out.applied, true)
     assert.equal(out.toolPolicy, 'project')
   })

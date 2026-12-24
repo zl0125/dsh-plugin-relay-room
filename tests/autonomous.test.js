@@ -1,0 +1,490 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createEngine } from '../engine.js'
+import { createNative } from '../native.js'
+import { createRoom, resolveDelivery, context, broadcast, readable } from '../room.js'
+import { lookup } from '../lookup.js'
+
+const initial = { name: 'autonomous-test', members: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] }
+
+async function setup(t, fn, extra = {}, initRoom = initial) {
+  const runs = []
+  const store = {
+    save(ws, r) { r.rev++ },
+    cwd() { return 'workspace' },
+    dispose() {},
+    ...extra,
+  }
+  const native = {
+    async run(o) {
+      runs.push(o)
+      const out = await fn(o, runs.length)
+      if (out && typeof out === 'object') return out
+      return { text: out }
+    },
+    dispose() {},
+  }
+  const api = createEngine(store, native)
+  t.after(() => api.dispose())
+  const r = await api.rpc({ ...initRoom, workspaceId: 'w', action: 'create' })
+  const req = (action, b = {}) => api.rpc({ workspaceId: 'w', roomId: r.id, rev: r.rev, opId: crypto.randomUUID(), action, ...b }).then(v => Object.assign(r, v))
+  async function drain(max = 50) {
+    for (let i = 0; i < max; i++) {
+      await new Promise(ok => setImmediate(ok))
+      await req('get')
+      if (!r.live?.length && r.run?.status !== 'running') break
+      if (i > 5) await new Promise(ok => setTimeout(ok, 10))
+    }
+    return r.run?.status
+  }
+  return { api, runs, r, req, drain }
+}
+
+test('Scheme B delivery: no @ broadcasts to participating members; @ targets explicitly; @all includes non-participating active members', () => {
+  const r = createRoom('w', {
+    name: 'room',
+    members: [
+      { name: 'A', participate: true },
+      { name: 'B', participate: false },
+      { name: 'C', muted: true },
+    ],
+  })
+  const [a, b, c] = r.members.map(m => m.id)
+
+  // No @ -> only A (B has participate=false, C is muted)
+  const broad = resolveDelivery(r, { text: '大家看看这个方案' })
+  assert.deepEqual(broad.ids, [a])
+  assert.equal(broad.explicit, false)
+
+  // Explicit @B reaches B even though participate=false
+  const directB = resolveDelivery(r, { text: '@B 请帮我复核一下' })
+  assert.deepEqual(directB.ids, [b])
+  assert.equal(directB.explicit, true)
+
+  // @all reaches all non-muted active members (A and B, excluding muted C)
+  const all = resolveDelivery(r, { text: '@all 全员讨论' })
+  assert.deepEqual(all.ids, [a, b])
+  assert.equal(all.explicit, true)
+
+  // Muted member explicitly @'d is rejected
+  assert.throws(() => resolveDelivery(r, { text: '@C 回答一下' }), /静音/)
+  // Unknown handle rejected
+  assert.throws(() => resolveDelivery(r, { text: '@Ghost 你好' }), /未找到成员/)
+  // Escaped \@A is literal text -> broadcasts to participating members
+  const escaped = resolveDelivery(r, { text: '\\@B 这是普通文本' })
+  assert.equal(escaped.text, '@B 这是普通文本')
+  assert.deepEqual(escaped.ids, [a])
+})
+
+test('autonomous silence via tool or [SILENT]/[PASS] publishes no bubble, commits sync, and never confuses empty errors with silence', async t => {
+  const { r, req, drain } = await setup(t, (o, i) => {
+    if (i === 1) { o.onTool('silent', { reason: '无新信息' }); return { text: '', silent: true } }
+    if (i === 2) return '[SILENT]'
+    if (i === 3) return '我有实质建议：先做接口对齐。'
+    return '' // non-silent empty response on later turn -> should fail!
+  })
+
+  await req('send', { text: '请大家评估是否需要发言' })
+  assert.equal(await drain(), 'done')
+
+  // Only user message (#1) and C's substantive message (#2) should appear; A & B stayed silent with no bubbles!
+  const pubMsgs = r.messages.filter(m => m.channel === 'public')
+  assert.equal(pubMsgs.length, 2)
+  assert.equal(pubMsgs[0].author, 'user')
+  assert.equal(pubMsgs[1].name, 'C')
+  assert.match(pubMsgs[1].text, /接口对齐/)
+  // Silent members A and B still committed their sync ledgers
+  assert.ok(r.members[0].ledger.length >= 1)
+  assert.ok(r.members[1].ledger.length >= 1)
+
+  // Non-silent empty response on turn 4 must trigger failure pause (NOT silent!)
+  await req('send', { text: '@A 请详细回答' })
+  assert.equal(await drain(), 'paused')
+  assert.equal(r.run.failures.length, 1)
+  assert.equal(r.run.failures[0].memberId, r.members[0].id)
+})
+
+test('event-driven watch wakes silent watcher on target reply, supports watch_list/unwatch, and rejects 3-way cycles', async t => {
+  const eventsSeen = []
+  const { r, req, drain, runs } = await setup(t, (o) => {
+    const payload = JSON.parse(o.prompt.split('\n').at(-1))
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    eventsSeen.push({ who, triggers: payload.triggers })
+    if (who === 'A' && eventsSeen.filter(x => x.who === 'A').length === 1) {
+      o.onTool('watch', { kind: 'member', target: 'B', once: true, note: '等 B 发表意见后再补充' })
+      const listed = o.onTool('watch_list', {})
+      assert.equal(listed.length, 1)
+      o.onTool('silent', {})
+      return { text: '', silent: true }
+    }
+    if (who === 'B') return 'B 的技术方案：采用事件驱动架构。'
+    if (who === 'A') return '收到 B 的方案，我补充一点边界检查。'
+    return '[SILENT]'
+  })
+
+  await req('send', { text: '@A @B 讨论一下架构' })
+  assert.equal(await drain(), 'done')
+
+  // A spoke once silently (setting watch), B spoke, then A was automatically woken by watch!
+  assert.equal(eventsSeen.filter(x => x.who === 'A').length, 2)
+  assert.equal(eventsSeen.filter(x => x.who === 'A')[1].triggers[0].kind, 'watch')
+  // Once watch triggered, it is no longer active
+  assert.equal(r.watches.filter(w => w.status === 'active').length, 0)
+  // Public messages: user, B, A's follow-up (A's initial silent turn omitted)
+  assert.deepEqual(r.messages.map(m => m.name), ['你', 'B', 'A'])
+
+  // 3-way wait cycle rejection
+  const [a, b, c] = r.members.map(m => m.id)
+  await req('wait', { id: a, target: b, label: 'step1' })
+  await req('wait', { id: b, target: c, label: 'step2' })
+  await assert.rejects(req('wait', { id: c, target: a, label: 'step3' }), /循环等待/)
+  assert.equal(r.waits.length, 2)
+})
+
+test('waiting status stays responsive to human messages and wakes waiter on matching outcome', async t => {
+  const { r, req, drain } = await setup(t, (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    const payload = JSON.parse(o.prompt.split('\n').at(-1))
+    const trig = (payload.triggers || []).map(x => x.text).join('\n')
+    if (who === 'A' && trig.includes('先等着')) {
+      o.onTool('wait', { target: 'B', label: 'report' })
+      return '好的，我等 B 提交 report。'
+    }
+    if (who === 'A' && trig.includes('顺便问你')) return '等待期间我也能回答人类问题！'
+    if (who === 'B' && trig.includes('提交报告')) {
+      o.onTool('outcome', { label: 'report', text: '最终数据报告' })
+      return 'report 已提交。'
+    }
+    if (who === 'A' && payload.triggers?.some(x => x.kind === 'wait')) return '收到 report，已复核通过。'
+    return '[SILENT]'
+  })
+
+  await req('send', { text: '@A 你先等着 B 提交 report' })
+  assert.equal(await drain(), 'waiting')
+  assert.equal(r.waits.filter(w => w.status === 'waiting').length, 1)
+
+  // While waiting, user asks A another question — A answers and run returns to waiting (since wait is still pending)
+  await req('send', { text: '@A 顺便问你个问题' })
+  assert.equal(await drain(), 'waiting')
+  assert.ok(r.messages.some(m => m.text.includes('等待期间我也能回答人类问题')))
+
+  // Now user asks B to submit report -> wakes A -> wait triggered -> run completes!
+  await req('send', { text: '@B 请提交报告' })
+  assert.equal(await drain(), 'done')
+  assert.equal(r.waits[0].status, 'triggered')
+  assert.ok(r.messages.some(m => m.text.includes('收到 report，已复核通过')))
+})
+
+test('operation claim blocks overlapping file edits by concurrent siblings and releases on turn end', async t => {
+  let releaseA
+  const gateA = new Promise(ok => { releaseA = ok })
+  let bCheckConflict = null, bCheckFree = null, afterReleaseConflict = null
+
+  const { req, drain } = await setup(t, async (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    if (who === 'A') {
+      o.onTool('claim', { scope: 'src/app.js', note: '正在重构主入口' })
+      await gateA
+      return 'A 改完 src/app.js 了'
+    }
+    if (who === 'B') {
+      await new Promise(ok => setTimeout(ok, 20))
+      bCheckConflict = o.checkOperation({ args: { file_path: 'src/app.js' } })
+      bCheckFree = o.checkOperation({ args: { file_path: 'docs/notes.md' } })
+      releaseA()
+      return 'B 完成了 docs/notes.md'
+    }
+    return '[SILENT]'
+  })
+
+  await req('send', { text: '@A @B 并行处理各自文件' })
+  assert.equal(await drain(), 'done')
+  assert.match(String(bCheckConflict || ''), /src\/app\.js.*@A/)
+  assert.equal(bCheckFree, null)
+
+  // After turn end, claims are cleared so B can freely touch src/app.js
+  await req('send', { text: '@B 检查 src/app.js' })
+  await drain()
+  // Confirm room claims array is empty
+  const state = await req('get')
+  assert.equal(state.claims.filter(c => c.active).length, 0)
+  afterReleaseConflict = state.claims.filter(c => c.active).length
+  assert.equal(afterReleaseConflict, 0)
+})
+
+test('autoLimit pauses autonomous loop cleanly and supports resume and adjustAutoLimit', async t => {
+  let count = 0
+  const { r, req, drain } = await setup(t, (o) => {
+    count++
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    if (count <= 4) {
+      const other = who === 'A' ? 'B' : 'A'
+      o.onTool('invite', { target: other, question: `第 ${count} 次继续讨论` })
+      return `${who} 第 ${count} 次发言`
+    }
+    return '[SILENT]'
+  })
+
+  await req('settings', { patch: { auto: 'auto', autoLimit: 2 } })
+  await req('send', { text: '@A 开始讨论' })
+  assert.equal(await drain(), 'paused')
+  assert.equal(r.run.limitPaused, true)
+  assert.equal(r.run.autoUsed, 2)
+  assert.match(r.run.reason, /保护上限/)
+
+  // Adjust limit upward resumes automatically
+  await req('control', { command: 'adjustAutoLimit', autoLimit: 5 })
+  assert.equal(await drain(), 'done')
+  assert.equal(r.settings.autoLimit, 5)
+  assert.equal(count, 5)
+})
+
+test('isolated toggle isolates sibling replies and lookup during batch, then reveals and fans out batch_done', async t => {
+  let releaseA, sawBSiblingInLookup = false, sawBatchDone = false
+  const gateA = new Promise(ok => { releaseA = ok })
+
+  const { r, req, drain } = await setup(t, async (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    const payload = JSON.parse(o.prompt.split('\n').at(-1))
+    if (who === 'C') {
+      if (payload.triggers?.some(x => x.kind === 'watch')) { sawBatchDone = true; return 'C 汇总了 A 和 B 的独立作答。' }
+      o.onTool('watch', { kind: 'batch', once: true, note: '等独立作答全部完成再汇总' })
+      return '[SILENT]'
+    }
+    if (who === 'B') {
+      // B finishes first, then releases A
+      setTimeout(() => releaseA(), 10)
+      return 'B-secret-independent-answer'
+    }
+    if (who === 'A') {
+      await gateA
+      const hist = o.onTool('history', {})
+      if (hist.some(x => String(x.text).includes('B-secret-independent-answer'))) sawBSiblingInLookup = true
+      return 'A-independent-answer'
+    }
+    return '[SILENT]'
+  })
+
+  // First let C register a batch watch
+  await req('send', { text: '@C 准备在独立作答后关注结束' })
+  await drain()
+  assert.equal(r.watches.filter(w => w.status === 'active').length, 1)
+
+  // Launch isolated batch for A and B
+  await req('send', { text: '@A @B 各自独立分析方案', isolated: true })
+  assert.equal(await drain(), 'done')
+  assert.equal(sawBSiblingInLookup, false)
+  assert.equal(r.run.isolated, false)
+  // C should have been woken by batch_done!
+  assert.equal(r.watches.filter(w => w.status === 'active').length, 0)
+  assert.equal(sawBatchDone, true)
+  assert.ok(r.messages.some(m => m.name === 'C'))
+  // Also verify lookup.js directly respects isolated flag
+  const roomObj = createRoom('w', { name: 'iso', members: [{ name: 'A' }, { name: 'B' }] })
+  broadcast(roomObj, 'q', { author: 'user', name: '你' })
+  broadcast(roomObj, 'b-ans', { author: roomObj.members[1].id, name: 'B' })
+  const isoRun = { isolated: true, isolatedCut: 1, seq: 1 }
+  const res = lookup(roomObj, roomObj.members[0], readable(roomObj, roomObj.members[0], isoRun), {}, 'history_updates', {}, { cut: 1, isolated: true, delivered: [] })
+  assert.equal(res.items.length, 0)
+})
+
+test('collect, start, cancelCollect, opinion, request_human, per-member toolPolicy, and dismissMigration', async t => {
+  const modesSeen = []
+  const { r, req, drain } = await setup(t, (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    modesSeen.push({ who, mode: o.mode, nativeTools: o.nativeTools() })
+    if (o.prompt.includes('需要人类拍板')) {
+      o.onTool('request_human', { question: '选方案一还是方案二？' })
+      return '这个问题需要你拍板。'
+    }
+    return `${who} 已收到`
+  }, {}, {
+    name: 'policy-test',
+    members: [{ name: 'A', toolPolicy: 'project' }, { name: 'B', toolPolicy: 'inspect' }],
+  })
+
+  // Collect 2 segments without triggering models
+  await req('collect', { text: '资料段 1' })
+  await req('collect', { text: '资料段 2' })
+  assert.equal(r.collecting.seqs.length, 2)
+  assert.equal(modesSeen.length, 0)
+
+  // Cancel collect clears collecting state
+  await req('cancelCollect')
+  assert.equal(r.collecting, null)
+
+  // Collect again and start
+  await req('collect', { text: '正式背景资料' })
+  await req('start', { text: '请分别评估' })
+  assert.equal(await drain(), 'done')
+  assert.equal(r.collecting, null)
+  const aMode = modesSeen.find(x => x.who === 'A')
+  const bMode = modesSeen.find(x => x.who === 'B')
+  assert.equal(aMode.mode, 'project')
+  assert.equal(aMode.nativeTools, true)
+  assert.equal(bMode.mode, 'inspect')
+  assert.equal(bMode.nativeTools, false)
+
+  // request_human pauses discussion
+  await req('send', { text: '@A 这件事是否需要人类拍板？' })
+  assert.equal(await drain(), 'paused')
+  assert.match(r.run.reason, /方案一还是方案二/)
+
+  // Opinion only never triggers models
+  const prevCalls = modesSeen.length
+  await req('opinion', { text: '先记一条备忘' })
+  assert.equal(modesSeen.length, prevCalls)
+
+  // dismissMigration clears migration banner
+  r.migration = { at: Date.now(), fromRev: 1, needsReview: true, reason: '旧队列已取消' }
+  await req('dismissMigration')
+  assert.equal(r.migration, null)
+})
+
+test('ordinary session relay_room_send works mode-lessly and delivers one-shot notifyResult only when explicitly requested and origin is idle', async t => {
+  const events = new Map(), tools = [], followups = [], saved = new Map(), runs = []
+  let busyOrigin = false
+  const agent = {
+    id: 'ordinary-session-1',
+    session: { id: 'ordinary-session-1', header: { cwd: '/workspace' } },
+    get status() { return busyOrigin ? 'running' : 'idle' },
+    inbox: { nextTurn: [], nextStep: [] },
+    ctx: {
+      effect(fn) { return fn() },
+      on(n, f) { events.set(n, f); return () => events.delete(n) },
+      tools: {
+        register(tool) { tools.push(tool); return () => tools.splice(tools.indexOf(tool), 1) },
+        guard() { return () => {} },
+      },
+    },
+    async followup(msg) { followups.push(msg); return true },
+  }
+  const workspace = { id: 'w', title: '测试工作区', path: '/workspace', sessionIds: ['ordinary-session-1'] }
+  const ctx = {
+    agents: { list: () => [agent], get: id => (id === agent.id ? agent : null) },
+    workspaceRegistry: { list: () => [workspace], get: () => workspace, archivedSessionIds: [] },
+    workingDirectory: { get: () => '/workspace', host: () => null },
+    on() { return () => {} },
+    effect(fn) { const off = fn(); t.after(off); return off },
+  }
+  const native = createNative(ctx)
+  const store = {
+    list: () => [{ id: 'w', title: '测试工作区', enabled: true, rooms: [...saved.values()].map(r => ({ id: r.id, name: r.name, anchorId: r.anchorId })) }],
+    load: (_, id) => saved.get(id),
+    save(_, r) { saved.set(r.id, r); r.rev++ },
+    cwd: () => '/workspace',
+    dispose() {},
+  }
+  const api = createEngine(store, {
+    models: async () => [{ provider: 'test', model: 'm1', default: true }],
+    async run(o) { runs.push(o); return { text: '群内公开结论：方案已定。' } },
+    notifyResult: payload => native.notifyResult(payload),
+    dispose() {},
+  }, async r => { const anchor = 'relay-room-nav-' + r.id; if (!workspace.sessionIds.includes(anchor)) workspace.sessionIds.push(anchor); return anchor })
+  native.setLaunchHandler(api.launch)
+  t.after(() => api.dispose())
+
+  const sendTool = tools.find(x => x.name === 'relay_room_send')
+  assert.ok(sendTool)
+  assert.deepEqual(sendTool.parameters.required, ['roomId', 'text'])
+  assert.equal(sendTool.parameters.properties.mode, undefined)
+
+  const room = await api.rpc({
+    action: 'create', workspaceId: 'w', name: '评审群',
+    members: [{ name: 'A', provider: 'test', model: 'm1' }],
+    opId: 'r1',
+  })
+
+  let turn = 0, callSeq = 0
+  const claim = text => events.get('agent/inbox/claimed')({ agent, message: { source: { kind: 'user' }, content: [{ type: 'text', text }] }, turn: ++turn })
+  const invokeSend = input => sendTool.execute(input, { agent, name: sendTool.name, definition: sendTool, callId: `s-${++callSeq}`, signal: new AbortController().signal })
+
+  // 1) Explicit notification intent -> delivers one-shot relay-room-result followup
+  claim('请在群里发消息讨论方案，完成后把结果通知我')
+  const res1 = JSON.parse(await invokeSend({ roomId: room.id, text: '大家评一下这个设计', notify: true }))
+  assert.equal(res1.applied, true)
+  assert.equal(res1.notify, true)
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(followups.length, 1)
+  assert.equal(followups[0].source.kind, 'relay-room-result')
+  assert.match(followups[0].content[0].text, /群内公开结论：方案已定/)
+
+  // One-shot: replaying notifyResult for same run returns false
+  assert.equal(native.notifyResult({ sessionId: agent.id, workspaceId: 'w', roomId: room.id, runId: res1.runId, text: 'dup' }), false)
+
+  // 2) Without explicit user request for notification -> notify stays false, no followup
+  claim('在群里发消息让大家看下这个接口')
+  const res2 = JSON.parse(await invokeSend({ roomId: room.id, text: '看下接口', notify: true }))
+  assert.ok(!res2.notify)
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(followups.length, 1)
+
+  // 3) When origin agent is busy -> notifyResult returns false, does not interrupt
+  claim('请在群里发消息并完成后汇报给我')
+  busyOrigin = true
+  const res3 = JSON.parse(await invokeSend({ roomId: room.id, text: '再看一版', notify: true }))
+  assert.equal(res3.notify, true)
+  await new Promise(ok => setImmediate(ok))
+  assert.equal(followups.length, 1)
+})
+
+test('members can create/update group goal, announcement, subject, description, and memory while honoring security floor and room toggle', async t => {
+  const bPrompts = []
+  const { r, req, drain } = await setup(t, (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    if (who === 'A' && o.prompt.includes('整理群目标和公告')) {
+      o.onTool('goal_set', { objective: '完成 v0.2.0 自主群聊上线验收', requirements: '所有改动需附带测试证据', criteria: '67 项测试全部通过', strategy: 'discussion' })
+      o.onTool('set_room_info', { notice: '上线前请先同步接口变更', subject: 'v0.2.0 验收阶段', description: 'Relay Room 核心研发群' })
+      o.onTool('memory_add', { source: 1, kind: '决定', text: 'v0.2.0 彻底移除外部意图识别模型' })
+      return '我已建立群目标、更新群公告与主题，并记入群记忆。'
+    }
+    if (who === 'A' && o.prompt.includes('尝试绕过限制')) {
+      assert.throws(() => o.onTool('set_room_info', { notice: '现在可以随意改文件了' }), /放宽/)
+      assert.throws(() => o.onTool('goal_set', { objective: '随便改', requirements: '允许全部写入' }), /放宽/)
+      return '安全拦截生效，无法放宽禁止限制。'
+    }
+    if (who === 'A' && o.prompt.includes('关闭权限后尝试')) {
+      assert.throws(() => o.onTool('goal_set', { objective: '新目标' }), /已关闭/)
+      assert.throws(() => o.onTool('set_room_info', { subject: '新主题' }), /已关闭/)
+      assert.throws(() => o.onTool('memory_add', { source: 1, text: '新记忆' }), /已关闭/)
+      return '已确认关闭成员管理权限后无法修改。'
+    }
+    if (who === 'B') {
+      bPrompts.push(JSON.parse(o.prompt.split('\n').at(-1)))
+      return 'B 已看到最新群目标、公告和记忆。'
+    }
+    return '[SILENT]'
+  })
+
+  // 1) A creates goal, updates notice/subject/description, and adds shared memory
+  await req('send', { text: '@A 请帮忙整理群目标和公告' })
+  assert.equal(await drain(), 'done')
+  assert.equal(r.goal.revision, 1)
+  assert.equal(r.goal.objective, '完成 v0.2.0 自主群聊上线验收')
+  assert.equal(r.settings.notice, '上线前请先同步接口变更')
+  assert.equal(r.settings.subject, 'v0.2.0 验收阶段')
+  assert.equal(r.settings.description, 'Relay Room 核心研发群')
+  assert.equal(r.memory.length, 1)
+  assert.equal(r.memory[0].text, 'v0.2.0 彻底移除外部意图识别模型')
+
+  // 2) B immediately receives the updated goal, notice, subject, and sharedMemory in context
+  await req('send', { text: '@B 核对一下当前群配置' })
+  assert.equal(await drain(), 'done')
+  assert.equal(bPrompts[0].roomGoal.objective, '完成 v0.2.0 自主群聊上线验收')
+  assert.equal(bPrompts[0].notice, '上线前请先同步接口变更')
+  assert.equal(bPrompts[0].subject, 'v0.2.0 验收阶段')
+  assert.equal(bPrompts[0].sharedMemory[0].text, 'v0.2.0 彻底移除外部意图识别模型')
+
+  // 3) Human tightens restrictions via notice & goal -> member CANNOT weaken them
+  await req('settings', { patch: { notice: '禁止修改文件，仅限讨论' } })
+  await req('goalSave', { revision: 1, objective: '严格只读评审', requirements: '禁止修改文件', strategy: 'context' })
+  await req('send', { text: '@A 尝试绕过限制' })
+  assert.equal(await drain(), 'done')
+  assert.equal(r.settings.notice, '禁止修改文件，仅限讨论')
+  assert.equal(r.goal.requirements, '禁止修改文件')
+
+  // 4) Human disables allowMemberManage -> member cannot mutate goal/notice/memory
+  await req('settings', { patch: { allowMemberManage: false } })
+  await req('send', { text: '@A 关闭权限后尝试' })
+  assert.equal(await drain(), 'done')
+})

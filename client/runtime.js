@@ -651,7 +651,7 @@
           return h(Fragment,null,h('span',{ref:marker,hidden:true}),id?.startsWith('relay-dm-')&&!releasedSessions.has(id)&&h(MemberHistory,{sessionId:id,key:id}),isRoom(id)?h(Manager,{sessionId:id,central:true,key:id}):children);
         });
         register('conversation.chat.selection-actions',{id:panel,order:120},({readText,clearSelection,dismiss,sessionId})=>btn(label(),()=>{const text=readText();if(text){clearSelection();dismiss();go({sessionId,quote:text})}},'',false,{title:'把选中文本带入群聊草稿',onMouseDown:e=>e.preventDefault(),style:{font:'inherit',color:'inherit',cursor:'pointer',padding:'2px 6px',background:'transparent',border:0}}));
-        const active=r=>['running','paused','stopping'].includes(r?.run?.status);
+        const active=r=>['running','waiting','paused','stopping'].includes(r?.run?.status);
         const newKey=()=>crypto.randomUUID();
         const roomStreams=new Map();
         function publishRoom(workspaceId,roomId,r){
@@ -662,7 +662,7 @@
           if(!entry||(entry.room&&r.rev<entry.room.rev))return;
           entry.room=r;
           for(const sub of entry.subs)sub.onRoom(r);
-          if(entry.timer&&r.messages?.some(x=>x.delivery?.state==='queued'))entry.visible();
+          if(entry.timer&&r.run?.status==='running')entry.visible();
         }
         function subscribeRoom(workspaceId,roomId,subscriber){
           const key=`${workspaceId}:${roomId}`;
@@ -683,7 +683,7 @@
                   if(!entry.ended)for(const s of entry.subs)s.onError?.(e);
                 }finally{entry.fetching=false}
               }
-              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)||entry.room?.messages?.some(x=>['queued','recognizing'].includes(x.delivery?.state))?650:4000);
+              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:4000);
             };
             entry.visible=()=>{if(!document.hidden&&entry.timer!=null){clearTimeout(entry.timer);tick()}};
             document.addEventListener('visibilitychange',entry.visible);

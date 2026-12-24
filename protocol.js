@@ -1,5 +1,5 @@
 // Shared Relay Room protocol constants and session identity helpers.
-export const API_VERSION = 2
+export const API_VERSION = 3
 export const PRESET = 'relay-room'
 export const ANCHOR_PREFIX = 'relay-room-nav-'
 export const DM_PREFIX = 'relay-dm-'
