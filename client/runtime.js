@@ -8,6 +8,7 @@
         }
         async function rpc(body,signal) {
           const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
+          if(res.status===413)throw Error('附件超过宿主请求大小限制，请缩小图片或分开发送');
           const out=await res.json();
           const mismatch=out.apiVersion!=null&&out.apiVersion!==CLIENT_API_VERSION;
           if(!res.ok||out.error){
@@ -43,7 +44,17 @@
           }
         }
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
-        const referenceNotice='仅分享工作区位置，不保存副本。可见成员读取的是该位置的最新内容；移动或删除原件后链接会失效。';
+        const referenceNotice='选择图片会保存加密副本；其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
+        const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
+        function readImageFile(file){
+          return new Promise((resolve,reject)=>{
+            if(!file.size||file.size>8*1024*1024)return reject(Error('图片为空或超过 8 MiB，请缩小图片'));
+            const reader=new FileReader();
+            reader.onerror=reader.onabort=()=>reject(Error('图片读取失败，请重新粘贴或选择'));
+            reader.onload=()=>resolve({kind:'image',name:file.name,base64:reader.result.split(',')[1]});
+            reader.readAsDataURL(file);
+          });
+        }
         let desktopFiles;
         ctx.inject(['remote','remote.desktopFiles'],child=>{
           desktopFiles=child.remote.desktopFiles;

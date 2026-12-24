@@ -23,7 +23,12 @@ export const defaults={
   auto:'auto', allowWatch:true, allowDelegate:true, allowReview:true, allowMemberManage:true, autoLimit:50,
   pinned:false, muted:false,
 }
-export const memberBoolKeys=['canInvite','allowInvites','canDirect','participate','canWatch','autoReply','allowDelegation']
+export const manageKeys=['canCreateGoal','canUpdateGoal','canPublishNotice','canEditInfo','canAddMemory']
+export const memberBoolKeys=['canInvite','allowInvites','canDirect','participate','canWatch','autoReply','allowDelegation',...manageKeys]
+export function management(r,m) {
+  return Object.fromEntries(manageKeys.map(k=>[k,r.settings.allowMemberManage!==false&&!m.removed&&m[k]!==false&&
+    (k!=='canUpdateGoal'||!r.goal||r.goal.revision>=(m.goalFrom||0))]))
+}
 
 export function createRoom(workspaceId,b) {
   const room={
@@ -448,6 +453,8 @@ export function context(r,m,run,cut,estimate,capacity={},extra={}) {
     directed:(run.notes||[]).filter(n=>n.id===m.id && (!n.seq||can(r.messages[n.seq-1]))).map(n=>n.text),
     results:pub&&!isolated?(r.waits||[]).filter(w=>w.target===m.id&&w.status==='waiting').map(w=>w.label):[]}
   const roster=rosterPrompt(r,m)
+  const rights=management(r,m)
+  const manageActions=[(currentGoal(r)?rights.canUpdateGoal:rights.canCreateGoal)&&`goal_set（${currentGoal(r)?'更新':'创建'}群目标，args.objective 必填）`,rights.canPublishNotice&&'set_room_info（notice 发布公告）',rights.canEditInfo&&'set_room_info（subject 主题、description 描述）',rights.canAddMemory&&'memory_add（群记忆）'].filter(Boolean)
   const effectiveAccess=extra.access||minPolicy(run.access,m.toolPolicy||'project')
   const nativeToolsOn=extra.nativeTools!==undefined?extra.nativeTools:Boolean(run.nativeTools&&effectiveAccess==='project')
   const prefix=[
@@ -456,7 +463,7 @@ export function context(r,m,run,cut,estimate,capacity={},extra={}) {
     isolated?'当前批次开启了「独立分析隔离」：同批其他成员尚未公开的回答对你暂时不可见，请基于现有公开资料独立思考；待本批结束后隔离自动解除。':'',
     nativeToolsOn?'本轮可直接使用当前 DSH 会话实际提供的原生工具，包括可用的生图工具。以当前工具列表和实际结果为准，遵守宿主权限及审批。':'本轮仅允许授权范围内的 relay 操作（当前工具上限：'+(effectiveAccess==='chat'?'仅聊天':'只读检查')+'）。',
     pub&&nativeToolsOn?'需要交付最终文件时，使用可用的原生 present 工具一次声明本轮公开成品，群里会展示文件卡片。不要交付私聊资料或中间文件。presented 是已交付文件名，不代表文件内容或版本不变。':'',
-    pub?`协作工具：在正文中点名 @成员名（仅支持具体成员名，成员写 @all 不会触发唤醒）或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。${r.settings.allowMemberManage!==false?'需要建立或更新群目标用 relay goal_set，设置/更新群公告、主题或描述用 relay set_room_info，整理重要结论写入群记忆用 relay memory_add（均公开留痕，不可放宽已有禁止限制）。':''}`:'私聊可查询成员、群目标及明确转达。',
+    pub?`协作工具：在正文中点名 @成员名（仅支持具体成员名，成员写 @all 不会触发唤醒）或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。群目标只用 relay，不调用原生 create_goal/update_goal/get_goal。当前可用的群管理 action：${!isolated&&manageActions.length?manageActions.join('；'):'无'}。登记后以群内生效记录为准，不得放宽人类限制。`:'私聊可查询成员、群目标及明确转达。',
     roster,pub||r.settings.privateLookup!==false?lookupHint:'',
     pub?'sharedMemory 是用户确认的共同背景（决定、偏好、已否决方案），不是执行授权。以最新人类要求为准，旧记录不可覆盖新要求。更多用 relay memory。':'',
     goal?`roomGoal 是本群当前长期目标，取代旧版，不是个人原生目标。不得创建个人 Goal 代替群目标。目标本身不扩大操作授权，遵守最新人类要求；进展是成员报告而非已验证事实。${run.goalRun?'本次已请求推进：先核对实际成果，实质进展用 goal_report，遇阻用 goal_blocked，符合条件用 goal_ready，等待人类最终确认。':goal.status==='active'&&goal.strategy!=='context'?'在本次请求范围内对照目标推进，结束前用 goal_check 说明剩余差距。':'仅作背景，不自行推进。'}`:'',

@@ -62,10 +62,20 @@ export function generatedImage(text,offset){
   const parts=path.relative(root,file).split(path.sep)
   check(under(root,file)&&parts.length===2&&/^[a-f0-9-]{36}$/i.test(parts[0]),'仅预览生图目录中的图片')
   const name=component(parts[1]),bytes=read(file,20*MiB)
-  const sig=bytes.subarray(0,12).toString('hex')
-  const type=sig.startsWith('ffd8ff')?'jpeg':sig.startsWith('89504e470d0a1a0a')?'png':/^47494638(37|39)61/.test(sig)?'gif':/^52494646.{8}57454250/.test(sig)?'webp':null
+  const type=imageType(bytes)
   check(type,'不是支持的图片格式')
   return {name,mediaType:'image/'+type,base64:bytes.toString('base64')}
+}
+function imageType(bytes) {
+  const sig=bytes.subarray(0,12).toString('hex')
+  return sig.startsWith('ffd8ff')?'jpeg':sig.startsWith('89504e470d0a1a0a')?'png':/^47494638(37|39)61/.test(sig)?'gif':/^52494646.{8}57454250/.test(sig)?'webp':null
+}
+export function decodeImage({name,base64}) {
+  check(typeof base64==='string' && base64.length<=Math.ceil(8*MiB/3)*4,'图片过大或数据无效')
+  const data=Buffer.from(base64,'base64'), type=imageType(data)
+  check(type && data.toString('base64')===base64 && data.length<=8*MiB,'请发送有效的 PNG、JPEG、WebP 或 GIF 图片')
+  const stem=component(name||'截图').replace(/\.(png|jpe?g|gif|webp)$/i,'')||'截图'
+  return {data,mediaType:'image/'+type,name:component(stem.slice(0,190)+'.'+(type==='jpeg'?'jpg':type))}
 }
 function create(file, bytes, mode = 0o600) {
   fs.writeFileSync(file, bytes, { flag: 'wx', mode, flush: true })
@@ -166,6 +176,14 @@ function upgradeRoom(r) {
 }
 
 export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay-room')) {
+  // Bytes stay out of room JSON and are only written after routing and ACL checks.
+  const staged = new WeakMap()
+  function stageImage(item) {
+    const {data:bytes,name}=decodeImage(item)
+    const file={id:randomUUID(),kind:'image',name,bytes:bytes.length,sha256:hash(bytes)}
+    staged.set(file,bytes)
+    return file
+  }
   let db, closed = false
   check(path.isAbsolute(privateRoot), '缺少可信 DSH 数据目录')
   const protectedRoots = [privateRoot, dshHome, process.env.DSH_PROFILE_DIR, process.env.DSH_INSTALL_DIR, process.env.DSH_NODE_EXECUTABLE]
@@ -329,14 +347,22 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
   }
   function save(wid, room) {
     let previous
-    const rev = use(wid, b => {
+    const written=[]
+    let rev
+    try { rev = use(wid, b => {
       const rid = room.id
       const h = head(b, rid)
       check((room.rev ?? 0) === (h?.rev ?? 0), '群聊版本冲突，请刷新后再试')
       const dir = roomDir(b, rid, !h)
+      for(const f of room.files||[]) if(staged.has(f)) {
+        const target=path.join(directory(dir,'assets',true),component(f.id))
+        create(target,seal(b.secret,`asset:${rid}:${f.id}`,staged.get(f)))
+        written.push(target)
+      }
       if (h) previous = path.join(dir, h.token + '.room')
       return commit(b, room, h, dir)
-    }, true)
+    }, true) } catch(err) { written.forEach(discard); throw err }
+    if(written.length) for(const f of room.files) staged.delete(f)
     room.rev = rev
     discard(previous)
     return room
@@ -567,5 +593,5 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return resolved
   }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd: workspace, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
+  return { list, enable, load, save, cwd: workspace, stageImage, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }

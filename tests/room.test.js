@@ -507,6 +507,30 @@ test('room activity follows live turns; reset preserves the previous Session wit
   assert.throws(()=>api.privateTool({sessionId:first,action:'members'}),/不再绑定/)
   assert.equal(room.members[0].sessionId,next)
 })
+test('clipboard images bypass workspace scans and survive collect, encryption and delivery',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'relay-image-')), ws={id:'w',path:path.join(dir,'workspace')}
+  fs.mkdirSync(ws.path)
+  const store=createStore({workspaceRegistry:{get:()=>ws,list:()=>[ws]}},path.join(dir,'private'))
+  store.enable('w',true)
+  const runs=[]
+  const api=createEngine(store,{run(o){runs.push(o);return {text:'ok'}},dispose(){}})
+  t.after(async()=>{await api.dispose();fs.rmSync(dir,{recursive:true,force:true})})
+  const r=await api.rpc({workspaceId:'w',action:'create',name:'image',members:[{name:'A',toolPolicy:'inspect'}]})
+  const op=(action,b={})=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,opId:crypto.randomUUID(),action,...b})
+  const image={kind:'image',name:'image.png',base64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='}
+  assert.throws(()=>store.references('w',['image.png'],true),/未找到/)
+  store.references=()=>{throw Error('unexpected workspace scan')}
+  await assert.rejects(op('send',{attachments:[{...image,base64:'AAAA'}]}),/有效/)
+  await assert.rejects(op('send',{channel:'private',attachments:[image]}),/私聊/)
+  Object.assign(r,await op('collect',{attachments:[image,image]}))
+  assert.equal(r.files.length,2);assert.notEqual(r.files[0].id,r.files[1].id)
+  assert.ok(!JSON.stringify(r).includes(image.base64))
+  const stored=store.load('w',r.id)
+  assert.equal(store.getFile('w',r.id,stored.files[1]).toString('base64'),image.base64)
+  await op('start',{text:'检查',attachments:[image]});await new Promise(ok=>setImmediate(ok))
+  assert.equal(runs[0].images.length,3);assert.equal(runs[0].images[0].base64,image.base64)
+  assert.equal(runs[0].mode,'inspect')
+})
 test('attachments are linked to the sent public message, not separate posts',async t=>{
   let prompt
   const api=createEngine({save(ws,r){r.rev++},cwd(){return 'workspace'},references(ws,paths){assert.deepEqual(paths,['docs/check.txt']);return [{id:'file1',name:'check.txt',path:paths[0],kind:'reference'}]},dispose(){}},{run(o){prompt=o.prompt;return {text:'ok'}},dispose(){}})
@@ -588,7 +612,7 @@ test('native adapter reuses an idle avatar, follows native selection and release
        toolActions.push(tools[0].parameters.properties.action.enum)
        const notice={source:{kind:'model-selection',form:'notice'}}
        const step=await events.get('agent/pre-step')({messages,turn,modelSelection:route},async()=>({kind:'enter',messages:[...messages,notice]}))
-      assert.equal(step.kind,'enter');assert.equal(guards,turn===1?1:2)
+      assert.equal(step.kind,'enter');assert.equal(guards,2)
       const emit=(type,data,seq=data.id===this.msg.id?1:6)=>{const event={type,data,seq};saved.set(seq,event);events.get('session/event')(session,event)}
       emit('user/message',this.msg)
       emit('user/message',notice)
@@ -1412,6 +1436,8 @@ test('verifyOutput falls back to verified host file when member session log is c
 
 test('native delivery has no 32-step cap and classifies quota/corrupt failures cleanly', async t => {
   const { classifyFailure } = await import('../native.js')
+  assert.equal(classifyFailure('', 'this goal operation requires a direct human turn on a top-level agent').kind,'permission')
+  assert.equal(classifyFailure('HTTP_429','请检查配额或稍后重试').kind,'rate_limit')
   const q = classifyFailure('ACCOUNT_QUOTA', "You've hit your usage limit", { provider: 'openai-codex', model: 'gpt-5.4' })
   assert.equal(q.kind, 'quota'); assert.equal(q.title, '模型额度不足'); assert.match(q.summary, /gpt-5\.4/)
   const c = classifyFailure('', 'SessionFormatError: llm/retry skips its policy attempt sequence', { provider: 'openai-codex', model: 'gpt-5.4' })

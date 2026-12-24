@@ -1,5 +1,8 @@
 // New members own normal root Sessions. Existing side Sessions stay readable.
 import {memberFiles} from './member-files.js'
+import {manageKeys} from './room.js'
+const managementFields=Object.fromEntries(manageKeys.map(k=>[k,{type:'boolean'}]))
+const sessionGoals=['create_goal','update_goal','get_goal']
 import {lookupActions} from './lookup.js'
 import {PRESET,ANCHOR_PREFIX,DM_PREFIX,anchorId as makeAnchorId,isDmId,parseDmId,parseAnyDmId} from './protocol.js'
 const privateActions=['members','goal','tell_member',...Object.keys(lookupActions)]
@@ -79,7 +82,10 @@ export function classifyFailure(code, message, meta = {}) {
   if (/SESSION_DATA_CORRUPT|SessionFormatError|stored log is corrupt|skips its policy attempt sequence|会话日志损坏/i.test(text)) {
     kind = 'corrupt'; title = '会话日志异常'
     summary = '该成员的底层原生会话日志异常，暂时无法直接续读。已保存的群记录与交付文件不受影响，可重置该成员会话后重试，或跳过该成员继续讨论。'
-  } else if (/^(?:ACCOUNT_)?QUOTA$|^BILLING$|^INSUFFICIENT_QUOTA$/i.test(upper) || /insufficient_quota|exceeded.*quota|quota.*exceeded|usage limit|hit your.*limit|plan limit|credit balance|out of credits|billing|余额不足|配额|用量已达上限|次数已用完|额度(?:已用完|不足|耗尽|超限)/i.test(raw)) {
+  } else if (/direct human turn on a top-level agent|群工具授权已失效|不允许写入此工作区|sandbox: file access denied|已关闭.*权限/i.test(raw)) {
+    kind='permission'; title='操作权限受限'
+    summary=/direct human turn/i.test(raw)?'原生会话目标仅限真人直接操作。群目标请使用 relay goal_set，或请群主检查成员权限。':'请核对成员权限、本次工具上限与宿主沙箱，不要通过切换模型扩大权限。'
+  } else if (/^(?:ACCOUNT_)?QUOTA$|^BILLING$|^INSUFFICIENT_QUOTA$/i.test(upper) || /insufficient_quota|exceeded.*quota|quota.*exceeded|usage limit|hit your.*limit|plan limit|insufficient credit balance|out of credits|余额不足|配额(?:已)?(?:不足|用完|耗尽|超限)|用量已达上限|次数已用完|额度(?:已用完|不足|耗尽|超限)/i.test(raw)) {
     kind = 'quota'; title = '模型额度不足'
     summary = `当前模型${label ? `（${label}）` : ''}额度不足或已耗尽，可切换其他模型后重试，或等待额度恢复后再重试。`
   } else if (upper === 'RATE_LIMIT' || upper === 'HTTP_429' || /\b429\b|rate[ _-]?limit|too many requests|限流|请求过于频繁/i.test(raw)) {
@@ -110,10 +116,14 @@ function withRoster(decision,text){
   return {...decision,messages:[...decision.messages,message]}
 }
 
-function relayTool(mode, authorize, onTool, channel='public') {
+function relayTool(mode, authorize, onTool, channel='public', options={}) {
   const names = Object.keys(actions).filter(name => {
     if(channel!=='public')return name==='members'||(['private','direct'].includes(channel)&&privateActions.includes(name))
     if(name==='tell_member')return false
+    const rights=options.management
+    if(name==='goal_set')return !options.isolated && rights?.[options.hasGoal?'canUpdateGoal':'canCreateGoal']!==false
+    if(name==='set_room_info')return !options.isolated && (rights?.canPublishNotice!==false || rights?.canEditInfo!==false)
+    if(name==='memory_add')return !options.isolated && rights?.canAddMemory!==false
     if (name === 'write') return mode === 'write'||mode==='project'
     if (name === 'move'||name==='delete')return mode==='project'
     if (name === 'list') return mode==='project'||mode==='inspect'
@@ -185,7 +195,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       }
     }
     return onTool(action, args, signal,files)
-  },channel)
+  },channel,options)
   const keep=dispose=>state.cleanup.push(dispose)
   const on=(name,fn)=>keep(scoped.on(name,fn))
   // A persistent native preset can already own the root. Never replace it.
@@ -203,6 +213,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     return next()
   })
   keep(scoped.tools.guard(exec => {
+    if(sessionGoals.includes(exec.name))return '这是群聊投递，不是本人直接操作。查看群目标用 relay goal，创建或更新用 relay goal_set；无权时用 relay request_human。'
     if(exec.name==='relay')return permitted(exec)?undefined:'群工具授权已失效'
     if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed()){
       if(exec.agent===agent&&exec.name&&exec.name!=='relay_room_private'&&channel==='public'&&mode&&mode!=='project'&&state.committed&&!state.reason&&!state.invalid&&valid()&&!nativeAllowed()){
@@ -213,7 +224,8 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     }
   }))
   keep(scoped.tools.register(tool))
-  if(!nativeAllowed())keep(scoped.tools.restrict({allow:['relay']}))
+  // relay is registered locally, not inherited. The mask applies to inherited tools only.
+  keep(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:[]}))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
     if (!entries.length&&ctx.agentPresets.presetForSession(agent.session)==='chat')return
@@ -454,7 +466,7 @@ export function createNative(ctx) {
     const string={type:'string'},bool={type:'boolean'},integer={type:'integer'}
     const policySpec={type:'string',enum:['project','inspect','chat'],description:'项目操作、只读检查或仅聊天。不得突破群规则、成员权限及本轮用户授权。'}
     const deliverySpec={isolated:{type:'boolean',description:'明确要求独立分析时开启，成员不提前看到同批其他人的结果。'},notify:{type:'boolean',description:'仅用户明确要求回传本次群聊结果时开启；无法投递可用 results 查询。'},toolPolicy:policySpec}
-    const fields={name:string,provider:string,model:string,effort:string,hint:{type:'string',maxLength:3000},muted:bool,canInvite:bool,allowInvites:bool,canDirect:bool,participate:bool,canWatch:bool,autoReply:bool,allowDelegation:bool,toolPolicy:policySpec}
+    const fields={name:string,provider:string,model:string,effort:string,hint:{type:'string',maxLength:3000},muted:bool,canInvite:bool,allowInvites:bool,canDirect:bool,participate:bool,canWatch:bool,autoReply:bool,allowDelegation:bool,toolPolicy:policySpec,...managementFields}
     const memberSpec={type:'object',additionalProperties:false,properties:{...fields,
       agentPreset:{type:'string',description:'成员的 DSH 原生会话模式 ID，查 catalog.presets；省略则新成员用默认，分支继承来源。'},
       source:{type:'string',enum:['new','current','session'],description:'current 为本对话的原生分支；session 需 sourceSessionId；分支默认继承模型。'},sourceSessionId:string,
@@ -631,7 +643,7 @@ export function createNative(ctx) {
             name:{type:'string'},provider:{type:'string'},model:{type:'string'},effort:{type:'string'},hint:{type:'string'},
             agentPreset:{type:'string'},toolPolicy:{type:'string',enum:['project','inspect','chat']},
             participate:{type:'boolean'},canWatch:{type:'boolean'},autoReply:{type:'boolean'},
-            canInvite:{type:'boolean'},allowInvites:{type:'boolean'},canDirect:{type:'boolean'},allowDelegation:{type:'boolean'},
+             canInvite:{type:'boolean'},allowInvites:{type:'boolean'},canDirect:{type:'boolean'},allowDelegation:{type:'boolean'},...managementFields,
           }}},
         }},
       }},

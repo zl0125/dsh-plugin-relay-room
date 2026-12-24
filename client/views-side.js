@@ -152,9 +152,9 @@
             if(item.model){next.provider=item.model.provider;next.model=item.model.model;next.effort=item.model.effort||''}
             set(next);
           }
-          const liveEditableKeys=['participate','canWatch','autoReply','canInvite','allowInvites','canDirect','allowDelegation','toolPolicy'];
+          const liveEditableKeys=['participate','canWatch','autoReply','canInvite','allowInvites','canDirect','allowDelegation','toolPolicy',...memberRights.map(([k])=>k)];
           async function save(){
-            const member=adding?(bound?{name:m.name.trim(),hint:m.hint||'',participate:m.participate,canWatch:m.canWatch,autoReply:m.autoReply,canInvite:m.canInvite,allowInvites:m.allowInvites,canDirect:m.canDirect,allowDelegation:m.allowDelegation,toolPolicy:m.toolPolicy}:pickMember(m)):
+            const member=adding?(bound?{...pickRights(m),name:m.name.trim(),hint:m.hint||'',participate:m.participate,canWatch:m.canWatch,autoReply:m.autoReply,canInvite:m.canInvite,allowInvites:m.allowInvites,canDirect:m.canDirect,allowDelegation:m.allowDelegation,toolPolicy:m.toolPolicy}:pickMember(m)):
               Object.fromEntries(Object.entries(pickMember(m)).filter(([k])=>k in edits&&(!bound||k==='name'||k==='hint'||liveEditableKeys.includes(k))));
             const value=adding?await act('add',{member,restoreId:old?.id,reuse,history,ranges,count:+count,summary,shareGoal,shareGoalHistory,...(importing&&branch?{sourceSessionId:branch.sessionId}:{})},importing?'已导入对话分支作为群成员':''):await act('member',{id:old.id,patch:member},'已保存成员设置');
             if(value)open('members');
@@ -194,6 +194,7 @@
                 check('允许关注后续进展',m.canWatch!==false,canWatch=>set({...m,canWatch})),
                 check('允许自动回应事件',m.autoReply!==false,autoReply=>set({...m,autoReply})),
                 check('允许接受委派',m.allowDelegation!==false,allowDelegation=>set({...m,allowDelegation})),
+                ...memberRights.map(([key,label])=>check(label,m[key]!==false,v=>set({...m,[key]:v}))),
                 check('可邀请成员',m.canInvite!==false,canInvite=>set({...m,canInvite})),
                 check('可被成员邀请',m.allowInvites!==false,allowInvites=>set({...m,allowInvites})),
                 check('可委派任务',m.canDirect!==false,canDirect=>set({...m,canDirect}))))),
@@ -244,6 +245,8 @@
               check('可被成员邀请',m.allowInvites!==false,()=>togglePermission(m,'allowInvites','可被成员邀请')),
               check('可委派任务',m.canDirect!==false,()=>togglePermission(m,'canDirect','可委派任务')),
               check('静音',!!m.muted,()=>togglePermission(m,'muted','静音'))),
+            sub(r.settings.allowMemberManage===false?'群管理 · 总开关已关闭，以下设置暂不生效':'群管理 · 独立于项目读写权限'),
+            div('permissionSwitches',...memberRights.map(([key,label])=>check(label,m[key]!==false,()=>togglePermission(m,key,label)))),
             h('details',null,h('summary',null,`历史访问 · 加入后 #${m.joined}${m.grants.length?' · 有额外授权':''}`),stack(
               sub('加入前额外授权：'+(m.grants.map(a=>a.join('–')).join(', ')||'无')),field('公开消息编号',input(ranges[m.id]||'',text=>setRanges({...ranges,[m.id]:text}),'例如 #20-38,42')),
               btn('确认授权给 '+m.name,()=>grant(m),'bare accent',busy||r.archived||live||!(ranges[m.id]||'').trim()),
@@ -261,7 +264,7 @@
               check('允许成员关注后续事件（watch）',val('allowWatch')!==false,update('allowWatch')),
               check('允许成员间委派任务（delegate）',val('allowDelegate')!==false,update('allowDelegate')),
               check('允许成员提交成果与复查（outcome / review）',val('allowReview')!==false,update('allowReview')),
-              check('允许成员建立/更新群目标、群公告与群记忆',val('allowMemberManage')!==false,update('allowMemberManage')),
+              check('群管理总开关 · 具体能力在成员权限中设置',val('allowMemberManage')!==false,update('allowMemberManage')),
               num('autoLimit','自动唤醒保护上限（1–1000，默认 50）',1,1000),
               sub('成员无实质新信息时应自行静默；此上限仅作防失控保护，达到后暂停并可随时继续或调整。'),
               autoLimitError&&h('div',{className:'danger',role:'alert'},autoLimitError),
@@ -322,6 +325,10 @@
           async function upload(file){
             if(!file)return;
             load(true);try{
+              if(isImageFile(file)){
+                if(await confirm('分享图片副本到群聊？',file.name+' · 图片将随群聊加密保存。'))await act('shareReference',{image:await readImageFile(file)},'已分享图片');
+                return;
+              }
               const [path]=await resolveFiles(r,[file]);
               if(await confirm('确认分享匹配到的工作区文件？',path+'\n'+referenceNotice))await act('shareReference',{path},'已分享文件位置');
             }catch(e){fail(e.message)}finally{load(false)}
@@ -336,7 +343,7 @@
             input(path,bind,'工作区相对路径，如 results/报告.pdf'),btn('分享文件位置',async()=>{if(await confirm('公开分享文件位置？',path+'\n'+referenceNotice)&&await act('shareReference',{path},'已分享文件位置'))bind('')},'',disabled||!path.trim())),
             ...r.files.filter(f=>f.name.toLowerCase().includes(q.toLowerCase())).reverse().map(f=>h('div',{className:'slab',key:f.id,onContextMenu:f.kind==='reference'?fileMenu(r.anchorId,()=>referencePath(r,f)):undefined},
               f.kind==='reference'?h(ReferenceCard,{room:r,file:f,panel:true}):h('strong',null,f.name),
-              f.kind!=='reference'&&sub(`旧附件 · ${f.bytes.toLocaleString()} 字节`),
+              f.kind!=='reference'&&sub(`${f.kind==='image'?'图片副本':'旧附件'} · ${f.bytes.toLocaleString()} 字节`),
               image?.id===f.id&&h('img',{src:image.src,alt:f.name}),row(pub&&btn(files.includes(f.id)?'移出草稿':'引用',()=>attach(toggle(files,f.id)),'',disabled),
                 f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
                 f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));

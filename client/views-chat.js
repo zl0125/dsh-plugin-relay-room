@@ -165,7 +165,8 @@
           function stage(items){
             if(!pub||cannot||opinionOnly)return;
             const added=Array.from(items);
-            if(added.length+queued.length>8)return fail('一次最多 8 个工作区文件');
+            if(added.length+queued.length+files.length>8)return fail('一次最多 8 个附件');
+            setSendError('');
             queue([...queued,...added]);box.current?.focus();
           }
           function talk(channel,id){
@@ -196,13 +197,24 @@
           effect(()=>{if(!scroll.current)return;if(bottom.current){scroll.current.scrollTop=scroll.current.scrollHeight;more(false)}else more(true)},[list.length,previews,key]);
           effect(()=>{if(pub)seen.set(r.id,list.at(-1)?.seq||0)},[r.id,pub,list.length]);
           function ctl(command,data){return act('control',{command,runId:run?.id,...data})}
+          async function prepareAttachments(){
+            if(!queued.length)return [];
+            if(!pub)throw Error('私聊不能自动携带群资料');
+            if(queued.filter(isImageFile).reduce((n,f)=>n+f.size,0)>8*1024*1024)throw Error('图片合计超过 8 MiB，请缩小或分开发送');
+            const refs=queued.filter(f=>!isImageFile(f));
+            const paths=refs.length?await resolveFiles(r,refs):[];
+            if(paths.length&&!await confirm('确认分享匹配到的工作区文件？',paths.join('\n')+'\n'+referenceNotice))return null;
+            let i=0;
+            return Promise.all(queued.map(f=>isImageFile(f)?readImageFile(f):{path:paths[i++]}));
+          }
           async function startCollected(){
             if(busy||sending.current||live||r.archived)return;
             const prior=text;
             sending.current=true;setStaging('正在启动讨论…');setSendError('');
             let value;
             try{
-              value=await act('start',{text,targets:handles.length?handles:undefined,isolated,toolPolicy:policy});
+              const attachments=await prepareAttachments();if(!attachments)return;
+              value=await act('start',{text,fileIds:files,attachments,targets:handles.length?handles:undefined,isolated,toolPolicy:policy});
             }catch(err){setSendError(err.message)}finally{sending.current=false;setStaging(false);requestAnimationFrame(()=>box.current?.focus())}
             if(!value)return;
             resetOptions();queue([]);
@@ -231,13 +243,7 @@
             sending.current=true;setStaging('准备发送…');setSendError('');
             let value;
             try{
-              let attachments;
-              if(queued.length){
-                setStaging('核对附件…');
-                const paths=await resolveFiles(r,queued);
-                if(!pub||!await confirm('确认分享匹配到的工作区文件？',paths.join('\n')+'\n'+referenceNotice))return;
-                attachments=paths.map(path=>({path}));
-              }
+              const attachments=await prepareAttachments();if(!attachments)return;
               setStaging(collecting?'正在保存资料…':'正在发送…');
               if(collecting){
                 value=await act('collect',{text,fileIds:files,attachments});
@@ -359,7 +365,7 @@
                   pub&&div('chips',...files.map(k=>btn((r.files.find(f=>f.id===k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
                   !picking&&showSuggestions&&div('row suggest',...['all',...members.map(m=>m.handle)].filter(s=>s.toLowerCase().includes(query)).map(s=>btn('@'+s,()=>{change(text.slice(0,-suggestions[1].length-1)+'@'+s+' ');box.current.focus()},'bare accent',false,{key:s})),
                     ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
-                  queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>queue(queued.filter((_,j)=>i!==j))}))),
+                  queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>{if(!sending.current){setSendError('');queue(queued.filter((_,j)=>i!==j))}}})),queued.some(isImageFile)&&sub('图片随群聊加密保存 · 合计最多 8 MiB')),
                   area(text,change,collecting?'输入要暂存的资料段…':live?'随时补充消息，或 @ 指定成员…':pub?'输入消息（不写 @ 由全员接收并自主判断）…':'输入单聊消息…',{ref:box,rows:2,className:'draft',disabled:!pub&&cannot,onKeyDown:dropdown,maxLength:64000,'aria-label':'消息',onPaste:e=>{if(pub&&!cannot&&!opinionOnly&&e.clipboardData.files.length){e.preventDefault();stage(e.clipboardData.files)}},onDragOver:e=>{if(pub&&!cannot&&!opinionOnly)e.preventDefault()},onDrop:e=>{if(pub&&!cannot&&!opinionOnly&&e.dataTransfer.files.length){e.preventDefault();stage(e.dataTransfer.files)}}}),
                   pub&&picking==='members'&&div('sendOptions',btn('全体参与成员',()=>pickHandle(''),!parsed?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
                     ...members.map(m=>{const on=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn('@'+m.name+(m.muted?' · 静音':m.participate===false?' · 仅@':''),()=>pickHandle(m.handle),on?'sel':'',cannot||(!on&&m.muted),{key:m.id,'aria-pressed':on})}),

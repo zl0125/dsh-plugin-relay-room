@@ -1,4 +1,4 @@
-import {createStore} from './store.js'
+import {createStore,decodeImage} from './store.js'
 import {createNative} from './native.js'
 import {createEngine} from './engine.js'
 import {createAnchor} from './anchor.js'
@@ -25,6 +25,19 @@ export function apply(ctx){
       try{
         if(!/^application\/json(?:;|$)/i.test(req.headers.get('content-type')||''))throw Error('仅支持 JSON')
         const body=await req.json()
+        const uploads=body.action==='shareReference'&&body.image?[body.image]:
+          Array.isArray(body.attachments)?body.attachments.filter(x=>x?.kind==='image'):[]
+        if(uploads.length){
+          const limits=ctx.attachments.imageLimits
+          if(uploads.length>Math.min(8,limits.maxImagesPerMessage))throw Error('图片数量超过上限，请分开发送')
+          let total=0
+          for(const item of uploads){
+            const image=decodeImage(item)
+            total+=image.data.length
+            if(total>Math.min(8*1024*1024,limits.maxMessageImageBytes))throw Error('图片合计超过上限，请分开发送')
+            await ctx.attachments.validateImage(image)
+          }
+        }
         const value=await engine.rpc(body)
         return Response.json({value,apiVersion:API_VERSION},{headers})
       }catch(err){return Response.json({error:String(err.message).slice(0,1024),apiVersion:API_VERSION},{status:400,headers})}

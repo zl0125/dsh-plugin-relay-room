@@ -1,7 +1,7 @@
 import { randomUUID as uuid } from 'node:crypto'
 import path from 'node:path'
 import {
-  check, str, number, member, resolve, resolveDelivery, visible, context, broadcast, settings,
+  check, str, number, member, resolve, resolveDelivery, visible, context, broadcast, settings, memberBoolKeys, manageKeys, management,
   createRoom, addMember, uniqueMemberName, updateMember, deleteMember, ranges, fileMode,
   directory, rosterPrompt, currentGoal, goalView, setGoal, roomLimit, recordSync, syncLimits,
   readable, frozen, privateAddress, addresses, extractMemberMentions, minPolicy, policyLevels,
@@ -319,7 +319,7 @@ function scopedActions(r, q, m, data, store, trace, requests, onFile, turnState,
       return { status: '已登记人工决定请求，本轮结束后将暂停等待人类处理' }
     }
     if (action === 'goal_set') {
-      check(r.settings.allowMemberManage !== false, '当前群聊已关闭成员管理群目标权限')
+      check(management(r,m)[currentGoal(r)?'canUpdateGoal':'canCreateGoal'], `已关闭${currentGoal(r)?'更新':'创建'}群目标权限或目标不可见`)
       check(!frozen(q) && !requests.some(x => x.action === 'goal_set'), '独立隔离期间不可修改群目标，或本轮已提交目标更新')
       const objective = str(args.objective, 6000)
       const requirements = str(args.requirements ?? '', 3000, true)
@@ -342,11 +342,13 @@ function scopedActions(r, q, m, data, store, trace, requests, onFile, turnState,
         const nextGoalLimit = fileMode([objective, requirements, criteria].join('\n'), r)
         check(policyLevels.indexOf(nextGoalLimit) <= policyLevels.indexOf(prevGoalLimit), '不能通过修改群目标放宽已有的文件或工具禁止限制，请由人类在群设置中调整')
       }
-      requests.push({ action: 'goal_set', payload: { objective, requirements, criteria, strategy, refs, files: filesArg, turns, minutes } })
+      requests.push({ action: 'goal_set', revision:r.goal?.revision || 0, updating:!!oldGoal, payload: { objective, requirements, criteria, strategy, refs, files: filesArg, turns, minutes } })
       return { status: '已登记建立/更新群目标，本轮结束后公开生效并保留历史版本' }
     }
     if (action === 'set_room_info') {
-      check(r.settings.allowMemberManage !== false, '当前群聊已关闭成员修改群公告与资料权限')
+      const rights=management(r,m)
+      check(args.notice===undefined || rights.canPublishNotice,'已关闭发布群公告权限')
+      check((args.subject===undefined && args.description===undefined) || rights.canEditInfo,'已关闭编辑群资料权限')
       check(!frozen(q) && !requests.some(x => x.action === 'set_room_info'), '独立隔离期间不可修改群公告，或本轮已提交群资料更新')
       const patch = {}
       for (const key of ['notice', 'subject', 'description']) {
@@ -358,11 +360,11 @@ function scopedActions(r, q, m, data, store, trace, requests, onFile, turnState,
         const nextNoticeLimit = fileMode(patch.notice)
         check(policyLevels.indexOf(nextNoticeLimit) <= policyLevels.indexOf(prevNoticeLimit), '不能通过修改群公告放宽已有的文件或工具禁止限制，请由人类在群设置中调整')
       }
-      requests.push({ action: 'set_room_info', patch })
+      requests.push({ action: 'set_room_info', patch, original:Object.fromEntries(Object.keys(patch).map(k=>[k,r.settings[k]])) })
       return { status: '已登记更新群资料，本轮结束后公开留痕生效' }
     }
     if (action === 'memory_add') {
-      check(r.settings.allowMemberManage !== false, '当前群聊已关闭成员记入群记忆权限')
+      check(management(r,m).canAddMemory, '已关闭写入群记忆权限')
       check(!frozen(q) && requests.filter(x => x.action === 'memory_add').length < 4, '独立隔离期间不可记入群记忆，或单次记入条数已达上限')
       const seq = number(args.source, 1, r.messages.length)
       check(can(r.messages[seq - 1]), '仅可将自己可见的公开消息记入群记忆')
@@ -490,8 +492,18 @@ function publishTurn(r, m, requests, msg, turnState, versions, output, cut = r.m
       void row
       continue
     }
+    if (['goal_set','set_room_info','memory_add'].includes(req.action)) {
+      const rights=management(r,m)
+      const allowed=req.action==='goal_set' ? rights[req.updating?'canUpdateGoal':'canCreateGoal'] && req.updating===!!currentGoal(r) && req.revision===(r.goal?.revision||0)
+        : req.action==='memory_add' ? rights.canAddMemory
+        : Object.keys(req.patch).every(k=>rights[k==='notice'?'canPublishNotice':'canEditInfo'] && r.settings[k]===req.original[k])
+      if(!allowed || frozen(q)) {
+        broadcast(r,`${m.name} 的群管理请求未生效：权限或内容已变更，请核对后再提交。`,{runId:q.id,sourceSeq:msg?.seq})
+        continue
+      }
+    }
     if (req.action === 'goal_set') {
-      const hadGoal = Boolean(r.goal)
+      const hadGoal = req.updating
       try {
         setGoal(r, { ...req.payload, revision: r.goal?.revision || 0 })
         q.goalRevision = r.goal.revision
@@ -756,7 +768,12 @@ export function createEngine(store, native, ensure) {
       const liveCan = readable(r, m, q)
       const images = []
       const reqRow = r.messages[q.seq - 1]
-      for (const f of data.files.filter(f => reqRow?.fileIds?.includes(f.id))) {
+      const imageIds = new Set(reqRow?.fileIds || [])
+      for (const event of events || []) {
+        const row = r.messages[event.seq - 1]
+        if (row?.author === 'user' && liveCan(row) && row.seq <= cut) for (const fid of row.fileIds || []) imageIds.add(fid)
+      }
+      for (const f of data.files.filter(f => imageIds.has(f.id))) {
         if (f.kind === 'reference') continue
         const ext = f.name.split('.').pop().toLowerCase()
         if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) images.push({ name: f.name, mediaType: 'image/' + (ext === 'jpg' ? 'jpeg' : ext), base64: store.getFile(ws, r.id, f).toString('base64') })
@@ -793,7 +810,7 @@ export function createEngine(store, native, ensure) {
         },
         onActivity(names) { if (valid()) { handle.activity = [...new Set(names)].slice(0, 5).join('、'); s.version++ } },
         display: { from: reqRow?.name || '你', text: reqRow?.text || '', channel: q.channel },
-        nativeTools: canNativeTools,
+        nativeTools: canNativeTools, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q),
         onDelta(text) { if (valid()) { handle.text = turnState.silent ? '' : text; s.version++ } },
         supplements: after => {
           if (!valid() || q.channel !== 'public') return []
@@ -985,7 +1002,7 @@ export function createEngine(store, native, ensure) {
         for (const f of q.failures) if (f.memberId === id) resolveFailureRow(r, f, 'retried', '用户发送新消息')
         q.failures = q.failures.filter(f => f.memberId !== id)
       }
-      if (s.live.has(id)) {
+      if (s.live.has(id) && !plan.fileIds.length) {
         ;(q.notes ??= []).push({ id, text: `用户补充：${row.text}`, seq: row.seq, supplement: true })
       } else {
         enqueue(r, id, { kind: plan.explicit ? 'mention' : 'human', seq: row.seq, from: 'user', text: row.text.slice(0, 320), auto: false, key: `human:${row.seq}` })
@@ -1222,6 +1239,23 @@ export function createEngine(store, native, ensure) {
     }
   }
 
+  function attachments(r, ws, b) {
+    const items = b.attachments ?? [], ids = b.fileIds ?? []
+    check(Array.isArray(ids) && Array.isArray(items) && items.length + ids.length <= 8, '一次最多发送 8 个附件')
+    check(!items.length || (b.channel ?? 'public') === 'public', '私聊不能自动携带群资料')
+    check(ids.every(id => r.files.some(f => f.id === id && r.messages[f.seq-1]?.channel === 'public')), '群文件不存在或未公开')
+    const refs = items.filter(x => x?.kind !== 'image')
+    const paths = refs.length ? store.references(ws, refs.map(x => x?.path)) : []
+    let total = 0, index = 0
+    return items.map(item => {
+      if (item.kind !== 'image') return paths[index++]
+      check(!item.path, '图片副本不能同时指定文件路径')
+      const f = store.stageImage(item)
+      total += f.bytes
+      check(total <= 8 * 1024 * 1024, '每条消息上传图片合计不能超过 8 MiB')
+      return f
+    })
+  }
   const mutateHandlers = {
     dismissMigration(s, r) { r.migration = null },
     remember(s, r, ws, b) {
@@ -1285,7 +1319,7 @@ export function createEngine(store, native, ensure) {
       const items = b.attachments ?? []
       check(Array.isArray(items) && items.length <= 8, '一次最多附加 8 个文件')
       const text = str(b.text ?? '', 64000, items.length > 0 || (b.fileIds?.length > 0))
-      const added = items.length ? store.references(ws, items.map(item => item.path)) : []
+      const added = attachments(r, ws, b)
       for (const f of added) { f.seq = r.messages.length + 1; r.files.push(f) }
       const fileIds = [...new Set([...(b.fileIds || []), ...added.map(f => f.id)])]
       const row = broadcast(r, text || '共享资料：' + added.map(f => f.name).join('、'), { author: 'user', name: '你', intent: 'collect', fileIds })
@@ -1303,11 +1337,14 @@ export function createEngine(store, native, ensure) {
       check(text, '请先暂存资料或输入说明')
       const toolPolicy = minPolicy(b.toolPolicy ?? r.settings.defaultPolicy ?? 'project', collected?.access)
       r.collecting = null
-      startRun(r, { ...b, action: 'start', text, toolPolicy })
+      const added = attachments(r, ws, b)
+      for (const f of added) { f.seq = r.messages.length + 1; r.files.push(f) }
+      const fileIds = [...new Set([...(collected?.seqs || []).flatMap(seq => shared(r,seq).fileIds || []), ...(b.fileIds || []), ...added.map(f=>f.id)])]
+      startRun(r, { ...b, action: 'start', text, toolPolicy, fileIds }, new Set(added.map(f=>f.id)))
     },
     add(s, r, ws, b) { addMember(r, b) },
     member(s, r, ws, b) {
-      const allowedWhilePending = ['muted', 'removed', 'participate', 'canWatch', 'autoReply', 'canInvite', 'allowInvites', 'canDirect', 'allowDelegation', 'toolPolicy']
+      const allowedWhilePending = ['muted', 'removed', ...memberBoolKeys, 'toolPolicy']
       if (pending(r)) check(Object.keys(b.patch || {}).every(k => allowedWhilePending.includes(k)), '请先停止讨论再修改该成员配置')
       if (b.patch?.reset) {
         const m = member(r, b.id)
@@ -1336,17 +1373,14 @@ export function createEngine(store, native, ensure) {
       if (r.run && b.patch?.autoLimit != null) r.run.autoLimit = r.settings.autoLimit
     },
     send(s, r, ws, b) {
-      const items = b.attachments ?? []
-      check(Array.isArray(items) && items.length <= 8, '一次最多发送 8 个附件')
+      const added = attachments(r, ws, b)
       if ((b.channel ?? 'public') === 'public' && r.run && ['running', 'waiting', 'paused'].includes(r.run.status)) {
-        const added = items.length ? store.references(ws, items.map(item => item.path)) : []
         for (const f of added) { f.seq = r.messages.length + 1; r.files.push(f) }
         appendToRun(s, r, r.run, { ...b, fileIds: [...(b.fileIds || []), ...added.map(f => f.id)] }, new Set(added.map(f => f.id)))
         r.collecting = null
         return
       }
       check(!pending(r), '已有进行中的讨论')
-      const added = items.length ? store.references(ws, items.map(item => item.path)) : []
       for (const f of added) { f.seq = r.messages.length + 1; r.files.push(f) }
       startRun(r, { ...b, fileIds: [...(b.fileIds || []), ...added.map(f => f.id)] }, new Set(added.map(f => f.id)))
       r.collecting = null
@@ -1355,10 +1389,10 @@ export function createEngine(store, native, ensure) {
     pin(s, r, ws, b) { shared(r, b.seq); r.pins = r.pins.includes(b.seq) ? r.pins.filter(n => n !== b.seq) : [...r.pins, b.seq] },
     share(s, r, ws, b) { const x = message(r, b.seq); check(x.channel !== 'public', '已经公开'); broadcast(r, x.text, { author: 'user', name: '你' }) },
     shareReference(s, r, ws, b) {
-      const [f] = store.references(ws, [b.path])
+      const [f] = attachments(r, ws, {attachments:[b.image ? {...b.image,kind:'image'} : {path:b.path}]})
       f.seq = broadcast(r, `共享文件：${f.name}`, { name: '你', author: 'user', fileIds: [f.id] }).seq
       r.files.push(f)
-      if (r.run && ['running', 'waiting'].includes(r.run.status)) fanOut(r, r.run, { kind: 'file', seq: f.seq, authorId: 'user', fileIds: [f.id], files: [f.path], summary: `用户共享了文件 ${f.name}（#${f.seq}）` })
+      if (r.run && ['running', 'waiting'].includes(r.run.status)) fanOut(r, r.run, { kind: 'file', seq: f.seq, authorId: 'user', fileIds: [f.id], files: [f.path || f.name], summary: `用户共享了文件 ${f.name}（#${f.seq}）` })
     },
     adopt(s, r, ws, b) { const v = r.revisions.find(v => v.id === b.id); check(v, '版本不存在'); r.adopted = v.id; broadcast(r, `已采纳 #${v.seq} 的候选方案`) },
     wait(s, r, ws, b) {
@@ -1876,7 +1910,7 @@ export function createEngine(store, native, ensure) {
     return route
   }
   function sanitizeMemberPatch(src, catalog, presets, currentMember) {
-    const allowed = new Set(['name', 'hint', 'agentPreset', 'provider', 'model', 'effort', 'toolPolicy', 'muted', 'canInvite', 'allowInvites', 'canDirect', 'participate', 'canWatch', 'autoReply', 'allowDelegation'])
+    const allowed = new Set(['name', 'hint', 'agentPreset', 'provider', 'model', 'effort', 'toolPolicy', 'muted', ...memberBoolKeys])
     for (const k of Object.keys(src || {})) check(allowed.has(k), `无效成员配置：${k}`)
     const patch = {}
     if (src.name !== undefined) patch.name = str(src.name, 32)
@@ -1886,7 +1920,7 @@ export function createEngine(store, native, ensure) {
       if (preset) check(presets.some(p => p.id === preset), '请从 catalog.presets 选择可用的会话模式')
       patch.agentPreset = preset
     }
-    for (const k of ['muted', 'canInvite', 'allowInvites', 'canDirect', 'participate', 'canWatch', 'autoReply', 'allowDelegation']) {
+    for (const k of ['muted', ...memberBoolKeys]) {
       if (src[k] !== undefined) { check(typeof src[k] === 'boolean', `${k} 需要开关值`); patch[k] = src[k] }
     }
     if (src.toolPolicy !== undefined) {
@@ -1921,7 +1955,7 @@ export function createEngine(store, native, ensure) {
           hint: m.hint || '', agentPreset: m.agentPreset || defaultPreset, source: 'new',
           participate: m.participate !== false, canWatch: m.canWatch !== false, autoReply: m.autoReply !== false,
           canInvite: m.canInvite !== false, allowInvites: m.allowInvites !== false, canDirect: m.canDirect !== false,
-          allowDelegation: m.allowDelegation !== false, toolPolicy: m.toolPolicy || 'project',
+          allowDelegation: m.allowDelegation !== false, toolPolicy: m.toolPolicy || 'project', ...Object.fromEntries(manageKeys.map(k=>[k,m[k]!==false])),
         })
       }
     }
@@ -1956,7 +1990,7 @@ export function createEngine(store, native, ensure) {
         source: kind,
       }
       if (m.toolPolicy !== undefined) check(policyLevels.includes(m.toolPolicy), '无效的成员工具范围')
-      for (const k of ['muted', 'canInvite', 'allowInvites', 'canDirect', 'participate', 'canWatch', 'autoReply', 'allowDelegation']) {
+      for (const k of ['muted', ...memberBoolKeys]) {
         if (spec[k] !== undefined) { check(typeof spec[k] === 'boolean', `${k} 需要开关值`); m[k] = spec[k] }
       }
       const name = idx >= 0
@@ -2009,8 +2043,7 @@ export function createEngine(store, native, ensure) {
           id: r.id, name: r.name, workspaceId, settings: r.settings, status: r.run?.status || 'idle',
           watches: (r.watches || []).filter(w => w.status === 'active').length,
           waits: (r.waits || []).filter(w => w.status === 'waiting').length,
-          members: r.members.filter(m => !m.removed).map(({ name, provider, model, effort, agentPreset, hint, muted, canInvite, allowInvites, canDirect, participate, canWatch, autoReply, allowDelegation, toolPolicy, joined, grants, importedFrom }) =>
-            ({ name, provider, model, effort, agentPreset, hint, muted, canInvite, allowInvites, canDirect, participate, canWatch, autoReply, allowDelegation, toolPolicy, joined, grants, importedFrom })),
+          members: r.members.filter(m => !m.removed).map(m => Object.fromEntries(['name','provider','model','effort','agentPreset','hint','muted',...memberBoolKeys,'toolPolicy','joined','grants','importedFrom'].map(k=>[k,m[k]??(memberBoolKeys.includes(k)?true:undefined)]))),
         }
       }
       if (action === 'inspect_session') {
@@ -2227,7 +2260,7 @@ export function createEngine(store, native, ensure) {
         const out = { name: m?.name, provider, model, effort: model ? effort : '', hint: m?.hint ?? '' }
         if (m?.agentPreset) out.agentPreset = str(m.agentPreset, 256)
         if (m?.toolPolicy !== undefined) { check(policyLevels.includes(m.toolPolicy), '无效的成员工具范围'); out.toolPolicy = m.toolPolicy }
-        for (const k of ['participate', 'canWatch', 'autoReply', 'canInvite', 'allowInvites', 'canDirect', 'allowDelegation']) {
+        for (const k of memberBoolKeys) {
           if (m?.[k] !== undefined) { check(typeof m[k] === 'boolean', `${k} 需要开关值`); out[k] = m[k] }
         }
         return out

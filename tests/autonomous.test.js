@@ -428,6 +428,29 @@ test('ordinary session relay_room_send works mode-lessly and delivers one-shot n
   assert.equal(followups.length, 1)
 })
 
+test('member management is independent of workspace access and revoked before commit', async t => {
+  let release, entered
+  const ready=new Promise(resolve=>{entered=resolve})
+  const {r,req,drain}=await setup(t,async (o,n)=>{
+    if(n===1){
+      assert.throws(()=>o.onTool('set_room_info',{notice:'公告',subject:'主题'}),/资料/)
+      assert.throws(()=>o.onTool('memory_add',{source:1,text:'记忆'}),/已关闭/)
+      o.onTool('goal_set',{objective:'检查图片'})
+      o.onTool('set_room_info',{notice:'公告'})
+      await new Promise(resolve=>{release=resolve;entered()})
+    }else{
+      assert.throws(()=>o.onTool('goal_set',{objective:'新目标'}),/更新/)
+      assert.throws(()=>o.onTool('set_room_info',{notice:'新公告'}),/公告/)
+    }
+    return 'ok'
+  },{},{name:'rights',members:[{name:'A',toolPolicy:'chat',canUpdateGoal:false,canEditInfo:false,canAddMemory:false}]})
+  await req('send',{text:'开始'});await ready;await req('get')
+  await req('member',{id:r.members[0].id,patch:{canPublishNotice:false}});release();await drain()
+  assert.equal(r.goal.objective,'检查图片');assert.notEqual(r.settings.notice,'公告')
+  assert.ok(r.messages.some(x=>x.text.includes('未生效')))
+  await req('send',{text:'继续'});await drain();assert.equal(r.messages.at(-1).text,'ok')
+})
+
 test('members can create/update group goal, announcement, subject, description, and memory while honoring security floor and room toggle', async t => {
   const bPrompts = []
   const { r, req, drain } = await setup(t, (o) => {
@@ -680,7 +703,9 @@ test('D-00 & D-01: native relay allows external bridge/tool-call timing while re
       assert.match(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'late-1', toolStep: { agent: {}, declares: () => true }, signal: sig }), /授权已失效/)
 
       // 4) D-01: inspect mode denies non-relay tools and records audit evidence
-      assert.match(guardFn({ agent, name: 'automation_create', signal: sig }), /限制/)
+      assert.match(guardFn({ agent, name: 'create_goal', signal: sig }), /goal_set/)
+      if(turn===1)assert.match(guardFn({ agent, name: 'automation_create', signal: sig }), /限制/)
+      else assert.equal(guardFn({ agent, name:'read', signal:sig }),undefined)
 
       emit('assistant/message', { turn, message: { source: route, content: [{ type: 'text', text: 'done' }] } })
       emit('turn/end', { turn, reason: { kind: 'completed' } })
@@ -702,7 +727,9 @@ test('D-00 & D-01: native relay allows external bridge/tool-call timing while re
     onTool: async () => ({ ok: true }),
   })
   assert.ok(order.indexOf('register:relay') >= 0 && order.indexOf('register:relay') < order.indexOf('restrict'))
-  assert.deepEqual(restrictArg, { allow: ['relay'] })
+  assert.deepEqual(restrictArg, { allow: [] })
+  await api.run({sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'check',requestId:'d00-2',mode:'project',nativeTools:()=>true,onTool:async()=>({ok:true})})
+  assert.deepEqual(restrictArg,{deny:['create_goal','update_goal','get_goal']})
   assert.deepEqual(res.evidence, ['automation_create · 已按工具上限拦截 × 1'])
   assert.ok(!tools.includes(registeredTool))
   assert.equal(activeGuards.size, 1) // only privateTool guard remains after turn cleanup
