@@ -488,3 +488,32 @@ test('members can create/update group goal, announcement, subject, description, 
   await req('send', { text: '@A 关闭权限后尝试' })
   assert.equal(await drain(), 'done')
 })
+
+test('create and rename pass workspace cwd to anchor ensure so navigation binding succeeds', async t => {
+  const calls = []
+  const saved = new Map()
+  const store = {
+    list: () => [{ id: 'w', title: 'Workspace', enabled: true, rooms: [...saved.values()].map(r => ({ id: r.id, name: r.name })) }],
+    load: (_, id) => saved.get(id),
+    save(_, r) { saved.set(r.id, r); r.rev++ },
+    cwd(ws) { return ws === 'w' ? '/workspace/relay-room' : '' },
+    dispose() {},
+  }
+  const ensure = async (room, cwd) => {
+    calls.push({ roomId: room.id, name: room.name, cwd })
+    if (cwd !== '/workspace/relay-room') throw Error('群聊导航工作区不匹配')
+    return 'relay-room-nav-' + room.id
+  }
+  const api = createEngine(store, { models: async () => [{ provider: 'p', model: 'm', default: true }], dispose() {} }, ensure)
+  t.after(() => api.dispose())
+
+  const room = await api.rpc({ action: 'create', workspaceId: 'w', name: '新建导航测试群', members: [{ name: 'A', provider: 'p', model: 'm' }], opId: 'nav-1' })
+  assert.equal(room.anchorId, 'relay-room-nav-' + room.id)
+  assert.equal(room.linkError, undefined)
+  assert.deepEqual(calls, [{ roomId: room.id, name: '新建导航测试群', cwd: '/workspace/relay-room' }])
+
+  const renamed = await api.rpc({ action: 'settings', workspaceId: 'w', roomId: room.id, rev: room.rev, opId: 'nav-2', patch: { name: '改名后群聊' } })
+  assert.equal(renamed.anchorId, 'relay-room-nav-' + room.id)
+  assert.equal(calls.at(-1).cwd, '/workspace/relay-room')
+  assert.equal(calls.at(-1).name, '改名后群聊')
+})

@@ -637,7 +637,7 @@ export function createEngine(store, native, ensure) {
     const r = s.r
     if (r.dissolved || r.dissolving) return
     try {
-      const anchor = await ensure?.(r)
+      const anchor = await ensure?.(r, store.cwd(r.workspaceId))
       if (anchor) { r.anchorId = anchor; delete r.linkError; save(s) }
     } catch (e) { r.linkError = e.message; s.version++ }
   }
