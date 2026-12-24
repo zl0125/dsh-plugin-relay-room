@@ -20,9 +20,9 @@ Alternatively, [download the source](https://github.com/zl0125/dsh-plugin-relay-
 
 ## Core Workflows
 
-### 1. Autonomous delivery & natural group chat (v0.2.0)
-- **No `@` → all participating members**: When you send a message without `@`, every active non-muted member with **参与全员消息** (`participate`) enabled receives it and independently decides whether to reply or stay silent.
-- **Explicit `@A` / `@all`**: Delivers directly to the mentioned member(s) (or all non-muted members for `@all`).
+### 1. Autonomous delivery & natural group chat (v0.2.x)
+- **No `@` → all participating members**: When you send a message without a leading `@`, every active non-muted member with **参与全员消息** (`participate`) enabled receives it and independently decides whether to reply or stay silent. Mid-message `@` mentions still broadcast to participating members (with a pre-send hint).
+- **Leading `@A` / `@all`**: A leading `@member` (optionally prefixed with `请`/`麻烦`/`让`) or `@all` delivers directly to the mentioned member(s) (or all non-muted members for `@all`). Member-authored `@all` does not wake anyone to prevent fan-out storms.
 - **Silent termination & anti-loop guard**: Members with no new information stay silent (no empty chat bubble, no error). An adjustable auto-wakeup limit (`autoLimit`, default `50`) pauses runaway loops with one-click continue/adjust/stop.
 - **Lightweight composer options**: Toggle **独立作答** (`isolated`) for blind/independent answers (auto-revealed when the batch finishes), **仅记录** (`opinion`) to log a note without waking models, or **暂存多段资料** (`collect` / `start`) to stage multi-part material before starting.
 - **Fault isolation**: If one member hits quota, rate-limit, auth, context, or corrupt-session errors, siblings keep running and an inline failure card lets you switch models, retry, reset only that member's session, or skip without losing history or deliverables.
@@ -43,7 +43,8 @@ Alternatively, [download the source](https://github.com/zl0125/dsh-plugin-relay-
 
 ## Permissions, cost and data
 
-- Effective tool access is the strictest of room ceiling, message policy, and member `toolPolicy` (default `project`). Switch to **仅聊天** or **只读检查** when you do not want file edits.
+- Effective tool access is the strictest of room ceiling, message policy, text-level restriction, and member `toolPolicy` (default `project`). Switch to **仅聊天** or **只读检查** when you do not want file edits. When message text triggers a downgrade, the pre-send route hint and policy chip show the effective level and reason.
+- Native DSH sessions under `chat` / `inspect` enforce `restrict({ allow: ['relay'] })` and `tools.guard` with audit entries (`已按工具上限拦截`). For external MCP-bridged runtimes (e.g., AGY), DSH cannot strip built-in tools owned by the external runtime itself.
 - Add `.relay-room/` to `.gitignore` in every workspace. Encrypted records rely on local key material; copying the project directory alone is not a full backup.
 
 ## Development

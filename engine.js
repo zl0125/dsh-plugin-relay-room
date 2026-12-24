@@ -19,6 +19,18 @@ const launchAuth = Symbol('confirmed ordinary session operation')
 const notifyMeta = Symbol('explicit ordinary session result subscription')
 const pending = r => ['running', 'paused', 'stopping'].includes(r.run?.status)
 const hasActiveRun = r => ['running', 'waiting', 'paused', 'stopping'].includes(r.run?.status)
+function hasActivePendingInbox(r) {
+  return Object.entries(r.inboxes || {}).some(([id, items]) => items?.length > 0 && r.members.some(m => m.id === id && !m.removed && !m.muted))
+}
+function releaseIsolatedIfDone(r, q) {
+  if (q.isolated && !hasActivePendingInbox(r) && !(q.failures?.length)) {
+    q.isolated = false
+    delete q.isolatedCut
+    fanOut(r, q, { kind: 'batch_done', seq: r.messages.length, summary: '本批独立分析已全部完成并公开' })
+    return true
+  }
+  return false
+}
 
 // Inference is independent. A turn retains its exclusive mutating-tool slot
 // through verification, including when multiple calls arrive in the same step.
@@ -473,6 +485,7 @@ function publishTurn(r, m, requests, msg, turnState, versions, output, cut = r.m
     }
     if (req.action === 'request_human') {
       const row = msg || broadcast(r, `${m.name} 请求人类决定：${req.text}`, { ...channelOf(q), author: m.id, name: m.name })
+      q.awaitingHuman = true
       pausedByRequest = `${m.name} 请求人类决定：${req.text.slice(0, 120)}`
       void row
       continue
@@ -518,6 +531,7 @@ function publishTurn(r, m, requests, msg, turnState, versions, output, cut = r.m
       if (req.action === 'goal_report' && !repeated) q.readyBy = []
       if (req.action === 'goal_blocked') {
         g.status = 'blocked'
+        q.awaitingHuman = true
         pausedByRequest = '目标遇阻，请补充意见后继续或停止'
       } else if (req.action === 'goal_ready' && q.goalRun) {
         q.readyBy = [...new Set([...(q.readyBy || []), m.id])]
@@ -942,7 +956,7 @@ export function createEngine(store, native, ensure) {
     ensureEventState(r)
     const plan = resolveDelivery(r, { ...b, hasAttachments: attached.size > 0 })
     check(plan.channel === 'public' && q.channel === 'public' && !q.legacyFiles, '当前讨论不支持补充消息')
-    check(!(q.isolated && s.live.size > 0), '当前独立作答尚未结束，请等待完成或先停止')
+    check(!q.isolated || (q.status === 'paused' && q.awaitingHuman && !s.live.size), '当前独立作答尚未结束，请等待完成或先停止')
     for (const id of plan.ids) {
       const m = member(r, id)
       if (b.replyTo) check(visible(m, shared(r, b.replyTo)), `${m.name} 无权查看引用，请先授权`)
@@ -956,6 +970,7 @@ export function createEngine(store, native, ensure) {
     q.readyBy = []
     q.autoUsed = 0
     q.limitPaused = false
+    q.awaitingHuman = false
     const restriction = fileMode(plan.text, r)
     if (restriction !== 'project') q.nativeTools = false
     if (restriction === 'chat' || (restriction === 'inspect' && q.access === 'project')) q.access = restriction
@@ -963,7 +978,7 @@ export function createEngine(store, native, ensure) {
       q.access = minPolicy(b.toolPolicy, restriction, roomLimit(r))
       q.nativeTools = q.access === 'project'
     }
-    if (plan.isolated && !s.live.size) { q.isolated = true; q.isolatedCut = row.seq }
+    if (plan.isolated && !s.live.size && !q.isolated) { q.isolated = true; q.isolatedCut = row.seq }
     for (const id of plan.ids) {
       if (!q.participants.includes(id)) q.participants.push(id)
       if (q.failures?.some(f => f.memberId === id)) {
@@ -1062,7 +1077,8 @@ export function createEngine(store, native, ensure) {
             }
             continue
           }
-          if (activeWaitCount(r) > 0) { finish(q, 'waiting', '成员正在等待相关结果，可继续发言或取消等待'); break }
+          if (activeWaitCount(r) > 0) { releaseIsolatedIfDone(r, q); finish(q, 'waiting', '成员正在等待相关结果，可继续发言或取消等待'); break }
+          releaseIsolatedIfDone(r, q)
           finish(q, 'done', ''); break
         }
 
@@ -1081,7 +1097,7 @@ export function createEngine(store, native, ensure) {
         if (!batch.length) continue
         q.inflight = batch.map(x => x.id)
         save(s)
-        const cut = q.isolated ? (q.isolatedCut ?? r.messages.length) : r.messages.length
+        const cut = q.isolated ? Math.max(q.isolatedCut ?? r.messages.length, q.seq ?? 0) : r.messages.length
         const running = new Map()
         let wake, error
         const launchOne = (id, events, at) => {
@@ -1113,11 +1129,7 @@ export function createEngine(store, native, ensure) {
           }
         } finally { s.wake = null; await Promise.allSettled(running.values()) }
         if (error) throw error
-        if (q.isolated) {
-          q.isolated = false
-          delete q.isolatedCut
-          fanOut(r, q, { kind: 'batch_done', seq: r.messages.length, summary: '本批独立分析已全部完成并公开' })
-        }
+        releaseIsolatedIfDone(r, q)
         if (['read', 'write'].includes(q.access) && !(q.initial || []).some(id => peekInbox(r, id).length > 0 || q.failures?.some(f => f.memberId === id))) {
           q.access = 'chat'; q.paths = []
         }
@@ -1160,6 +1172,7 @@ export function createEngine(store, native, ensure) {
     clearInboxes(r)
     releaseClaims(r)
     if (q) {
+      q.awaitingHuman = false
       if (q.failures?.length) { for (const f of q.failures) resolveFailureRow(r, f, 'stopped', '讨论已停止'); q.failures = [] }
       finish(q, s.live.size ? 'stopping' : 'stopped', '已停止自动发言')
       for (const i of r.invites || []) if (i.runId === q.id && i.status === 'pending') i.status = 'cancelled'
@@ -1201,6 +1214,7 @@ export function createEngine(store, native, ensure) {
           q.failures = []
         }
         if (q.goalRevision && q.goalRevision === r.goal?.revision && ['blocked', 'paused'].includes(r.goal.status)) r.goal.status = 'active'
+        q.awaitingHuman = false
         q.status = 'running'; q.reason = ''
         break
       }
@@ -1738,8 +1752,10 @@ export function createEngine(store, native, ensure) {
         } else if (hasPendingInbox(r)) {
           q.status = 'running'; q.reason = ''; s.idleToken = null
         } else if (activeWaitCount(r) > 0) {
+          releaseIsolatedIfDone(r, q)
           finish(q, 'waiting', `已跳过 ${m.name}，其余等待仍有效`)
         } else {
+          releaseIsolatedIfDone(r, q)
           finish(q, 'done', `已跳过 ${m.name}，本轮结束`)
         }
       }

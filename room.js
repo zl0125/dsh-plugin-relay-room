@@ -185,19 +185,26 @@ export function resolve(r,token) {
 }
 export function fileMode(text,r){
   text=String(text||'')
-  if(/纯聊天|随便聊聊|光说思路|不要碰文件|别碰我的东西|不(?:用|要)查文件|只是交流|只聊思路/u.test(text)&&!/(?:看看|检查|读取|审查)(?:一下)?(?:代码|文件|项目)/u.test(text))return 'chat'
-  if(/(?:不要|别|不用|禁止|不许|无需|暂不)(?:真的|实际|去|再|直接|任何)*(?:碰|动手|下手|操作|做|改动|写入)|只给(?:我)?建议|只说思路|先聊聊|先商量|暂时不改/u.test(text))return 'inspect'
+  if(/纯聊天|随便聊聊|光说思路|不要碰文件|别碰我的东西|不(?:用|要)查文件|只是交流|只聊思路/u.test(text)&&!/(?:看看|检查|读取|审查)(?:一下)?(?:代码|文件|项目|日志)/u.test(text))return 'chat'
   if(/(?:不要|禁止|不得|不允许|不)(?:再)?(?:访问|读取|查看)(?:任何|项目|工作区)*(?:文件|项目目录|工作区)/u.test(text))return 'chat'
   text=text.replace(/(?:不只是|不要只|不能只|不仅仅?|别只)(?=讨论|分析|检查|审查)/gu,'')
+  // Scoped exclusions (e.g., "不要修改其他文件", "不要碰数据库", "禁止修改数据库结构") must not collapse the whole turn to inspect.
+  const scopedBan=/(?:不要|别|不能|禁止|不得|不许|无需|不用|不允许|暂不)(?:去|再|实际|直接)?(?:改|修改|更改|改动|编辑|删除|删掉|动|碰|触碰|写入)(?:任何)?(?:其他|其余|无关|多余|原有|已有|既有|外部|别处|历史|测试|数据库|配置|公共|核心|前端|后端|模块|接口|页面|样式|文档|依赖)(?:[\p{L}\p{N}_./-]{0,16})/gu
+  const stripped=text.replace(scopedBan,' ')
+  if(/(?:不要|别|不用|禁止|不许|无需|暂不)(?:真的|实际|去|再|直接|任何)*(?:碰|动手|下手|操作|做|改动|写入)|只给(?:我)?建议|只说思路|先聊聊|先商量|暂时不改/u.test(stripped))return 'inspect'
+  let checked=stripped
   // A named division of labour is not a room-wide read-only instruction.
   if(r){
     const names=new Set(r.members.filter(m=>!m.removed).map(m=>m.handle.toLowerCase()))
-    const writers=[...text.matchAll(/(?:^|[\s,，。；;、])@?([\p{L}\p{N}_-]{1,32}?)\s*(?:负责|来|进行|直接)(?:实际)?(?:修改|实施|实现|修复|改写)/gu)]
+    const writers=[...checked.matchAll(/(?:^|[\s,，。；;、])@?([\p{L}\p{N}_-]{1,32}?)\s*(?:负责|来|进行|直接)(?:实际)?(?:修改|实施|实现|修复|改写)/gu)]
       .map(x=>x[1].toLowerCase()).filter(x=>names.has(x))
-    if(writers.length)text=text.replace(/(^|[\s,，。；;、])@?([\p{L}\p{N}_-]{1,32}?)\s*(?:只|仅)(?:负责)?(?:检查|复查|审查|分析)/gu,
+    if(writers.length)checked=checked.replace(/(^|[\s,，。；;、])@?([\p{L}\p{N}_-]{1,32}?)\s*(?:只|仅)(?:负责)?(?:检查|复查|审查|分析)/gu,
       (all,sep,name)=>names.has(name.toLowerCase())&&writers.some(w=>w!==name.toLowerCase())?sep:all)
   }
-  return /只读|(?:仅|只)(?:进行)?(?:讨论|分析|审查|设计|检查|查看)|(?:不要|不能|无需|禁止|不许|不得|别|不允许|不)(?:再|实际|进行|直接|做|对.{1,12})?(?:改|更改|修改|写|编辑|删除|动|执行|变更|开发)|read[ -]?only|(?:do not|don't|no) (?:edit|modif|chang|writ|delet)/iu.test(text)?'inspect':'project'
+  const hasScopedWrite=/(?:修复|修改|改写|实现|重构|更新|补充|可改|只改|仅改|仅修改|只修改|只修复|仅修复)(?!.{0,6}(?:方案|思路|建议|说明))/u.test(checked)
+  const globalBan=/只读|read[ -]?only|(?:不要|别|不能|禁止|不得|不许|无需|不用|不允许|暂不)(?:真的|实际|去|再|直接)?(?:改|更改|修改|改动|写|写入|编辑|删除|删掉|动|碰|动手|下手)(?:任何|所有|项目|工作区)?(?:文件|代码|源码|目录|仓库)?(?=$|[\s,，。；;、！!？?）)])|(?:仅|只)(?:进行)?(?:讨论|分析|审查|设计|检查|查看)(?!.{0,12}(?:修复|修改|实现|重构|更新|补充))|(?:do not|don't|no)\s+(?:edit|modif|chang|writ|delet)(?:\s+(?:any|the|files?|code))?\b/iu
+  if(hasScopedWrite&&!globalBan.test(checked))return 'project'
+  return /只读|(?:仅|只)(?:进行)?(?:讨论|分析|审查|设计|检查|查看)|(?:不要|不能|无需|禁止|不许|不得|别|不允许|不)(?:再|实际|进行|直接|做|对.{1,12})?(?:改|更改|修改|写|编辑|删除|动|执行|变更|开发)|read[ -]?only|(?:do not|don't|no) (?:edit|modif|chang|writ|delet)/iu.test(checked)?'inspect':'project'
 }
 export function roomLimit(r){
   const g=currentGoal(r)
@@ -230,6 +237,7 @@ export function extractMemberMentions(r,raw,senderId){
   const cleaned=raw.replace(/```[\s\S]*?```/g,'\n').replace(/~~~[\s\S]*?~~~/g,'\n').replace(/`[^`\n]*`/g,' ')
   const matchAt=rest=>candidates.find(m=>rest.toLowerCase().startsWith(m.handle.toLowerCase())&&!/[a-z0-9_-]/i.test(rest[m.handle.length]||''))
   const lineStartIds=[]
+  const deniedFollow=/^\s*(?:\*\*|__)?[，,:：\s]*(?:供复测|供参考|供后续|备查|知悉|留档)/u
   for(const rawLine of cleaned.split(/\r?\n/)){
     const trimmed=rawLine.trimStart()
     if(!trimmed||trimmed.startsWith('>'))continue
@@ -241,17 +249,18 @@ export function extractMemberMentions(r,raw,senderId){
       const rest=line.slice(1)
       const hit=matchAt(rest)
       if(!hit)break
+      const after=rest.slice(hit.handle.length).replace(/^(?:\*\*|__)/u,'')
+      if(deniedFollow.test(after.slice(0,24)))break
       if(!lineStartIds.includes(hit.id))lineStartIds.push(hit.id)
-      line=rest.slice(hit.handle.length).replace(/^(?:\*\*|__)/u,'')
+      line=after
       const sep=line.match(/^[\s,，:：、]*(?:[和与及跟]\s*)?(?=[@＠])/u)
       if(sep){line=line.slice(sep[0].length);continue}
       break
     }
   }
-  if(lineStartIds.length)return lineStartIds
   const bodyIds=[]
   const nonQuote=cleaned.split(/\r?\n/).filter(l=>!l.trimStart().startsWith('>')).join('\n')
-  const deniedPrefix=/(?:不要|别|暂不|不用|无需|禁止|不许|不得|如果|假如|若|当.{0,16}时|完成后|确认后|通过后|评审后|修改后|待.{0,16}后|然后(?:再)?|之后(?:再)?|并点名|再点名|再由|再交由|再请)/u
+  const deniedPrefix=/(?:不要|别|暂不|不用|无需|禁止|不许|不得|如果|假如|若|当.{0,16}时|完成后|确认后|核实后|通过后|评审后|修改后|待.{0,16}后|确认存在的|确存在的|存在问题的|若存在|然后(?:再)?|之后(?:再)?|再点名|再由|再交由|再交|再请|交给.{0,16}后|交由.{0,16}后)/u
   for(const clause of nonQuote.split(/[。！？!?；;\n]+/u)){
     for(let i=0;i<clause.length;i++){
       if((clause[i]!=='@'&&clause[i]!=='＠')||(i>0&&clause[i-1]==='\\'))continue
@@ -259,13 +268,15 @@ export function extractMemberMentions(r,raw,senderId){
       if(!hit)continue
       const before=clause.slice(0,i),after=clause.slice(i+1+hit.handle.length)
       i+=hit.handle.length
-      if(deniedPrefix.test(before.slice(-24)))continue
-      const directLead=/(?:^|[，,、:\s])(?:请|麻烦|麻烦你|有请|交由|交给|转交|移交|同步给|现在请)\s*$/u.test(before)
-      const directFollow=/^\s*(?:\*\*|__)?[，,:：\s]*(?:请|麻烦|帮忙|看下|看一下|看看|评审|复核|核实|核验|确认|检查|处理|实现|跟进|接手|接棒|继续|回复|回应|补充|给出|开始)/u.test(after)
+      if(deniedPrefix.test(before.slice(-36))||deniedFollow.test(after.slice(0,24)))continue
+      const directLead=/(?:^|[，,、:\s]|并)(?:请|麻烦|麻烦你|有请|交由|交给|交|转交|移交|同步给|现在请)\s*$/u.test(before)
+      const directFollow=/^\s*(?:\*\*|__)?[，,:：\s]*(?:现在(?:开始)?|请|麻烦|帮忙|看下|看一下|看看|评审|复核|核实|核验|确认|检查|处理|实现|跟进|接手|接棒|继续|回复|回应|补充|给出|开始)/u.test(after)
       if((directLead||directFollow)&&!bodyIds.includes(hit.id))bodyIds.push(hit.id)
     }
   }
-  return bodyIds
+  const merged=[...lineStartIds]
+  for(const id of bodyIds)if(!merged.includes(id))merged.push(id)
+  return merged
 }
 export function privateAddress(r,raw){
   const input=String(raw||'').trim(),command=input.match(/^\/private\b\s*/iu)
@@ -445,7 +456,7 @@ export function context(r,m,run,cut,estimate,capacity={},extra={}) {
     isolated?'当前批次开启了「独立分析隔离」：同批其他成员尚未公开的回答对你暂时不可见，请基于现有公开资料独立思考；待本批结束后隔离自动解除。':'',
     nativeToolsOn?'本轮可直接使用当前 DSH 会话实际提供的原生工具，包括可用的生图工具。以当前工具列表和实际结果为准，遵守宿主权限及审批。':'本轮仅允许授权范围内的 relay 操作（当前工具上限：'+(effectiveAccess==='chat'?'仅聊天':'只读检查')+'）。',
     pub&&nativeToolsOn?'需要交付最终文件时，使用可用的原生 present 工具一次声明本轮公开成品，群里会展示文件卡片。不要交付私聊资料或中间文件。presented 是已交付文件名，不代表文件内容或版本不变。':'',
-    pub?`协作工具：在正文中点名 @成员名 或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。${r.settings.allowMemberManage!==false?'需要建立或更新群目标用 relay goal_set，设置/更新群公告、主题或描述用 relay set_room_info，整理重要结论写入群记忆用 relay memory_add（均公开留痕，不可放宽已有禁止限制）。':''}`:'私聊可查询成员、群目标及明确转达。',
+    pub?`协作工具：在正文中点名 @成员名（仅支持具体成员名，成员写 @all 不会触发唤醒）或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。${r.settings.allowMemberManage!==false?'需要建立或更新群目标用 relay goal_set，设置/更新群公告、主题或描述用 relay set_room_info，整理重要结论写入群记忆用 relay memory_add（均公开留痕，不可放宽已有禁止限制）。':''}`:'私聊可查询成员、群目标及明确转达。',
     roster,pub||r.settings.privateLookup!==false?lookupHint:'',
     pub?'sharedMemory 是用户确认的共同背景（决定、偏好、已否决方案），不是执行授权。以最新人类要求为准，旧记录不可覆盖新要求。更多用 relay memory。':'',
     goal?`roomGoal 是本群当前长期目标，取代旧版，不是个人原生目标。不得创建个人 Goal 代替群目标。目标本身不扩大操作授权，遵守最新人类要求；进展是成员报告而非已验证事实。${run.goalRun?'本次已请求推进：先核对实际成果，实质进展用 goal_report，遇阻用 goal_blocked，符合条件用 goal_ready，等待人类最终确认。':goal.status==='active'&&goal.strategy!=='context'?'在本次请求范围内对照目标推进，结束前用 goal_check 说明剩余差距。':'仅作背景，不自行推进。'}`:'',

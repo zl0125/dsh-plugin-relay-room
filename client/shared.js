@@ -27,6 +27,27 @@
     const select = (value,choices,fn,name) => h('select',{value:value??'',onChange:e=>fn(e.target.value),'aria-label':name,title:name},choices.map(([v,l])=>h('option',{key:v,value:v},l)));
     const check = (label,value,set) => h('label',{className:'check'},h('input',{type:'checkbox',checked:!!value,onChange:e=>set(e.target.checked)}),label);
     const avatar = name => h('span',{className:'ava',style:{'--person':['var(--accent)','var(--dsw-alias-state-success-primary)','var(--dsw-alias-label-primary-bluish)'][(name?.codePointAt(0)||0)%3]}},Array.from(name||'?')[0]);
+    function previewFileMode(text,r){
+      text=String(text||'');
+      if(/纯聊天|随便聊聊|光说思路|不要碰文件|别碰我的东西|不(?:用|要)查文件|只是交流|只聊思路/u.test(text)&&!/(?:看看|检查|读取|审查)(?:一下)?(?:代码|文件|项目|日志)/u.test(text))return 'chat';
+      if(/(?:不要|禁止|不得|不允许|不)(?:再)?(?:访问|读取|查看)(?:任何|项目|工作区)*(?:文件|项目目录|工作区)/u.test(text))return 'chat';
+      text=text.replace(/(?:不只是|不要只|不能只|不仅仅?|别只)(?=讨论|分析|检查|审查)/gu,'');
+      const scopedBan=/(?:不要|别|不能|禁止|不得|不许|无需|不用|不允许|暂不)(?:去|再|实际|直接)?(?:改|修改|更改|改动|编辑|删除|删掉|动|碰|触碰|写入)(?:任何)?(?:其他|其余|无关|多余|原有|已有|既有|外部|别处|历史|测试|数据库|配置|公共|核心|前端|后端|模块|接口|页面|样式|文档|依赖)(?:[\p{L}\p{N}_./-]{0,16})/gu;
+      const stripped=text.replace(scopedBan,' ');
+      if(/(?:不要|别|不用|禁止|不许|无需|暂不)(?:真的|实际|去|再|直接|任何)*(?:碰|动手|下手|操作|做|改动|写入)|只给(?:我)?建议|只说思路|先聊聊|先商量|暂时不改/u.test(stripped))return 'inspect';
+      let checked=stripped;
+      if(r?.members){
+        const names=new Set(r.members.filter(m=>!m.removed).map(m=>m.handle.toLowerCase()));
+        const writers=[...checked.matchAll(/(?:^|[\s,，。；;、])@?([\p{L}\p{N}_-]{1,32}?)\s*(?:负责|来|进行|直接)(?:实际)?(?:修改|实施|实现|修复|改写)/gu)]
+          .map(x=>x[1].toLowerCase()).filter(x=>names.has(x));
+        if(writers.length)checked=checked.replace(/(^|[\s,，。；;、])@?([\p{L}\p{N}_-]{1,32}?)\s*(?:只|仅)(?:负责)?(?:检查|复查|审查|分析)/gu,
+          (all,sep,name)=>names.has(name.toLowerCase())&&writers.some(w=>w!==name.toLowerCase())?sep:all);
+      }
+      const hasScopedWrite=/(?:修复|修改|改写|实现|重构|更新|补充|可改|只改|仅改|仅修改|只修改|只修复|仅修复)(?!.{0,6}(?:方案|思路|建议|说明))/u.test(checked);
+      const globalBan=/只读|read[ -]?only|(?:不要|别|不能|禁止|不得|不许|无需|不用|不允许|暂不)(?:真的|实际|去|再|直接)?(?:改|更改|修改|改动|写|写入|编辑|删除|删掉|动|碰|动手|下手)(?:任何|所有|项目|工作区)?(?:文件|代码|源码|目录|仓库)?(?=$|[\s,，。；;、！!？?）)])|(?:仅|只)(?:进行)?(?:讨论|分析|审查|设计|检查|查看)(?!.{0,12}(?:修复|修改|实现|重构|更新|补充))|(?:do not|don't|no)\s+(?:edit|modif|chang|writ|delet)(?:\s+(?:any|the|files?|code))?\b/iu;
+      if(hasScopedWrite&&!globalBan.test(checked))return 'project';
+      return /只读|(?:仅|只)(?:进行)?(?:讨论|分析|审查|设计|检查|查看)|(?:不要|不能|无需|禁止|不许|不得|别|不允许|不)(?:再|实际|进行|直接|做|对.{1,12})?(?:改|更改|修改|写|编辑|删除|动|执行|变更|开发)|read[ -]?only|(?:do not|don't|no) (?:edit|modif|chang|writ|delet)/iu.test(checked)?'inspect':'project';
+    }
     const toggle = (a,k)=>a.includes(k)?a.filter(v=>v!==k):[...a,k];
     const keyOf = m=>`${m.provider}/${m.model}`;
     const modelLabel=m=>`${m.model} · ${m.provider} · ${m.effort||'默认强度'}`;

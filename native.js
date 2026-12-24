@@ -164,9 +164,17 @@ async function checkHistory(session, ownerId, requestId) {
 function scopeDelivery(ctx, agent, options, state, route, valid) {
   const { mode, channel='public', onTool, onDelta, signal } = options
   const scoped = agent.ctx
-  const permitted = exec => state.committed && !state.reason && !state.invalid && !signal.aborted &&
-    exec.agent === agent && exec.name === 'relay' && exec.definition === tool && !exec.parent &&
-    exec.toolStep?.agent === agent && exec.toolStep.declares(tool) && state.calls.has(exec.callId) && valid()
+  const permitted = exec => {
+    if (!(state.started && state.committed && !state.reason && !state.invalid && !signal.aborted &&
+      exec.agent === agent && exec.name === 'relay' && !exec.parent && valid())) return false
+    if (!(exec.definition === tool || exec.definition?.origin === tool)) return false
+    if (exec.toolStep) {
+      return exec.toolStep.agent === agent &&
+        (exec.toolStep.declares?.(tool) || exec.toolStep.declares?.(exec.definition)) &&
+        state.calls.has(exec.callId)
+    }
+    return true
+  }
   const files=memberFiles(ctx,options,agent.session)
   const tool = relayTool(mode, permitted, (action, args, signal, exec) => {
     if (action === 'write') {
@@ -196,10 +204,16 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   })
   keep(scoped.tools.guard(exec => {
     if(exec.name==='relay')return permitted(exec)?undefined:'群工具授权已失效'
-    if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed())return '当前轮次已结束、暂停或限制了原生工具'
+    if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed()){
+      if(exec.agent===agent&&exec.name&&exec.name!=='relay_room_private'&&channel==='public'&&mode&&mode!=='project'&&state.committed&&!state.reason&&!state.invalid&&valid()&&!nativeAllowed()){
+        const key=`${exec.name} · 已按工具上限拦截`
+        state.evidence.set(key,(state.evidence.get(key)||0)+1)
+      }
+      return '当前轮次已结束、暂停或限制了原生工具'
+    }
   }))
-  if(!nativeAllowed())keep(scoped.tools.restrict({allow:[]}))
   keep(scoped.tools.register(tool))
+  if(!nativeAllowed())keep(scoped.tools.restrict({allow:['relay']}))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
     if (!entries.length&&ctx.agentPresets.presetForSession(agent.session)==='chat')return
@@ -273,7 +287,12 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     if (type === 'assistant/attempt' || type === 'assistant/message') addUsage(state, data.usage)
     if (type === 'assistant/message') {
       state.final = data.message
-      state.calls = new Set(data.message.content.filter(b => b.type === 'tool-call' && b.name === 'relay').map(b => b.id))
+      for (const b of data.message.content) {
+        if (b.type === 'tool-call' && b.name === 'relay') state.calls.add(b.id)
+      }
+    }
+    if (type === 'tool/call' && data.name === 'relay' && data.callId) {
+      state.calls.add(data.callId)
     }
     if(type==='tool/call'&&data.name!=='relay'){
       const files=[]

@@ -633,3 +633,227 @@ test('relay list and read receive (action, args, signal, files) in correct order
   assert.deepEqual(calls.map(c => c.action), ['list', 'read'])
   assert.ok(r.messages.at(-1).tools.some(t => t.includes('read README.md · abc123')))
 })
+
+test('D-00 & D-01: native relay allows external bridge/tool-call timing while rejecting invalid calls, restricts non-project tools, and audits denials', async () => {
+  const roomId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', memberId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const sessionId = `relay-dm-${roomId}-${memberId}-1-side`, parentSession = `relay-room-nav-${roomId}`, cwd = 'work'
+  const header = { cwd, parentSession, origin: 'side', agentPreset: 'standard' }
+  const session = { id: sessionId, header, readEvents: async () => [] }
+  const events = new Map(), tools = [], route = { provider: 'p', model: 'm' }
+  const order = [], activeGuards = new Set()
+  let guardFn, restrictArg, turns = 0, registeredTool
+  const agent = {
+    id: sessionId, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, model: { current: () => route },
+    ctx: {
+      effect(fn) { const off = fn(); return () => off?.() },
+      on(k, f) { events.set(k, f); return () => events.delete(k) },
+      tools: {
+        guard(fn) { activeGuards.add(fn); guardFn = fn; return () => { activeGuards.delete(fn) } },
+        restrict(arg) { order.push('restrict'); restrictArg = arg; return () => {} },
+        register(t) { order.push(`register:${t.name}`); if (t.name === 'relay') registeredTool = t; tools.push(t); return () => { const i = tools.indexOf(t); if (i >= 0) tools.splice(i, 1) } },
+        getAll: () => tools,
+      },
+    },
+    followup(msg) { this.msg = msg },
+    async whenIdle() {
+      const messages = [this.msg], turn = ++turns
+      await events.get('agent/pre-step')({ messages, turn, modelSelection: route }, async () => ({ kind: 'enter', messages }))
+      const emit = (type, data, seq = 1) => events.get('session/event')(session, { type, data, seq })
+      emit('user/message', this.msg)
+      const sig = new AbortController().signal
+
+      // 1) D-00: external MCP bridge direct call without toolStep (both raw and wrapped definition)
+      assert.equal(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'mcp-1', signal: sig }), undefined)
+      assert.equal(guardFn({ agent, name: 'relay', definition: { origin: registeredTool }, callId: 'mcp-2', signal: sig }), undefined)
+      const directRes = JSON.parse(await registeredTool.execute({ action: 'members', args: {} }, { agent, name: 'relay', definition: { origin: registeredTool }, callId: 'mcp-2', signal: sig }))
+      assert.deepEqual(directRes, { ok: true })
+
+      // 2) D-00: tool/call arrives before assistant/message (with toolStep)
+      const step = { agent, declares: d => d === registeredTool }
+      assert.match(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'late-1', toolStep: step, signal: sig }), /授权已失效/)
+      emit('tool/call', { turn, callId: 'late-1', name: 'relay', arguments: '{}' })
+      assert.equal(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'late-1', toolStep: step, signal: sig }), undefined)
+
+      // 3) Strict boundaries still reject wrong agent, parent call, mismatched toolStep
+      assert.match(guardFn({ agent: {}, name: 'relay', definition: registeredTool, callId: 'mcp-3', signal: sig }), /授权已失效/)
+      assert.match(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'mcp-4', parent: 'sub', signal: sig }), /授权已失效/)
+      assert.match(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'late-1', toolStep: { agent: {}, declares: () => true }, signal: sig }), /授权已失效/)
+
+      // 4) D-01: inspect mode denies non-relay tools and records audit evidence
+      assert.match(guardFn({ agent, name: 'automation_create', signal: sig }), /限制/)
+
+      emit('assistant/message', { turn, message: { source: route, content: [{ type: 'text', text: 'done' }] } })
+      emit('turn/end', { turn, reason: { kind: 'completed' } })
+    },
+  }
+  const api = createNative({
+    on() { return () => {} }, effect(fn) { return fn() },
+    workspaceRegistry: { archivedSessionIds: [], get: () => ({ path: cwd, sessionIds: [parentSession, sessionId] }) },
+    agents: { get: () => agent, list: () => [agent] },
+    agentPresets: { presetForSession: () => 'standard' },
+    workingDirectory: { get: () => cwd, host: () => null },
+    sessionPersistence: { stat: async () => ({ header }), list: async () => [], open: async () => ({ read: async () => ({ events: [] }), close() {} }) },
+    modelController: { catalog: async () => ({ default: {}, groups: [{ id: 'p', models: [{ id: 'm' }] }] }) },
+    attachments: { admitPromptContent: async x => x },
+  })
+  const res = await api.run({
+    sessionId, parentSession, ownerId: `${roomId}:${memberId}`, workspaceId: 'w', cwd,
+    prompt: 'check', requestId: 'd00-1', mode: 'inspect', nativeTools: () => false,
+    onTool: async () => ({ ok: true }),
+  })
+  assert.ok(order.indexOf('register:relay') >= 0 && order.indexOf('register:relay') < order.indexOf('restrict'))
+  assert.deepEqual(restrictArg, { allow: ['relay'] })
+  assert.deepEqual(res.evidence, ['automation_create · 已按工具上限拦截 × 1'])
+  assert.ok(!tools.includes(registeredTool))
+  assert.equal(activeGuards.size, 1) // only privateTool guard remains after turn cleanup
+  // Stale registeredTool cannot be executed after turn ends
+  await assert.rejects(registeredTool.execute({ action: 'members', args: {} }, { agent, name: 'relay', definition: registeredTool, callId: 'after', signal: new AbortController().signal }), /授权已失效/)
+})
+
+test('D-02 & D-09: mixed line-start + mid-line handoff merges without waking downstream conditional or member @all', () => {
+  const r = createRoom('w', { name: 'handoff', members: [{ name: 'A' }, { name: 'B' }, { name: 'C' }, { name: 'D' }] })
+  const [a, b, c, d] = r.members.map(m => m.id)
+  assert.deepEqual(extractMemberMentions(r, '@B 请先评审。\n前端已定稿，请 @C 同步开始实现。', a), [b, c])
+  assert.deepEqual(extractMemberMentions(r, '@B 请核实：确认存在的给出方案与验收标准并交 @C，不存在的交回我。', a), [b])
+  assert.deepEqual(extractMemberMentions(r, '@B 请评审，并交 @C 开始实现。', a), [b, c])
+  assert.deepEqual(extractMemberMentions(r, '@B 请评审，并请 @C 现在开始实现。', a), [b, c])
+  assert.deepEqual(extractMemberMentions(r, '@B 请实现并同步给 @D 供复测。', a), [b])
+  assert.deepEqual(extractMemberMentions(r, '同步给 @D 供复测', a), [])
+  assert.deepEqual(extractMemberMentions(r, '@all 请复查', a), [])
+  void d
+})
+
+test('D-03: fileMode and previewFileMode distinguish scoped exclusions from global read-only instructions', async () => {
+  const fs = await import('node:fs')
+  const { fileMode, roomLimit } = await import('../room.js')
+  const sharedSrc = fs.readFileSync(new URL('../client/shared.js', import.meta.url), 'utf8')
+  const start = sharedSrc.indexOf('function previewFileMode(')
+  const end = sharedSrc.indexOf('const toggle =', start)
+  const previewFileMode = Function(`${sharedSrc.slice(start, end)}; return previewFileMode`)()
+  const cases = [
+    ['只修复登录逻辑，不要修改其他文件，只改 client/views-chat.js', 'project'],
+    ['修复 bug，不要删除已有测试', 'project'],
+    ['只修复登录逻辑，不要碰数据库', 'project'],
+    ['只改前端，不要碰后端', 'project'],
+    ['不要碰文件，仅讨论', 'chat'],
+    ['先读取日志，不要碰文件', 'inspect'],
+    ['请分析原因，不要修改任何文件', 'inspect'],
+    ['仅讨论，不改代码', 'inspect'],
+    ['只读检查，不要碰任何代码', 'inspect'],
+  ]
+  for (const [text, expected] of cases) {
+    assert.equal(fileMode(text), expected, `fileMode(${text})`)
+    assert.equal(previewFileMode(text), expected, `previewFileMode(${text})`)
+  }
+  const r = createRoom('w', { name: 'limit', members: [{ name: 'A' }] })
+  r.settings.notice = '禁止修改数据库结构，可改业务代码'
+  assert.equal(roomLimit(r), 'project')
+  r.settings.notice = '本群只读，禁止修改任何文件'
+  assert.equal(roomLimit(r), 'inspect')
+})
+
+test('D-04: isolated batch stays locked during failure pause, preserves blindness on retry, and releases on skip', async t => {
+  let failB = true
+  const bPrompts = []
+  const { r, req, drain } = await setup(t, (o) => {
+    const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+    if (who === 'A') return 'A 的独立答案：SECRET-A'
+    if (who === 'B') {
+      bPrompts.push(o.prompt)
+      if (failB) throw Object.assign(new Error('rate limit'), { code: 'RATE_LIMIT' })
+      return 'B 的独立答案：OK'
+    }
+    return '[SILENT]'
+  })
+  await req('send', { text: '@A @B 各自独立回答', isolated: true })
+  assert.equal(await drain(), 'paused')
+  assert.equal(r.run.isolated, true)
+  // s.live.size is 0 while paused, send must still be rejected!
+  await assert.rejects(req('send', { text: '插一句' }), /独立作答尚未结束/)
+  // Retry B: must still NOT see A's answer
+  failB = false
+  const f = r.run.failures[0]
+  await req('recoverMember', { runId: r.run.id, memberId: f.memberId, mode: 'retry' })
+  assert.equal(await drain(), 'done')
+  assert.doesNotMatch(bPrompts[1], /SECRET-A/)
+  assert.equal(r.run.isolated, false)
+
+  // Skip path also releases isolated lock
+  failB = true
+  await req('send', { text: '@A @B 再来一批', isolated: true })
+  assert.equal(await drain(), 'paused')
+  assert.equal(r.run.isolated, true)
+  const f2 = r.run.failures[0]
+  await req('recoverMember', { runId: r.run.id, memberId: f2.memberId, mode: 'skip' })
+  assert.equal(r.run.isolated, false)
+  assert.equal(r.run.status, 'done')
+})
+
+test('D-04: isolated batch paused by request_human allows human reply without exposing sibling answers', async t => {
+  let busyB = true
+  const aPrompts = [], bPrompts = [], runs = []
+  const store = { save(ws, room) { room.rev++ }, cwd() { return 'workspace' }, dispose() {} }
+  const native = {
+    busy: sid => busyB && sid === rm.members[1].sessionId,
+    async run(o) {
+      runs.push(o)
+      const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
+      if (who === 'A') {
+        aPrompts.push(o.prompt)
+        if (runs.filter(x => x.roster.includes('@A。')).length === 1) {
+          o.onTool('request_human', { text: '选方案一还是二？' })
+          return { text: 'A 的独立判断：SECRET-A-HUMAN；请选方案一还是二？' }
+        }
+        return { text: '收到人类决定，按方案一继续。' }
+      }
+      bPrompts.push(o.prompt)
+      const updates = o.onTool('history_updates', {})
+      assert.ok(!updates.items.some(x => x.text.includes('SECRET-A-HUMAN')), 'lookup must hide A reply')
+      return { text: 'B 的独立答案：OK' }
+    },
+    dispose() {},
+  }
+  const api = createEngine(store, native)
+  t.after(() => api.dispose())
+  const rm = await api.rpc({ name: 'iso-human', members: [{ name: 'A' }, { name: 'B' }], workspaceId: 'w', action: 'create' })
+  const r2 = (action, b = {}) => api.rpc({ workspaceId: 'w', roomId: rm.id, rev: rm.rev, opId: crypto.randomUUID(), action, ...b }).then(v => Object.assign(rm, v))
+  async function d2(max = 50) {
+    for (let i = 0; i < max; i++) {
+      await new Promise(ok => setImmediate(ok))
+      await r2('get')
+      if (!rm.live?.length && rm.run?.status !== 'running') break
+    }
+    return rm.run?.status
+  }
+  await r2('send', { text: '@A @B 各自独立分析', isolated: true })
+  assert.equal(await d2(), 'paused')
+  assert.equal(rm.run.awaitingHuman, true)
+  assert.equal(rm.run.isolated, true)
+  const origCut = rm.run.isolatedCut
+
+  // Human replies to A while B is still queued and isolated
+  busyB = false
+  await r2('send', { text: '@A 选一' })
+  assert.equal(rm.run.isolatedCut, origCut)
+  assert.equal(rm.run.awaitingHuman, false)
+  assert.equal(await d2(), 'done')
+  assert.match(aPrompts[1], /选一/)
+  assert.doesNotMatch(bPrompts[0], /SECRET-A-HUMAN/)
+  assert.equal(rm.run.isolated, false)
+})
+
+test('D-07: @ suggestion regex supports punctuation/Chinese prefixes and pickHandle clears standalone @', () => {
+  const suggestRe = /(?:^|[^a-zA-Z0-9._-])[@＠]([^\s@＠]*)$/u
+  assert.equal('@'.match(suggestRe)?.[1], '')
+  assert.equal('请@插'.match(suggestRe)?.[1], '插')
+  assert.equal('确认，@插'.match(suggestRe)?.[1], '插')
+  assert.equal('@A @'.match(suggestRe)?.[1], '')
+  assert.equal('foo@bar'.match(suggestRe), null)
+  const tailClean = (text, parsedLen) => {
+    const rawTail = text.trimStart().slice(parsedLen)
+    return /^[@＠]\s*$/u.test(rawTail) ? '' : rawTail
+  }
+  assert.equal(tailClean('@', 0), '')
+  assert.equal(tailClean('@A @', 3), '')
+  assert.equal(tailClean('@A 看下', 3), '看下')
+})
