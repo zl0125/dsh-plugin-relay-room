@@ -416,9 +416,36 @@ test('native relay auth allows trusted run_code SDK children, rejects untrusted 
         assert.match(badParentReason, /群工具授权已失效/)
         assert.match(badParentReason, /\[RELAY_PARENT_NOT_ALLOWED\]/)
 
-        // Test 2: Trusted run_code SDK child is ALLOWED!
-        const runCodeDef = { name: 'run_code' }
+        // Test 2: Unobserved direct call with toolStep is STILL rejected with [RELAY_CALL_NOT_OBSERVED]
         const stepObj = { agent, declares: d => d === runCodeDef || d === registeredTool }
+        const runCodeDef = { name: 'run_code' }
+        const unobserved = guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'unseen-1', toolStep: stepObj, signal: new AbortController().signal })
+        assert.match(unobserved, /\[RELAY_CALL_NOT_OBSERVED\]/)
+
+        // Test 3: AGY / external MCP bridge calling ctx.tools.execute (tools/pre-execute -> guard -> tools/execute -> execute) WITHOUT session tool/call log succeeds!
+        const bridgeToken = Symbol('agy-bridge-exec')
+        const bridgeExec = {
+          agent, name: 'relay', definition: registeredTool,
+          token: bridgeToken, callId: 'agy-mcp-1', rootCallId: 'agy-mcp-1', toolStep: stepObj,
+          signal: new AbortController().signal,
+        }
+        await runChain('tools/pre-execute', bridgeExec, async () => ({ kind: 'allow' }))
+        assert.equal(guardFn(bridgeExec), undefined)
+        let bridgeRes = null
+        await runChain('tools/execute', bridgeExec, async () => {
+          bridgeRes = await registeredTool.execute({ action: 'watch_job', args: {} }, bridgeExec)
+        })
+        assert.equal(bridgeRes, JSON.stringify({ ok: true }))
+        // Token is cleaned up after tools/execute completes, so replay with same token is rejected!
+        assert.match(guardFn(bridgeExec), /\[RELAY_CALL_NOT_OBSERVED\]/)
+
+        // Test 4: Session event logged as agy_tool (with different outer callId) allows live relay call and clears on tool/result!
+        emit('session/event', session, { type: 'tool/call', seq: 31, data: { turn: 1, callId: 'agy-outer-1', name: 'agy_tool', arguments: '{"tool":"relay"}' } })
+        assert.equal(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'agy-inner-2', toolStep: stepObj, signal: new AbortController().signal }), undefined)
+        emit('session/event', session, { type: 'tool/result', seq: 32, data: { turn: 1, message: { toolCallId: 'agy-outer-1', isError: false } } })
+        assert.match(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'agy-inner-2', toolStep: stepObj, signal: new AbortController().signal }), /\[RELAY_CALL_NOT_OBSERVED\]/)
+
+        // Test 5: Trusted run_code SDK child is ALLOWED!
         const token = Symbol('run-code-exec')
         const parentExec = { agent, name: 'run_code', definition: runCodeDef, token, rootCallId: 'rc-1', toolStep: stepObj, signal: new AbortController().signal }
         let sdkResult = null

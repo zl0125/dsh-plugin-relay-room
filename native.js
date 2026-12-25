@@ -459,6 +459,28 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   const { mode, channel='public', onTool, onDelta, signal } = options
   const scoped = agent.ctx
   const programs = new Map()
+  const dispatched = new Map()
+  const isRelayCallName = name => typeof name === 'string' && (name === 'relay' || /(?:^|[_:])relay$/.test(name))
+  const isBridgeCallName = name => name === 'agy_tool'
+  const recordBridgedCall = (id, rawArgs) => {
+    if (id) {
+      state.calls.add(id)
+      state.bridgedCalls.add(id)
+    }
+    if (typeof rawArgs === 'string' && rawArgs.includes('call')) {
+      try {
+        const parsed = JSON.parse(rawArgs)
+        for (const key of ['callId', 'toolCallId', 'id']) {
+          if (typeof parsed?.[key] === 'string' && parsed[key]) state.calls.add(parsed[key])
+        }
+      } catch {}
+    }
+  }
+  const isDispatched = exec => {
+    if (typeof exec.token !== 'symbol') return false
+    const entry = dispatched.get(exec.token)
+    return Boolean(entry && entry.callId === exec.callId && entry.step === exec.toolStep)
+  }
   const relayDenyReason = exec => {
     if (!state.started || state.reason || signal.aborted) return '群工具授权已失效（当前成员发言轮次已结束或已取消）[RELAY_DELIVERY_ENDED]'
     if (!state.committed) return '群工具授权已失效（当前轮次投递尚未提交）[RELAY_INPUT_NOT_COMMITTED]'
@@ -478,7 +500,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
         if (!(exec.toolStep.declares?.(tool) || exec.toolStep.declares?.(exec.definition))) {
           return '群工具授权已失效（当前工具步骤未声明群工具）[RELAY_TOOL_DEFINITION_MISMATCH]'
         }
-        if (!state.calls.has(exec.callId)) {
+        if (!state.calls.has(exec.callId) && !isDispatched(exec) && state.bridgedCalls.size === 0) {
           return '群工具授权已失效（未在当前步骤观测到该群工具调用）[RELAY_CALL_NOT_OBSERVED]'
         }
       }
@@ -498,13 +520,39 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   },channel,options,{ctx,fallbackRoute:route})
   const keep=dispose=>state.cleanup.push(dispose)
   const on=(name,fn)=>keep(scoped.on(name,fn))
-  keep(() => programs.clear())
-  // Allow trusted run_code / PTC SDK child calls of relay during this live turn.
+  keep(() => { programs.clear(); dispatched.clear(); state.bridgedCalls.clear() })
+  // Observe live host-dispatched relay calls (e.g. external MCP/AGY bridges calling ctx.tools.execute without session log).
+  on('tools/pre-execute', async (exec, next) => {
+    if (exec.agent === agent && exec.name === 'relay' && !exec.parent &&
+        typeof exec.token === 'symbol' &&
+        (exec.definition === tool || exec.definition?.origin === tool) &&
+        state.started && state.committed && !state.reason && !state.invalid &&
+        !signal.aborted && valid() &&
+        (!exec.toolStep || (exec.toolStep.agent === agent && (exec.toolStep.declares?.(tool) || exec.toolStep.declares?.(exec.definition))))) {
+      dispatched.set(exec.token, { callId: exec.callId, step: exec.toolStep })
+      if (dispatched.size > 64) dispatched.delete(dispatched.keys().next().value)
+      try {
+        const res = await next()
+        if (res && res.kind && res.kind !== 'allow' && res.kind !== 'ask') dispatched.delete(exec.token)
+        return res
+      } catch (err) {
+        dispatched.delete(exec.token)
+        throw err
+      }
+    }
+    return next()
+  })
+  // Allow trusted run_code / PTC / agy_tool parent calls and release dispatched tokens after execution.
   on('tools/execute', async (exec, next) => {
-    if (exec.agent !== agent || exec.parent || exec.name !== 'run_code' ||
-        typeof exec.token !== 'symbol' || !exec.toolStep?.declares?.(exec.definition)) return next()
-    programs.set(exec.token, { root: exec.rootCallId, step: exec.toolStep })
-    try { return await next() } finally { programs.delete(exec.token) }
+    if (exec.agent === agent && !exec.parent && (exec.name === 'run_code' || exec.name === 'agy_tool') &&
+        typeof exec.token === 'symbol' && exec.toolStep?.declares?.(exec.definition)) {
+      programs.set(exec.token, { root: exec.rootCallId, step: exec.toolStep })
+      try { return await next() } finally { programs.delete(exec.token) }
+    }
+    if (exec.agent === agent && exec.name === 'relay' && typeof exec.token === 'symbol' && dispatched.has(exec.token)) {
+      try { return await next() } finally { dispatched.delete(exec.token) }
+    }
+    return next()
   })
   // A persistent native preset can already own the root. Never replace it.
   // Keep the preset's registry intact on ordinary turns. Relay's call-id
@@ -613,13 +661,17 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     if (type === 'assistant/message') {
       state.final = data.message
       for (const b of data.message.content) {
-        if (b.type === 'tool-call' && b.name === 'relay') state.calls.add(b.id)
+        if (b.type === 'tool-call' && b.id) {
+          if (isRelayCallName(b.name)) state.calls.add(b.id)
+          else if (isBridgeCallName(b.name)) recordBridgedCall(b.id, b.arguments)
+        }
       }
     }
-    if (type === 'tool/call' && data.name === 'relay' && data.callId) {
-      state.calls.add(data.callId)
+    if (type === 'tool/call' && data.callId) {
+      if (isRelayCallName(data.name)) state.calls.add(data.callId)
+      else if (isBridgeCallName(data.name)) recordBridgedCall(data.callId, data.arguments)
     }
-    if(type==='tool/call'&&data.name!=='relay'){
+    if(type==='tool/call'&&!isRelayCallName(data.name)){
       state.nativeToolCalls++
       if(!readonlyNativeTools.has(data.name))state.mutatedTools.add(data.name)
       const files=[]
@@ -641,6 +693,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     if (type === 'tool/result') {
       const id=data.message.toolCallId,{name,files}=state.nativeCalls.get(id)||{}
       state.calls.delete(id)
+      state.bridgedCalls.delete(id)
       if(name){
         state.nativeCalls.delete(id)
         options.onActivity?.([...state.nativeCalls.values()].map(x=>x.name))
@@ -663,10 +716,19 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       if(frame.outcome?.kind==='abandoned'||frame.outcome?.eventType==='assistant/attempt'){
         if(state.partial)onDelta?.('')
         state.partial=''
+        state.bridgedCalls.clear()
       }
-    } else if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
-      state.partial += frame.chunk.text
-      onDelta?.(channel==='public'?publicText(state.partial,true):state.partial)
+    } else if (frame.type === 'chunk') {
+      if (frame.chunk.type === 'text-delta') {
+        state.partial += frame.chunk.text
+        onDelta?.(channel==='public'?publicText(state.partial,true):state.partial)
+      } else if (frame.chunk.type === 'tool-call-delta' && frame.chunk.id) {
+        if (isRelayCallName(frame.chunk.name)) state.calls.add(frame.chunk.id)
+        else if (isBridgeCallName(frame.chunk.name)) state.bridgedCalls.add(frame.chunk.id)
+      } else if (frame.chunk.type === 'block-end' && frame.chunk.block?.type === 'tool-call' && frame.chunk.block.id) {
+        if (isRelayCallName(frame.chunk.block.name)) state.calls.add(frame.chunk.block.id)
+        else if (isBridgeCallName(frame.chunk.block.name)) recordBridgedCall(frame.chunk.block.id, frame.chunk.block.arguments)
+      }
     }
   })
   return checkTools
@@ -1219,7 +1281,7 @@ export function createNative(ctx) {
       throw new Error('不允许接管其他会话，或群成员的原生会话已失效')
     }
     const catalog = await ctx.modelController.catalog()
-    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), rosterIds: new Set(), calls: new Set(), nativeCalls:new Map(), mutatedTools: new Set(), nativeToolCalls: 0, evidence:new Map(),presented:new Map(),steps: 0, usage: null, cleanup:[] }
+    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), rosterIds: new Set(), calls: new Set(), bridgedCalls: new Set(), nativeCalls:new Map(), mutatedTools: new Set(), nativeToolCalls: 0, evidence:new Map(),presented:new Map(),steps: 0, usage: null, cleanup:[] }
     function input(id, content) {
       state.sent.add(id)
       return { id, role: 'user', content, source: { kind: PRESET, requestId, ownerId, form: 'relay', ...(id===state.id&&options.display?{display:options.display}:{}) } }
