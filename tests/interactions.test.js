@@ -1,0 +1,63 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+
+const source = ['shared','interactions'].map(name=>fs.readFileSync(new URL(`../client/${name}.js`,import.meta.url),'utf8')).join('\n')
+const load = new Function('ctx','register','h','effect','state',source+'\nreturn {memberRequests,PendingMember,openMemberTools}')
+const id=crypto.randomUUID()
+const member=(name,room=id)=>{const key=crypto.randomUUID();return {name,id:key,sessionId:`relay-dm-${room}-${key}-1-main`}}
+
+test('only concurrent public participants receive the original Session composer, never a private or stale card',()=>{
+  let render
+  const {memberRequests}=load({},(key,opts,fn)=>{assert.equal(key,'relay-room.member-composer');render=fn})
+  const members=['A','B','private','removed','fresh','settled'].map(x=>member(x))
+  members.push(member('unrelated',crypto.randomUUID()))
+  members[3].removed=true;members[4].fresh=true
+  const room={id,members,live:members.map(m=>({id:m.id,channel:m.name==='private'?'direct':'public'}))}
+  const map=new Map(members.map(m=>[m.sessionId,{pendingInteraction:{sessionId:m.sessionId,kind:m.name==='A'?'question':'approval',review:m.name==='settled'?[]:undefined}}]))
+  assert.deepEqual(memberRequests(room,map).map(m=>m.name),['A','B'])
+  let calls=0
+  const props={sessionId:members[0].sessionId,useSessionStatus:f=>f(map),renderFactorySlot(name,opts,local){
+    calls++;assert.equal(name,'conversation.content');assert.equal(opts.variant,'embedded');assert.equal(local.slots.views(),null);return 'native'
+  }}
+  const api=load({},(_,__,fn)=>{render=fn},()=>null)
+  assert.equal(render(props),'native');map.clear();assert.equal(render(props),null);assert.equal(calls,1)
+  assert.deepEqual(api.memberRequests(room,map),[])
+})
+
+test('member resource uses native sidebar, retains and releases exactly its Session',async()=>{
+  const m=member('A');let cleanup,released=0,address,binding
+  const handle={sessionId:m.sessionId,ready:Promise.resolve(),release(){released++}}
+  const ctx={sessions:{retain(sid){assert.equal(sid,m.sessionId);return handle}},sidebarRight:{openResource(uri){address=uri}}}
+  const api=load(ctx,()=>{},()=>null,fn=>{cleanup=fn()},()=>[null,x=>{binding=x}])
+  api.PendingMember({member:m,seat:{}});await Promise.resolve();assert.equal(binding,handle)
+  cleanup();assert.equal(released,1)
+  await api.openMemberTools(m.sessionId);assert.equal(address,'dsh-resource://subagentchat/session/'+m.sessionId)
+})
+
+test('room reviews resolve public message to member event and keep original file indices beyond the fold',async()=>{
+  const changes=fs.readFileSync(new URL('../client/changes.js',import.meta.url),'utf8')
+  const sessionId=member('A').sessionId, origin={sessionId,turn:4,changeSeq:618}
+  const source={workspaceId:'ws #1',roomId:id,seq:13,...origin}
+  const files=Array.from({length:6},(_,i)=>({path:`第${i+1}个文件`,display:`file ${i}`}))
+  const calls=[]
+  const api=new Function('ctx','panel','register','rpc','fetch',changes+'\nreturn {changeAddress,changeSource,readChanges,changeRows,changeList}')(
+    {effect(){}},'test',()=>{},async request=>{assert.equal(request.seq,13);return origin},async url=>{
+      calls.push(url);return {ok:true,json:async()=>url.includes('summary')?{turn:4,files}:{kind:'text',path:files[5].path,hunks:[]}}
+    })
+  const address=api.changeAddress(source)
+  assert.deepEqual(api.changeSource(address),source)
+  const data=await api.readChanges(address)
+  const folded=api.changeList(data.files,false)
+  assert.equal(folded.rows.length,4);assert.equal(folded.foldable,true)
+  assert.equal(api.changeList(folded.rows,false).foldable,false)
+  assert.deepEqual(api.changeList(data.files,true).rows,files)
+  await api.readChanges(address,undefined,5,data.files[5])
+  assert.deepEqual(calls,[`api/changes.summary?sessionId=${sessionId}&seq=618`,`api/changes.diff?sessionId=${sessionId}&seq=618&index=5`])
+  await assert.rejects(api.readChanges(address,undefined,5,files[0]),/不匹配/)
+  await assert.rejects(api.readChanges(api.changeAddress({...source,sessionId:'relay-room-nav-'+id})),/不匹配/)
+  assert.equal(calls.length,3)
+  const chunk={oldStart:10,newStart:11,lines:[' 一','-二','+三','+四',' 五']}
+  assert.deepEqual(api.changeRows(chunk,true).map(pair=>pair.map(cell=>cell?.n)),[[10,11],[11,12],[undefined,13],[12,14]])
+  assert.equal(api.changeRows(chunk,false).length,5)
+})

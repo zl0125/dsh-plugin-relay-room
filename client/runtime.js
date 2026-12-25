@@ -17,7 +17,7 @@
           }
           return out.value;
         }
-        function ChatImage({workspaceId,roomId,sessionId,seq,offset,id,alt}){
+        function ChatImage({workspaceId,roomId,sessionId,seq,offset,id,alt,share}){
           const [image,set]=state(null),[error,fail]=state(false),[attempt,retry]=state(0),dialog=ref(null);
           effect(()=>{
             let active=true;
@@ -36,7 +36,7 @@
               h('img',{src:image.src,alt,onError:()=>fail(true),style:{display:'block',maxWidth:'100%',maxHeight:'min(55vh,440px)',borderRadius:10}})),
             h('dialog',{ref:dialog,'aria-label':alt,style:{width:'fit-content',maxWidth:'94vw',maxHeight:'94vh',padding:12},onClick:e=>{if(e.target===dialog.current)dialog.current.close()}},
               h('img',{src:image.src,alt,style:{display:'block',maxWidth:'88vw',maxHeight:'78vh',objectFit:'contain'}}),
-              row(sub(alt),grow(),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
+              row(sub(alt),grow(),share&&!id&&btn('分享至群文件',()=>{dialog.current.close();share(image.name,image.src.split(',')[1])},'bare accent'),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
         }
         function* localImages(text){
           for(const match of text.matchAll(/```[\s\S]*?(?:```|$)|`[^`\n]*`|!\[([^\]\n]*)\]\(<?(?:file:\/\/\/|[a-z]:[\\/]|\/)[^<>\r\n]*?\.(?:png|jpe?g|webp|gif)>?\)/gi)){
@@ -46,12 +46,12 @@
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
         const referenceNotice='选择图片会保存加密副本；其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
         const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
-        function readImageFile(file){
+        function readImageFile(file,kind='image'){
           return new Promise((resolve,reject)=>{
-            if(!file.size||file.size>8*1024*1024)return reject(Error('图片为空或超过 8 MiB，请缩小图片'));
+            if(!file.size||file.size>8*1024*1024)return reject(Error('附件为空或超过 8 MiB'));
             const reader=new FileReader();
-            reader.onerror=reader.onabort=()=>reject(Error('图片读取失败，请重新粘贴或选择'));
-            reader.onload=()=>resolve({kind:'image',name:file.name,base64:reader.result.split(',')[1]});
+            reader.onerror=reader.onabort=()=>reject(Error('附件读取失败，请重新粘贴或选择'));
+            reader.onload=()=>resolve({kind,name:file.name,base64:reader.result.split(',')[1]});
             reader.readAsDataURL(file);
           });
         }
@@ -95,23 +95,10 @@
         }
         function TurnFiles({message,workspaceId,roomId,anchorId}){
           const {output,turn,seq}=message,{sessionId,changeSeq,files}=output;
-          const [changes,setChanges]=state(null),[error,setError]=state(''),[busy,setBusy]=state(false),[expanded,expand]=state(false);
+          const [error,setError]=state(''),[busy,setBusy]=state(false),[expanded,expand]=state(false);
           const lang=(zh,en)=>ctx.locale.resolveText({zh,en});
           const verify=index=>rpc({action:'verifyOutput',workspaceId,roomId,seq,index});
           const coords=n=>new URLSearchParams({sessionId,seq:String(n)});
-          effect(()=>{
-            if(changeSeq==null)return;
-            const controller=new AbortController(),signal=controller.signal;
-            (async()=>{
-              await verify();
-              const res=await fetch('api/changes.summary?'+coords(changeSeq),{signal});
-              if(!res.ok)throw Error();
-              const value=await res.json();
-              if(value.turn!==turn||!Array.isArray(value.files))throw Error();
-              if(!signal.aborted)setChanges(value.files);
-            })().catch(()=>{if(!signal.aborted)setChanges(false)});
-            return ()=>controller.abort();
-          },[sessionId,changeSeq,turn]);
           const act=(index,fn)=>async()=>{
             if(busy)return;
             setBusy(true);setError('');
@@ -119,9 +106,8 @@
             catch(err){setError(err?.message||lang('无法打开，请核对原文件及成员会话是否仍可用。','Check whether the original file and member session are still available.'))}
             finally{setBusy(false)}
           };
-          const sid=encodeURIComponent(sessionId),viewSid=encodeURIComponent(anchorId||sessionId),glyph=path=>h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path,size:20}):icon('files'));
+          const viewSid=encodeURIComponent(anchorId||sessionId),glyph=path=>h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path,size:20}):icon('files'));
           const body=(name,info)=>h('span',{className:'rrDocBody'},h('span',{className:'cut'},name),h('small',{className:'cut'},info));
-          const review=i=>act(undefined,()=>ctx.sidebarRight.openResource(`dsh-resource://changes-review/session/${sid}/${changeSeq}/${turn}`,{params:{index:i}}));
           const encodePath=p=>p.replace(/\\/g,'/').split('/').map(x=>encodeURIComponent(x).replace(/%3A/gi,':')).join('/');
           const documentCard=(f,i)=>{
             const name=f.path.split(/[\\/]/).pop();
@@ -131,19 +117,18 @@
                 const params=coords(f.seq);params.set('index',String(f.index));if(reveal)params.set('action','reveal');
                 const res=await fetch('api/present.open?'+params,{method:'POST'});
                 if(res.ok)return;
+                throw Error(res.status===422?'宿主不支持此打开方式':'原生交付文件打开失败，请核对原件或重试');
               }
               if(!desktopFiles)throw Error(lang('当前宿主不支持打开本地文件','Host desktop file opener is unavailable'));
               const result=await desktopFiles.open({path:filePath,...(reveal?{action:'reveal'}:{})},new AbortController().signal);
               if(!result?.ok)throw Error(lang('无法打开原文件，请核对文件位置与桌面权限','Could not open the original file'));
             });
-            return h('div',{key:f.path,className:'rrCard',onContextMenu:fileMenu(anchorId||sessionId,async()=>{const v=await verify(i);return v?.path||f.path})},
+            return h('div',{key:f.seq+':'+f.index,className:'rrCard',onContextMenu:fileMenu(anchorId||sessionId,async()=>{const v=await verify(i);return v?.path||f.path})},
               btn(h(Fragment,null,glyph(f.path),body(name,f.description||name.split('.').pop().toUpperCase())),act(i,verified=>ctx.sidebarRight.openResource(`dsh-resource://file/session/${viewSid}/${encodePath(verified?.path||f.path)}`)),'rrPreview',busy,{title:f.path,'aria-label':lang('预览 ','Preview ')+name}),
               ib('files',lang('打开所在目录','Show in folder'),open(true),'rrOpen',busy),
               btn('↗',open(false),'rrOpen',busy,{title:lang('用默认应用打开','Open with default application'),'aria-label':lang('打开 ','Open ')+name}));
           };
-          return div('rrResults',changes===false?sub(lang('原生修改记录不可用','Changes unavailable')):changes?.length?div('rrChanges',
-            ...changes.slice(0,4).map((f,i)=>h('div',{className:'rrCard',key:i},btn(h(Fragment,null,glyph(f.path),body(lang('已编辑 ','Edited ')+f.display,f.binary?lang('二进制文件','Binary'):h(Fragment,null,h('span',{className:'rrPlus'},'+'+f.added),'  ',h('span',{className:'rrMinus'},'−'+f.deleted)))),review(i),'rrPreview',busy,{title:lang('查看差异','View changes')}))),
-            changes.length>4&&btn(lang(`查看全部 ${changes.length} 个修改`,`View all ${changes.length} changes`),review(0),'bare',busy)):null,
+          return div('rrResults',changeSeq!=null&&h(ChangeCard,{address:changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn}),anchorId}),
             files.length>0&&div('rrDocuments',...files.slice(0,expanded?files.length:4).map(documentCard)),
             files.length>4&&btn(expanded?lang('收起','Collapse'):lang(`全部 ${files.length} 个文件`,`All ${files.length} files`),()=>expand(!expanded),'bare'),
             error&&h('small',{role:'status',className:'danger'},error));
@@ -651,7 +636,7 @@
         }
         // This host exposes the occurrence identity on the conversation body, not
         // the root-scoped frame props. Never infer it from another focused panel.
-        register('conversation.hero.frame',{id:panel,order:1},function RoomFrame({children}){
+        register('conversation.hero.frame',{id:panel,order:1,children:{'relay-room.member-composer':{kind:'single',scope:'session'}}},function RoomFrame({children,SessionProvider,renderSlot,useSessionStatus}){
           const marker=ref(null),[id,setId]=state(null);
           React.useLayoutEffect(()=>{
             const body=marker.current?.closest('[data-conversation-content]');if(!body)return;
@@ -659,7 +644,7 @@
             sync();const observer=new MutationObserver(sync);observer.observe(body,{attributes:true,attributeFilter:['data-conversation-session','data-conversation-variant']});
             return ()=>observer.disconnect();
           },[]);
-          return h(Fragment,null,h('span',{ref:marker,hidden:true}),id?.startsWith('relay-dm-')&&!releasedSessions.has(id)&&h(MemberHistory,{sessionId:id,key:id}),isRoom(id)?h(Manager,{sessionId:id,central:true,key:id}):children);
+          return h(Fragment,null,h('span',{ref:marker,hidden:true}),id?.startsWith('relay-dm-')&&!releasedSessions.has(id)&&h(MemberHistory,{sessionId:id,key:id}),isRoom(id)?h(Manager,{sessionId:id,central:true,key:id,seat:{SessionProvider,renderSlot,useSessionStatus}}):children);
         });
         register('conversation.chat.selection-actions',{id:panel,order:120},({readText,clearSelection,dismiss,sessionId})=>btn(label(),()=>{const text=readText();if(text){clearSelection();dismiss();go({sessionId,quote:text})}},'',false,{title:'把选中文本带入群聊草稿',onMouseDown:e=>e.preventDefault(),style:{font:'inherit',color:'inherit',cursor:'pointer',padding:'2px 6px',background:'transparent',border:0}}));
         const active=r=>['running','waiting','paused','stopping'].includes(r?.run?.status);

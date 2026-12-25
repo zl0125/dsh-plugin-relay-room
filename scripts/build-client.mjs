@@ -9,7 +9,7 @@ const outFile = path.join(root, 'client.js')
 const css = fs.readFileSync(path.join(clientDir, 'styles.css'), 'utf8').replace(/\r\n/g, '\n').trimEnd()
 if (css.includes('`')) throw new Error('client/styles.css must not contain backtick characters')
 const shared = fs.readFileSync(path.join(clientDir, 'shared.js'), 'utf8').replace(/\r\n/g, '\n').trimEnd()
-const sections = ['runtime.js', 'manager.js', 'views-setup.js', 'views-chat.js', 'views-side.js']
+const sections = ['runtime.js', 'changes.js', 'interactions.js', 'manager.js', 'views-setup.js', 'views-chat.js', 'views-side.js']
   .map(name => `        // --- client/${name} ---\n` + fs.readFileSync(path.join(clientDir, name), 'utf8').replace(/\r\n/g, '\n').trimEnd())
   .join('\n')
 

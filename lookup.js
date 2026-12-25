@@ -1,6 +1,18 @@
 import {check,number,str,sharedMemory} from './room.js'
+import {recall,briefing} from './recall.js'
+import {knowledge} from './knowledge.js'
+import {compareFiles} from './versions.js'
+import {readDocument} from './documents.js'
 
 export const lookupActions={
+  recall:'{query,limit?} 关联历史、远期要求与证据链，按 seq 查原文',
+  knowledge:'{query?,kind?,includeOld?,offset?,limit?} 自动长期记录，注意来源和状态；非授权',
+  briefing:'{after?} 上次参与后可见的变化和待办',
+  evidence:'{seq,offset?} 公开执行摘要、文件指纹、复查与交付证据，不等于验收通过',
+  image_read:'{ids:[群文件ID]} 一次查看或对比1–4张共享历史图片',
+  document_read:'{id,page?,sheet?,range?,listOnly?,offset?,limit?} PDF 页码从1开始；XLSX/CSV 表名与 A1 范围，公式只读缓存',
+  file_versions:'{id,offset?} 列出同源共享版本，动态引用不代表旧内容',
+  file_compare:'{beforeId,afterId,offset?,limit?} 两份共享文件的文本差异或二进制变化',
   history:'{query?,seq?,author?,before?} 兼容旧查询',
   history_search:'{query?,keywords?:任一关键词数组,member?:ID或昵称,dateFrom?,dateTo?:本机日期YYYY-MM-DD,human?,pinned?,topicId?,thread?:消息号,before?,after?,limit?:1-30} 从新到旧，用 nextBefore 续查',
   history_read:'{seq,offset?,limit?} 原文分页，用 nextOffset 续读；含可用执行记录',
@@ -43,6 +55,54 @@ export function lookup(r,m,can,store,action,a,data){
   }
   const attachments=r.files.filter(f=>allowed(f.seq)&&(!(data?.isolated||data?.blind)||data.files.some(x=>x.id===f.id)))
   const ids=new Set(attachments.map(f=>f.id))
+  const resolveFile=id=>{const f=attachments.find(x=>x.id===id);check(f,'群文件不可用');return f}
+  const bytes=f=>store.getFile(r.workspaceId,r.id,f)
+  if(action==='recall'){
+    const items=recall(r,m,can,str(query,256),{limit:number(a.limit??6,1,20)})
+    audit(items);return items
+  }
+  if(action==='knowledge'){
+    const result=knowledge(r,can,{query,kind:a.kind,offset:a.offset,limit:number(a.limit??12,1,30),includeOld:a.includeOld===true})
+    audit(result.items);return result
+  }
+  if(action==='briefing'){
+    const result=briefing(r,m,can,number(a.after??m.ledger?.at(-1)?.cut??m.cursor??0,0,Number.MAX_SAFE_INTEGER),r.messages.length)
+    audit(result.todos);return result
+  }
+  if(action==='evidence'){
+    const x=at(number(a.seq,1,Number.MAX_SAFE_INTEGER));check(can(x),'消息不可用')
+    const offset=number(a.offset??0,0,Number.MAX_SAFE_INTEGER),tools=x.tools||[]
+    const reviews=r.invites.filter(i=>[i.seq,i.resultSeq,i.reviewSeq].includes(x.seq)&&[i.seq,i.resultSeq,i.reviewSeq].filter(Boolean).every(allowed)).slice(-12)
+      .map(({seq,resultSeq,reviewSeq,work,stale})=>({seq,resultSeq,reviewSeq,work,stale}))
+    audit([x]);return {seq:x.seq,execution:tools.slice(offset,offset+20).map(s=>String(s).slice(0,600)),nextOffset:tools.length>offset+20?offset+20:null,
+      versions:x.versions,files:(x.fileIds||[]).filter(id=>ids.has(id)),presented:x.output?.files?.map(f=>f.path.split(/[\\/]/).pop()),reviews,notice:'仅公开记录；工具返回和成员自述不能证明验证通过。'}
+  }
+  if(action==='image_read'){
+    check(Array.isArray(a.ids)&&a.ids.length>=1&&a.ids.length<=4,'请提供 1–4 个图片编号')
+    const selected=[...new Set(a.ids)].map(resolveFile)
+    let total=0
+    const images=selected.map(f=>{
+      const ext=/\.(png|jpe?g|gif|webp)$/i.exec(f.name)?.[1].toLowerCase()
+      check(ext,'仅支持 PNG、JPEG、WebP、GIF 图片')
+      const payload=bytes(f);total+=payload.length;check(total<=16*1024*1024,'图片合计超过 16 MiB，请分别查看')
+      return {id:f.id,name:f.name,seq:f.seq,mediaType:'image/'+(ext==='jpg'?'jpeg':ext),base64:payload.toString('base64')}
+    });audit(selected);return {images}
+  }
+  if(action==='document_read'){
+    const f=resolveFile(a.id);check(/\.(pdf|xlsx|xlsm|csv|tsv)$/i.test(f.name),'请指定 PDF、XLSX 或 CSV 群文件')
+    audit([f]);return readDocument(bytes(f),f.name,{page:a.page,sheet:a.sheet,range:a.range,listOnly:a.listOnly,offset:a.offset,limit:a.limit,colOffset:a.colOffset,colLimit:a.colLimit})
+  }
+  if(action==='file_versions'){
+    const f=resolveFile(a.id),offset=number(a.offset??0,0,Number.MAX_SAFE_INTEGER)
+    const key=x=>x.sourceId||x.id
+    const rows=attachments.filter(x=>key(x)===key(f)).reverse()
+    const items=rows.slice(offset,offset+20).map(({id,name,seq,kind,sha256,bytes})=>({id,name,seq,kind,sha256,bytes,at:at(seq).at}))
+    audit(items);return {items,nextOffset:offset+items.length<rows.length?offset+items.length:null}
+  }
+  if(action==='file_compare'){
+    const left=resolveFile(a.beforeId),right=resolveFile(a.afterId)
+    audit([left,right]);return compareFiles(bytes(left),bytes(right),{offset:a.offset,limit:a.limit})
+  }
   const meta=x=>({seq:x.seq,at:x.at,author:x.author,name:x.name,topicId:x.topicId,
     replyTo:allowed(x.replyTo)?x.replyTo:undefined,source:allowed(x.sourceSeq)?x.sourceSeq:undefined,
     files:(x.fileIds||[]).filter(id=>ids.has(id)),pinned:r.pins.includes(x.seq)})

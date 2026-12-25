@@ -200,12 +200,15 @@
           async function prepareAttachments(){
             if(!queued.length)return [];
             if(!pub)throw Error('私聊不能自动携带群资料');
-            if(queued.filter(isImageFile).reduce((n,f)=>n+f.size,0)>8*1024*1024)throw Error('图片合计超过 8 MiB，请缩小或分开发送');
-            const refs=queued.filter(f=>!isImageFile(f));
+            const documentCopy=f=>!isImageFile(f)&&/\.(pdf|xlsx|csv)$/i.test(f.name);
+            const copies=queued.filter(documentCopy);
+            if(queued.filter(f=>isImageFile(f)||documentCopy(f)).reduce((n,f)=>n+f.size,0)>8*1024*1024)throw Error('图片与文档副本合计超过 8 MiB，请分开发送或在群文件中引用位置');
+            if(copies.length&&!await confirm('发送文档副本到群聊？',copies.map(f=>f.name).join('\n')+'\n将加密保存完整文件（包括隐藏表格）。只分享位置请改用群文件中的相对路径。'))return null;
+            const refs=queued.filter(f=>!isImageFile(f)&&!documentCopy(f));
             const paths=refs.length?await resolveFiles(r,refs):[];
             if(paths.length&&!await confirm('确认分享匹配到的工作区文件？',paths.join('\n')+'\n'+referenceNotice))return null;
             let i=0;
-            return Promise.all(queued.map(f=>isImageFile(f)?readImageFile(f):{path:paths[i++]}));
+            return Promise.all(queued.map(f=>isImageFile(f)?readImageFile(f):documentCopy(f)?readImageFile(f,'document'):{path:paths[i++]}));
           }
           async function startCollected(){
             if(busy||sending.current||live||r.archived)return;
@@ -276,7 +279,9 @@
                 m.replyTo&&btn('回复 #'+m.replyTo,()=>find(m.replyTo),'bare accent'),
                 isFailure
                   ?h(FailureCard,{message:m,room:r,who,models:props.models,run,act,busy:busy||r.archived,confirm,fail})
-                  :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq}):markdown(m.text)),
+                  :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq,share:r.archived?null:async(name,base64)=>{
+                    if(await confirm('公开保存这张图片？',name+' · 群成员可查询和对比该副本。'))await act('shareReference',{image:{name,base64}},'已保存至群文件');
+                  }}):markdown(m.text)),
                 m.mention&&sub(`定向给 @${m.mention}`),
                 mine&&m.intent==='opinion'&&sub('仅记录'),
                 mine&&m.intent==='collect'&&sub('暂存资料'),
@@ -286,8 +291,8 @@
                   const k=m.fileIds[i],filename=file?.name;
                   return /\.(png|jpe?g|gif|webp)$/i.test(filename||'')?h(ChatImage,{key:k,id:k,workspaceId:ws.id,roomId:r.id,alt:filename}):btn('附件 · '+(filename||'不可用'),upload,'bare accent',false,{key:k});
                 }),
-                m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
-                m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s)))),
+                m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页',image_read:'查看图片',document_read:'读取文档',file_versions:'文件版本',file_compare:'版本对比',recall:'关联历史',knowledge:'长期记忆',briefing:'变化简报',evidence:'公开证据'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
+                m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s))),who&&!who.removed&&isDmId(m.output?.sessionId||m.originSession||who.sessionId)&&btn('查看原生工具与文件',()=>openMemberTools(m.output?.sessionId||m.originSession||who.sessionId),'bare accent')),
                 m.sourceSeq&&btn('关联执行 #'+m.sourceSeq,()=>find(m.sourceSeq),'bare accent'),
                 pub&&m.output&&h(TurnFiles,{key:m.output.inputId,message:m,workspaceId:ws.id,roomId:r.id,anchorId:r.anchorId}),
                 div('row mini',h(CopyAction,{text:isFailure?(m.failure.raw||m.text):m.text,fail}),pub?h(Fragment,null,
@@ -344,8 +349,9 @@
                     sub(pub?'直接发消息即可由全体参与成员自主判断回应；句首写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),
                     pub&&div('hint row',div('grow',effective==='project'?h(Fragment,null,'当前工具权限为「',h('strong',{className:'accent'},'允许执行'),'」（可读写工作区并调用成员原生工具）；若仅讨论或粘贴外部材料，可先切换为只读检查。'):`当前工具权限：${levels[effective]||'受限'}`),effective==='project'&&btn('切为只读检查',()=>setPolicy('inspect'),'bare accent',busy),btn('切换权限',()=>expand('policy'),'bare',busy)),
                      pub&&div('row emptyPeople',...members.map(m=>h('div',{className:'tile',key:m.id},face(r,m,fail,view),btn('@'+m.name,()=>pickHandle(m.handle),'caption',false,{title:'@ '+m.name}))),div('tile',btn('＋',()=>view('add'),'tileAdd',false,{'aria-label':'添加成员'}),sub('添加'))))),
-                  ...list.slice(-limit).map(message),...streams.map(x=>h('article',{key:'live'+x.id,className:'msg'},by(x.id)&&face(r,by(x.id),fail,view),div('grow',row(title(name(x.id)),sub(x.activity?'正在调用 '+x.activity:'思考中…')),markdown(x.text,true)))))),
+                  ...list.slice(-limit).map(message),...streams.map(x=>h('article',{key:'live'+x.id,className:'msg'},by(x.id)&&face(r,by(x.id),fail,view),div('grow',row(title(name(x.id)),sub(x.activity?'正在调用 '+x.activity:'思考中…'),x.activity&&isDmId(by(x.id)?.sessionId)&&btn('查看原生工具',()=>openMemberTools(by(x.id).sessionId),'bare accent')),markdown(x.text,true)))))),
               div('dock',div('flow',fresh&&btn('↓ 最新消息',()=>{bottom.current=true;scroll.current.scrollTop=scroll.current.scrollHeight;more(false)},'bare accent'),
+                pub&&props.seat?.useSessionStatus&&h(MemberInteractions,{room:r,seat:props.seat}),
                 pub&&pending.length>0&&btn(`有 ${pending.length} 项邀请等待确认`,()=>open('run'),'bare accent'),
                 completed&&div('row rrRecap',
                   h('span',{role:'status'},'本轮交流已结束'),btn('查看详情',()=>open('run'),'bare'),grow(),

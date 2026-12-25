@@ -1431,6 +1431,8 @@ test('verifyOutput falls back to verified host file when member session log is c
   await assert.rejects(api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 0 }), /原生记录已变化/)
   // When session log IS readable and valid, returns native mode
   verifyMode = 'ok'
+  assert.deepEqual(await api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1 }),
+    { mode: 'native', sessionId: room.members[0].sessionId, changeSeq: 12, turn: 8 })
   assert.deepEqual(await api.rpc({ action: 'verifyOutput', workspaceId: 'ws', roomId: created.id, seq: 1, index: 0 }), { mode: 'native', path: goodFile })
 })
 

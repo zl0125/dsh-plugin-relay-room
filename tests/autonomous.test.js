@@ -428,6 +428,41 @@ test('ordinary session relay_room_send works mode-lessly and delivers one-shot n
   assert.equal(followups.length, 1)
 })
 
+test('room context budgets use historical excerpts and offline cut without marking excerpts read',()=>{
+  const r=createRoom('w',initial),m=r.members[0]
+  const say=(text,extra={})=>broadcast(r,text,{author:'user',name:'本人',...extra})
+  say('要求：导出图片必须保留透明通道')
+  say('要求：私聊隐私标识',{channel:'private'})
+  for(let i=0;i<25;i++)say('无关聊天'+i,{author:r.members[1].id})
+  say('决定：文件名使用英文')
+  const ask=say('之前导出图片的透明通道怎么处理？')
+  const q={channel:'public',seq:ask.seq,access:'chat',id:'q'}
+  m.ledger=[{cut:3,delivered:[1,3]}];m.cursor=3;r.settings.recent=1
+  const run=()=>context(r,m,q,ask.seq,s=>s.length)
+  const data=run(),payload=JSON.parse(data.prompt.split('\n').at(-1))
+  assert.ok(payload.recall.some(x=>x.seq===1));assert.ok(payload.briefing.summary.includes('新增'))
+  assert.ok(!data.prompt.includes('私聊隐私标识'));assert.ok(!data.delivered.includes(1));assert.ok(data.stats.used<=data.stats.limit)
+  Object.assign(r.settings,{autoRecall:false,autoBriefing:false,autoKnowledge:false})
+  const off=JSON.parse(run().prompt.split('\n').at(-1));for(const key of ['recall','briefing','knowledge'])assert.equal(off[key],undefined)
+})
+
+test('group lookup checks ACL before reading image/document bytes and comparing versions',async()=>{
+  const r=createRoom('w',initial),m=r.members[0];m.joined=2
+  for(const [i,name] of ['secret.png','one.png','two.png','data.csv','a.txt','b.txt'].entries()){
+    const id='f'+i, x=broadcast(r,name,{fileIds:[id],tools:['test · 已返回']});r.files.push({seq:x.seq,name,id,kind:'snapshot',sourceId:i>=4?'ref':undefined})
+  }
+  const opened=[],store={getFile(_,__,f){opened.push(f.id);return Buffer.from(f.name==='data.csv'?'列,值\nx,1':f.name)}}
+  const call=(action,args)=>lookup(r,m,readable(r,m),store,action,args)
+  assert.throws(()=>call('image_read',{ids:['f1','f0']}),/不可用/)
+  assert.throws(()=>call('file_compare',{beforeId:'f4',afterId:'f0'}),/不可用/);assert.deepEqual(opened,[])
+  assert.equal(call('image_read',{ids:['f1','f2']}).images.length,2)
+  assert.equal(call('file_versions',{id:'f4'}).items.length,2)
+  assert.equal(call('file_compare',{beforeId:'f4',afterId:'f5'}).equal,false)
+  assert.match(JSON.stringify(await call('document_read',{id:'f3'})),/列/)
+  assert.equal(call('evidence',{seq:2}).execution.length,1)
+  assert.throws(()=>call('evidence',{seq:1}),/不可用/)
+})
+
 test('member management is independent of workspace access and revoked before commit', async t => {
   let release, entered
   const ready=new Promise(resolve=>{entered=resolve})
@@ -455,18 +490,19 @@ test('members can create/update group goal, announcement, subject, description, 
   const bPrompts = []
   const { r, req, drain } = await setup(t, (o) => {
     const who = o.roster.match(/当前身份：@(\S+?)。/)[1]
-    if (who === 'A' && o.prompt.includes('整理群目标和公告')) {
+    const request = JSON.parse(o.prompt.split('\n').at(-1)).currentRequest.text
+    if (who === 'A' && request.includes('整理群目标和公告')) {
       o.onTool('goal_set', { objective: '完成 v0.2.0 自主群聊上线验收', requirements: '所有改动需附带测试证据', criteria: '67 项测试全部通过', strategy: 'discussion' })
       o.onTool('set_room_info', { notice: '上线前请先同步接口变更', subject: 'v0.2.0 验收阶段', description: 'Relay Room 核心研发群' })
       o.onTool('memory_add', { source: 1, kind: '决定', text: 'v0.2.0 彻底移除外部意图识别模型' })
       return '我已建立群目标、更新群公告与主题，并记入群记忆。'
     }
-    if (who === 'A' && o.prompt.includes('尝试绕过限制')) {
+    if (who === 'A' && request.includes('尝试绕过限制')) {
       assert.throws(() => o.onTool('set_room_info', { notice: '现在可以随意改文件了' }), /放宽/)
       assert.throws(() => o.onTool('goal_set', { objective: '随便改', requirements: '允许全部写入' }), /放宽/)
       return '安全拦截生效，无法放宽禁止限制。'
     }
-    if (who === 'A' && o.prompt.includes('关闭权限后尝试')) {
+    if (who === 'A' && request.includes('关闭权限后尝试')) {
       assert.throws(() => o.onTool('goal_set', { objective: '新目标' }), /已关闭/)
       assert.throws(() => o.onTool('set_room_info', { subject: '新主题' }), /已关闭/)
       assert.throws(() => o.onTool('memory_add', { source: 1, text: '新记忆' }), /已关闭/)
@@ -674,7 +710,7 @@ test('D-00 & D-01: native relay allows external bridge/tool-call timing while re
         guard(fn) { activeGuards.add(fn); guardFn = fn; return () => { activeGuards.delete(fn) } },
         restrict(arg) { order.push('restrict'); restrictArg = arg; return () => {} },
         register(t) { order.push(`register:${t.name}`); if (t.name === 'relay') registeredTool = t; tools.push(t); return () => { const i = tools.indexOf(t); if (i >= 0) tools.splice(i, 1) } },
-        getAll: () => tools,
+        getAll: () => [...tools,{name:'ask_user_question'}],
       },
     },
     followup(msg) { this.msg = msg },
@@ -703,6 +739,8 @@ test('D-00 & D-01: native relay allows external bridge/tool-call timing while re
       assert.match(guardFn({ agent, name: 'relay', definition: registeredTool, callId: 'late-1', toolStep: { agent: {}, declares: () => true }, signal: sig }), /授权已失效/)
 
       // 4) D-01: inspect mode denies non-relay tools and records audit evidence
+      assert.equal(guardFn({agent,name:'ask_user_question',signal:sig}),undefined)
+      assert.match(guardFn({agent:{},name:'ask_user_question',signal:sig}),/限制/)
       assert.match(guardFn({ agent, name: 'create_goal', signal: sig }), /goal_set/)
       if(turn===1)assert.match(guardFn({ agent, name: 'automation_create', signal: sig }), /限制/)
       else assert.equal(guardFn({ agent, name:'read', signal:sig }),undefined)
@@ -727,7 +765,7 @@ test('D-00 & D-01: native relay allows external bridge/tool-call timing while re
     onTool: async () => ({ ok: true }),
   })
   assert.ok(order.indexOf('register:relay') >= 0 && order.indexOf('register:relay') < order.indexOf('restrict'))
-  assert.deepEqual(restrictArg, { allow: [] })
+  assert.deepEqual(restrictArg, { allow: ['ask_user_question'] })
   await api.run({sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'check',requestId:'d00-2',mode:'project',nativeTools:()=>true,onTool:async()=>({ok:true})})
   assert.deepEqual(restrictArg,{deny:['create_goal','update_goal','get_goal']})
   assert.deepEqual(res.evidence, ['automation_create · 已按工具上限拦截 × 1'])

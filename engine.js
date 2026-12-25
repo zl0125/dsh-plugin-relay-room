@@ -12,6 +12,7 @@ import {
   findClaimConflict, fanOut, catchUpWatch, catchUpWait, activeWaitCount,
 } from './events.js'
 import { lookup, lookupActions } from './lookup.js'
+import { knowledge } from './knowledge.js'
 import { anchorId as makeAnchorId, dmId as makeDmId, parseDmId } from './protocol.js'
 import { classifyFailure } from './native.js'
 
@@ -810,7 +811,7 @@ export function createEngine(store, native, ensure) {
         },
         onActivity(names) { if (valid()) { handle.activity = [...new Set(names)].slice(0, 5).join('、'); s.version++ } },
         display: { from: reqRow?.name || '你', text: reqRow?.text || '', channel: q.channel },
-        nativeTools: canNativeTools, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q),
+        nativeTools: canNativeTools, canAsk:()=>valid()&&q.status==='running'&&!m.muted, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q),
         onDelta(text) { if (valid()) { handle.text = turnState.silent ? '' : text; s.version++ } },
         supplements: after => {
           if (!valid() || q.channel !== 'public') return []
@@ -863,7 +864,7 @@ export function createEngine(store, native, ensure) {
           msg = broadcast(r, displayText, {
             ...channelOf(q), author: id, name: m.name,
             ...(turnState.replyTo ? { replyTo: turnState.replyTo } : {}),
-            tools, versions, lookups: data.lookups, turn: result.turn, usage, output,
+            tools, versions, lookups: data.lookups, turn: result.turn, usage, output, originSession:sessionId,
           })
           if (q.channel === 'public') recordSync(m, data, result.turn, msg.seq)
           if (q.channel === 'public') publishTurn(r, m, requests, msg, turnState, versions, output, cut)
@@ -1244,19 +1245,32 @@ export function createEngine(store, native, ensure) {
     check(Array.isArray(ids) && Array.isArray(items) && items.length + ids.length <= 8, '一次最多发送 8 个附件')
     check(!items.length || (b.channel ?? 'public') === 'public', '私聊不能自动携带群资料')
     check(ids.every(id => r.files.some(f => f.id === id && r.messages[f.seq-1]?.channel === 'public')), '群文件不存在或未公开')
-    const refs = items.filter(x => x?.kind !== 'image')
+    const refs = items.filter(x => !['image','document'].includes(x?.kind))
     const paths = refs.length ? store.references(ws, refs.map(x => x?.path)) : []
     let total = 0, index = 0
     return items.map(item => {
-      if (item.kind !== 'image') return paths[index++]
-      check(!item.path, '图片副本不能同时指定文件路径')
-      const f = store.stageImage(item)
+      if (!['image','document'].includes(item.kind)) return paths[index++]
+      check(!item.path, '附件副本不能同时指定文件路径')
+      const f = item.kind==='document'?store.stageDocument(item):store.stageImage(item)
       total += f.bytes
-      check(total <= 8 * 1024 * 1024, '每条消息上传图片合计不能超过 8 MiB')
+      check(total <= 8 * 1024 * 1024, '每条消息上传副本合计不能超过 8 MiB')
       return f
     })
   }
   const mutateHandlers = {
+    reviewKnowledge(s,r,ws,b){
+      const source=shared(r,b.seq)
+      check(['confirmed','pending','retired'].includes(b.status),'无效的复核状态')
+      r.knowledgeReview??={}
+      r.knowledgeReview[source.seq]={status:b.status,at:Date.now()}
+    },
+    snapshotFile(s,r,ws,b){
+      const source=r.files.find(x=>x.id===b.id&&x.kind==='reference')
+      check(source&&shared(r,source.seq),'仅可保存公开工作区引用的当前版本')
+      const f=store.snapshotFile(ws,r.id,source)
+      f.seq=broadcast(r,`保存文件版本：${f.name}`,{author:'user',name:'你',fileIds:[f.id]}).seq
+      r.files.push(f)
+    },
     dismissMigration(s, r) { r.migration = null },
     remember(s, r, ws, b) {
       r.memory ??= []
@@ -1389,7 +1403,7 @@ export function createEngine(store, native, ensure) {
     pin(s, r, ws, b) { shared(r, b.seq); r.pins = r.pins.includes(b.seq) ? r.pins.filter(n => n !== b.seq) : [...r.pins, b.seq] },
     share(s, r, ws, b) { const x = message(r, b.seq); check(x.channel !== 'public', '已经公开'); broadcast(r, x.text, { author: 'user', name: '你' }) },
     shareReference(s, r, ws, b) {
-      const [f] = attachments(r, ws, {attachments:[b.image ? {...b.image,kind:'image'} : {path:b.path}]})
+      const [f] = attachments(r, ws, {attachments:[b.image ? {...b.image,kind:'image'} : b.document ? {...b.document,kind:'document'} : {path:b.path}]})
       f.seq = broadcast(r, `共享文件：${f.name}`, { name: '你', author: 'user', fileIds: [f.id] }).seq
       r.files.push(f)
       if (r.run && ['running', 'waiting'].includes(r.run.status)) fanOut(r, r.run, { kind: 'file', seq: f.seq, authorId: 'user', fileIds: [f.id], files: [f.path || f.name], summary: `用户共享了文件 ${f.name}（#${f.seq}）` })
@@ -1645,6 +1659,12 @@ export function createEngine(store, native, ensure) {
   }
 
   const roomReadActions = {
+    knowledgeList(s,r,ws,b){
+      return knowledge(r,x=>x?.channel==='public',{query:b.query,includeOld:!!b.includeOld,offset:b.offset,limit:15})
+    },
+    compareFiles(s,r,ws,b){
+      return lookup(r,null,x=>x?.channel==='public',store,'file_compare',b)
+    },
     async pastSessions(s, r, ws, b) {
       const m = member(r, b.id, true), generation = m.generation
       if (!m.removed && generation <= 1) return []
@@ -1668,7 +1688,9 @@ export function createEngine(store, native, ensure) {
       check(b.index == null || file, '原生记录已变化或不可用，请回到成员会话核对')
       try {
         check(await native.verifyOutput(row.output, row.turn, b.index), '原生记录已变化或不可用，请回到成员会话核对')
-        return file ? { mode: 'native', path: file.path } : { mode: 'native' }
+        return file ? { mode: 'native', path: file.path } : {
+          mode: 'native', sessionId: row.output.sessionId, changeSeq: row.output.changeSeq, turn: row.turn
+        }
       } catch (err) {
         if (err?.message === '原生记录已变化或不可用，请回到成员会话核对') throw err
         if (!file) throw Error('成员原生会话日志损坏或不可用，无法查看变更差异')

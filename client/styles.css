@@ -13,8 +13,26 @@
 .rr7 .rrDocBody{min-width:0;display:grid;gap:3px;font-size:13px;font-weight:500}
 .rr7 .rrDocBody small{font-size:11px;font-weight:400;color:var(--dim)}
 .rr7 .rrResults button.rrOpen{border-radius:6px;padding:4px 6px;font-size:12px;flex:none}
-.rr7 .rrChanges{display:grid;gap:5px;margin-bottom:12px}.rr7 .rrResults .rrChanges button{width:100%}
-.rr7 .rrResults .rrPlus{color:var(--dsw-alias-state-success-primary)}.rr7 .rrResults .rrMinus{color:var(--warn)}
+.rr7 .rrChanges{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:12px}
+.rr7 .rrResults .rrChanges button{width:100%;border:0;border-radius:0;justify-content:flex-start}
+.rr7 .rrChanges .rrPreview{background:var(--tint);display:flex}
+.rr7 .rrChangeList{border-top:1px solid var(--line);padding:3px 0}
+.rr7 .rrResults .rrChangeList button{padding:6px 13px;font-size:12px;justify-content:space-between}
+.rr7 .rrResults .rrChangeList button.rrToggle{justify-content:flex-start}
+.rr7 .rrCounts{flex:none;white-space:nowrap;font-size:11px;font-variant-numeric:tabular-nums}
+.rr7 .rrPlus{color:var(--dsw-alias-state-success-primary)}.rr7 .rrMinus{color:var(--warn)}
+.rr7.rrReview{flex-direction:column;padding:0;font-size:12px;overflow:auto}
+.rr7.rrReview>.row{padding:5px;gap:3px;border-bottom:1px solid var(--line)}.rr7.rrReview select{flex:1;min-width:min(150px,100%);padding:4px}
+.rr7 .rrDiff{overflow:auto;flex:1;min-height:90px;font:12px/1.65 monospace;tab-size:4;white-space:pre;overflow-wrap:normal}
+.rr7 .rrDiff.wrap{white-space:pre-wrap;overflow-wrap:anywhere}
+.rr7 .rrHunk{background:var(--tint);color:var(--dim);padding:4px 10px}
+.rr7 .rrDiff{display:grid;align-content:start;grid-template-columns:minmax(max-content,1fr)}
+.rr7 .rrDiff.split{grid-template-columns:repeat(2,minmax(max-content,1fr))}
+.rr7 .rrDiff.wrap{grid-template-columns:minmax(0,1fr)}.rr7 .rrDiff.split.wrap{grid-template-columns:repeat(2,minmax(0,1fr))}
+.rr7 .rrDiffRow{display:contents}.rr7 .rrDiff>.rrHunk,.rr7 .rrDiff>.sub{grid-column:1/-1}
+.rr7 .rrDiffRow code{display:flex;font:inherit}.rr7 .rrDiffRow code+code{border-left:1px solid var(--line)}
+.rr7 .rrDiffRow code span{min-width:4em;flex:none;text-align:right;user-select:none;padding-right:1em;color:var(--dim)}
+.rr7 .rrDiffRow [data-sign="+"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 13%,var(--bg))}.rr7 .rrDiffRow [data-sign="-"]{background:color-mix(in srgb,var(--warn) 13%,var(--bg))}
 .rr7 .column.rrSized{position:relative;--rr-fit:min(var(--rr-width),calc(100% - 48px))}
 .rr7 .permissionNav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:2px 0 12px}
 .rr7 .permissionNav button{justify-content:flex-start;min-height:35px;padding:7px 10px;border-radius:9px;background:var(--tint)}

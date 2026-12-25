@@ -26,7 +26,7 @@
             return x?.provider&&x.model?{...current,provider:x.provider,model:x.model,effort:x.reasoningEffort||''}:current;
           })};
         }
-        function Manager({sessionId,central=false}){
+        function Manager({sessionId,central=false,seat}){
           let focus=central?{sessionId}:destinations.get(sessionId)||{sessionId};
           const [intent,setIntent]=state(focus),[catalog,setCatalog]=state(null),[room,setRoom]=state(null);
           const [busy,setBusy]=state(false),lock=ref(false),seq=ref(0),current=ref(null),loadId=ref(0);
@@ -276,7 +276,7 @@
             :stack(div('big',icon('group',31)),div('tag','RELAY ROOM  /  工作区'),h('h2',null,ws.title),sub(ws.path),
               ws.error?div('danger',ws.error):h(Fragment,null,
                 h('p',null,ws.enabled?'选择已有群聊，或创建一组独立会话。':'把不同模型邀请到同一个讨论里。开启后不会自动调用模型，也不会修改项目代码。'),
-                div('slab',title('群聊数据'),sub('群记录和旧附件加密保存在工作区的 .relay-room/ 目录。新分享只记录原文件位置。索引、密钥和原生会话由本机管理。'),sub('请避免将内部资料和聊天记录提交到版本库。')),
+                div('slab',title('群聊数据'),sub('群记录、图片和明确保存的副本加密保存在工作区 .relay-room/。位置引用跟随原件变化。索引、密钥和原生会话由本机管理。'),sub('请避免将内部资料和聊天记录提交到版本库。')),
                 common.source&&div('hint',common.source.quote?'已选中文本，进入群聊后可插入公开草稿。':common.source.model?'新建群聊时使用所选会话的模型，不复制其历史。':'该会话未提供可用的模型配置，请手动选择模型。'),
                 ws.enabled?stack(row(btn('＋ 新建群聊',()=>navigate(ws.id,null,true),'solid',busy),btn('从模板 / 已有群建群',()=>navigate(ws.id,null,false,'',true),'soft',busy)),
                   ...ordered(ws).map(r=>row(btn(r.name,()=>enter(r,source?.quote?{quote:source.quote}:null).catch(warn),'nav grow',busy,{key:r.id}),btn('管理',()=>navigate(ws.id,r.id),'bare',busy))),
@@ -285,7 +285,7 @@
           return h('section',{className:'rr7','aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
             div('column',(error||note)&&h('div',{className:'note line '+(error?'danger':'accent'),role:error?'alert':'status'},div('grow',error||note),ib('close','关闭提示',()=>{fail('');notify('')})),
               room&&ws?.enabled&&!room.anchorId&&btn('在工作区显示此群聊',()=>act('link'),'bare accent',busy),
-              central?(room&&ws?.enabled?h(Chat,{...common,key:workspaceId+':'+roomId,toggleRail:()=>go({workspaceId,sessionId})}):sub(error?'':'正在打开群聊…')):
+              central?(room&&ws?.enabled?h(Chat,{...common,seat,key:workspaceId+':'+roomId,toggleRail:()=>go({workspaceId,sessionId})}):sub(error?'':'正在打开群聊…')):
               room&&ws?.enabled?h(Manage,{...common,key:roomId}):h(Fragment,null,div('bar',ib('menu','群聊列表',toggleRail,'bare fold'),title('群聊管理'),grow(),ib('refresh','重新加载',()=>{fail('');refresh(focus)})),div('scroll',div('center',intro())))),
             question&&h(Dialog,{question,finish:value=>{ask(null);question.done(value)}}));
         }

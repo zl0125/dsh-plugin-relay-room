@@ -116,7 +116,283 @@ function withRoster(decision,text){
   return {...decision,messages:[...decision.messages,message]}
 }
 
-function relayTool(mode, authorize, onTool, channel='public', options={}) {
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const imageRefSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+  properties: {
+    attachmentId: { type: 'string' },
+    mediaType: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] },
+    bytes: { type: 'integer' },
+    width: { type: 'integer' },
+    height: { type: 'integer' },
+    name: { type: 'string' },
+    originalDimensions: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['width', 'height'],
+      properties: { width: { type: 'integer' }, height: { type: 'integer' } },
+    },
+  },
+}
+const imageItemSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['type', 'attachment'],
+  properties: {
+    type: { type: 'string', const: 'image' },
+    id: { type: 'string' },
+    seq: { type: 'integer' },
+    name: { type: 'string' },
+    attachment: imageRefSchema,
+  },
+}
+export const relayOutputSchema = {
+  oneOf: [
+    { type: 'string' },
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['kind', 'images'],
+      properties: {
+        kind: { type: 'string', const: 'images' },
+        text: { type: 'string' },
+        images: { type: 'array', items: imageItemSchema },
+        warnings: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  ],
+}
+const safeLabel = (value, max = 200) => String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max)
+function pickImageRef(ref) {
+  if (!isObject(ref) || typeof ref.attachmentId !== 'string' || !ref.attachmentId ||
+      !IMAGE_MEDIA_TYPES.has(ref.mediaType) ||
+      !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 ||
+      !Number.isSafeInteger(ref.width) || ref.width <= 0 ||
+      !Number.isSafeInteger(ref.height) || ref.height <= 0) {
+    throw new Error('附件服务返回了无效的图片引用')
+  }
+  const out = {
+    attachmentId: ref.attachmentId,
+    mediaType: ref.mediaType,
+    bytes: ref.bytes,
+    width: ref.width,
+    height: ref.height,
+  }
+  if (typeof ref.name === 'string' && ref.name.trim()) out.name = safeLabel(ref.name)
+  if (isObject(ref.originalDimensions) &&
+      Number.isSafeInteger(ref.originalDimensions.width) && ref.originalDimensions.width > 0 &&
+      Number.isSafeInteger(ref.originalDimensions.height) && ref.originalDimensions.height > 0) {
+    out.originalDimensions = { width: ref.originalDimensions.width, height: ref.originalDimensions.height }
+  }
+  return out
+}
+function stripBase64(value) {
+  if (Array.isArray(value)) return value.map(stripBase64)
+  if (!isObject(value)) return value
+  const out = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'base64') continue
+    out[key] = stripBase64(item)
+  }
+  return out
+}
+function imageMetaOf(raw) {
+  if (!isObject(raw)) return {}
+  const meta = {}
+  if (typeof raw.id === 'string' && raw.id) meta.id = safeLabel(raw.id, 128)
+  if (Number.isSafeInteger(raw.seq)) meta.seq = raw.seq
+  if (typeof raw.name === 'string' && raw.name.trim()) meta.name = safeLabel(raw.name)
+  if (typeof raw.mediaType === 'string' && raw.mediaType.trim()) meta.mediaType = safeLabel(raw.mediaType, 64)
+  return meta
+}
+function formatImageLabel(item) {
+  const parts = []
+  if (item.id) parts.push(`id=${item.id}`)
+  if (Number.isSafeInteger(item.seq)) parts.push(`seq=#${item.seq}`)
+  if (item.name) parts.push(item.name)
+  const head = parts.length ? parts.join(' · ') : '历史群图片'
+  const ref = item.attachment
+  let scaled = ''
+  if (ref.originalDimensions) {
+    const x = (ref.originalDimensions.width / ref.width).toFixed(2)
+    const y = (ref.originalDimensions.height / ref.height).toFixed(2)
+    const advice = x === y ? `坐标×${x}` : `x×${x}, y×${y}`
+    scaled = `（原图 ${ref.originalDimensions.width}x${ref.originalDimensions.height} px，已缩放，${advice}）`
+  }
+  return `[${head}] ${ref.mediaType}, ${ref.width}x${ref.height} px, ${ref.bytes} bytes${scaled}`
+}
+export function renderRelayOutput(_args, value) {
+  if (typeof value === 'string') return [{ type: 'text', text: value }]
+  if (isObject(value) && value.kind === 'images' && Array.isArray(value.images)) {
+    const blocks = [{ type: 'text', text: value.text || `已读取 ${value.images.length} 张历史群图片。` }]
+    for (const item of value.images) {
+      blocks.push({ type: 'text', text: formatImageLabel(item) })
+      blocks.push({ type: 'image', attachment: pickImageRef(item.attachment) })
+    }
+    if (Array.isArray(value.warnings) && value.warnings.length) {
+      blocks.push({ type: 'text', text: value.warnings.join('\n') })
+    }
+    return blocks
+  }
+  return [{ type: 'text', text: JSON.stringify(stripBase64(value) ?? null) }]
+}
+const relayOutput = Object.freeze({ schema: relayOutputSchema, render: renderRelayOutput })
+function imageFailure(reason, message, images) {
+  return JSON.stringify({ ok: false, reason, message, ...(images ? { images } : {}) })
+}
+function imageSaveFailureMessage(error, limits, mediaType) {
+  const code = typeof error?.code === 'string' ? error.code : ''
+  switch (code) {
+    case 'TOO_MANY_IMAGES':
+      return `图片数量超过当前 DSH 上限（最多 ${limits?.maxImagesPerMessage ?? '未知'} 张），请分批读取。`
+    case 'IMAGES_TOO_LARGE':
+      return '本次图片总大小超过当前 DSH 单条消息上限，请分批读取。'
+    case 'IMAGE_TOO_LARGE':
+      return '单张图片超过当前 DSH 大小上限，无法作为多模态附件返回。'
+    case 'IMAGE_DIMENSION_TOO_LARGE':
+      return `图片边长超过当前 DSH 上限（${limits?.maxImageDimension ?? '未知'} px），无法作为多模态附件返回。`
+    case 'IMAGE_TOO_MANY_PIXELS':
+      return `图片解码像素超过当前 DSH 上限（${limits?.maxImagePixels ?? '未知'} px），无法作为多模态附件返回。`
+    case 'UNSUPPORTED_IMAGE_TYPE':
+      return `当前 DSH 不接受 ${mediaType || '该'} 格式图片。`
+    case 'INVALID_IMAGE':
+    case 'INVALID_IMAGE_BASE64':
+      return '图片数据无效或已损坏，无法解码为 PNG/JPEG/WebP/GIF。'
+    case 'IMAGE_TYPE_MISMATCH':
+      return '图片实际内容与声明的媒体类型不一致，已拒绝加载。'
+    case 'ATTACHMENT_WRITE_FAILED':
+      return '附件存储写入图片失败（可能为不支持的编码位深或存储异常），请稍后重试或改看文本说明。'
+    default:
+      return `附件存储未能保存图片${code ? `（${safeLabel(code, 64)}）` : ''}，未返回 base64 数据。`
+  }
+}
+async function checkVisionRoute(ctx, exec, fallbackRoute) {
+  const routed = exec?.agent?.session?.requestHeader?.()?.config
+  const provider = routed?.provider ?? exec?.agent?.options?.provider ?? fallbackRoute?.provider
+  const model = routed?.model ?? exec?.agent?.options?.model ?? fallbackRoute?.model
+  const llm = ctx?.get?.('llm') ?? ctx?.llm
+  if (!provider || !model || typeof llm?.resolveModelInfo !== 'function') {
+    return { ok: false, reason: 'vision_unavailable', message: '无法确认当前模型是否支持图片输入（缺少模型路由或 llm 服务），已跳过返回图片内容。' }
+  }
+  let info
+  try {
+    info = await llm.resolveModelInfo(provider, model, exec?.signal)
+  } catch (error) {
+    exec?.signal?.throwIfAborted?.()
+    if (error?.name === 'AbortError') throw error
+    return { ok: false, reason: 'vision_check_failed', message: `无法核验模型「${safeLabel(model, 128)}」是否支持图片输入，已跳过返回图片内容。` }
+  }
+  exec?.signal?.throwIfAborted?.()
+  if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
+    return { ok: false, reason: 'model_no_vision', message: `当前模型「${safeLabel(model, 128)}」未声明支持图片输入，无法直接查看历史图片；请切换到支持视觉输入的模型后再试。` }
+  }
+  return { ok: true }
+}
+export async function formatImageReadResult(ctx, result, exec, fallbackRoute) {
+  exec?.signal?.throwIfAborted?.()
+  if (!isObject(result) || !Array.isArray(result.images)) {
+    return JSON.stringify(stripBase64(result) ?? null)
+  }
+  const rawImages = result.images
+  const metaList = rawImages.map(imageMetaOf)
+  const warnings = Array.isArray(result.warnings)
+    ? result.warnings.filter(x => typeof x === 'string' && x.trim()).map(x => safeLabel(x, 300)).slice(0, 16)
+    : []
+  if (rawImages.length === 0) {
+    return JSON.stringify({ images: [], ...(warnings.length ? { warnings } : {}), note: '没有可读取的图片。' })
+  }
+  const attachments = ctx?.get?.('attachments') ?? ctx?.attachments
+  if (!attachments || (typeof attachments.saveImages !== 'function' && typeof attachments.saveImage !== 'function')) {
+    return imageFailure('attachments_unavailable', '当前 DSH 运行时未挂载附件服务（ctx.attachments），无法返回多模态图片；图片内容未以 base64 暴露。', metaList)
+  }
+  const limits = attachments.imageLimits || {}
+  const maxCount = Number.isFinite(limits.maxImagesPerMessage) ? limits.maxImagesPerMessage : Infinity
+  const maxImageBytes = Number.isFinite(limits.maxImageBytes) ? limits.maxImageBytes : Infinity
+  const maxTotalBytes = Number.isFinite(limits.maxMessageImageBytes) ? limits.maxMessageImageBytes : Infinity
+  const acceptedTypes = Array.isArray(limits.mediaTypes) ? new Set(limits.mediaTypes) : IMAGE_MEDIA_TYPES
+  if (rawImages.length > maxCount) {
+    return imageFailure('limit_exceeded', `一次最多读取 ${maxCount} 张图片（本次请求 ${rawImages.length} 张），请分批读取。`, metaList)
+  }
+  const decodedInputs = []
+  let totalBytes = 0
+  for (let i = 0; i < rawImages.length; i++) {
+    const raw = rawImages[i]
+    const meta = metaList[i]
+    const label = meta.name || meta.id || `第 ${i + 1} 张`
+    if (!isObject(raw) || typeof raw.base64 !== 'string' || !raw.base64.length) {
+      return imageFailure('invalid_image', `图片「${label}」缺少有效数据，已拒绝返回。`, metaList)
+    }
+    if (!IMAGE_MEDIA_TYPES.has(raw.mediaType) || !acceptedTypes.has(raw.mediaType)) {
+      return imageFailure('unsupported_format', `图片「${label}」格式 ${safeLabel(raw.mediaType || '未知', 64)} 不受当前 DSH 接受，仅支持 PNG/JPEG/WebP/GIF。`, metaList)
+    }
+    if (Number.isFinite(maxImageBytes) && raw.base64.length > Math.ceil(maxImageBytes / 3) * 4) {
+      return imageFailure('limit_exceeded', `图片「${label}」超过单图大小上限（${maxImageBytes} bytes）。`, metaList)
+    }
+    const data = Buffer.from(raw.base64, 'base64')
+    if (!data.length || data.toString('base64') !== raw.base64) {
+      return imageFailure('invalid_image', `图片「${label}」编码无效或已损坏，未返回 base64 数据。`, metaList)
+    }
+    if (data.length > maxImageBytes) {
+      return imageFailure('limit_exceeded', `图片「${label}」超过单图大小上限（${maxImageBytes} bytes）。`, metaList)
+    }
+    totalBytes += data.length
+    if (totalBytes > maxTotalBytes) {
+      return imageFailure('limit_exceeded', `本次图片合计大小超过单条消息上限（${maxTotalBytes} bytes），请分批读取。`, metaList)
+    }
+    decodedInputs.push({
+      data,
+      mediaType: raw.mediaType,
+      ...(meta.name ? { name: meta.name } : {}),
+    })
+  }
+  const vision = await checkVisionRoute(ctx, exec, fallbackRoute)
+  if (!vision.ok) {
+    return imageFailure(vision.reason, vision.message, metaList)
+  }
+  let refs
+  try {
+    if (typeof attachments.saveImages === 'function') {
+      refs = await attachments.saveImages(decodedInputs)
+    } else {
+      if (typeof attachments.validateImage === 'function') {
+        for (const input of decodedInputs) await attachments.validateImage(input)
+      }
+      refs = []
+      for (const input of decodedInputs) refs.push(await attachments.saveImage(input))
+    }
+  } catch (error) {
+    exec?.signal?.throwIfAborted?.()
+    if (error?.name === 'AbortError') throw error
+    return imageFailure('attachment_error', imageSaveFailureMessage(error, limits, metaList[0]?.mediaType), metaList)
+  }
+  exec?.signal?.throwIfAborted?.()
+  if (!Array.isArray(refs) || refs.length !== decodedInputs.length) {
+    return imageFailure('attachment_error', '附件服务未返回完整图片引用，未返回 base64 数据。', metaList)
+  }
+  const images = []
+  try {
+    for (let i = 0; i < refs.length; i++) {
+      const meta = metaList[i]
+      const item = { type: 'image', attachment: pickImageRef(refs[i]) }
+      if (meta.id) item.id = meta.id
+      if (Number.isSafeInteger(meta.seq)) item.seq = meta.seq
+      if (meta.name) item.name = meta.name
+      images.push(item)
+    }
+  } catch {
+    return imageFailure('attachment_error', '附件服务返回了无效图片引用，未返回 base64 数据。', metaList)
+  }
+  return {
+    kind: 'images',
+    text: `已读取 ${images.length} 张历史群图片（按请求顺序附在下方）。`,
+    images,
+    ...(warnings.length ? { warnings } : {}),
+  }
+}
+
+function relayTool(mode, authorize, onTool, channel='public', options={}, imageContext={}) {
   const names = Object.keys(actions).filter(name => {
     if(channel!=='public')return name==='members'||(['private','direct'].includes(channel)&&privateActions.includes(name))
     if(name==='tell_member')return false
@@ -137,13 +413,14 @@ function relayTool(mode, authorize, onTool, channel='public', options={}) {
       type: 'object', additionalProperties: false, required: ['action', 'args'],
       properties: { action: { type: 'string', enum: names }, args: { type: 'object', additionalProperties: true } },
     },
-    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    output: relayOutput,
     async execute(input, exec) {
       if (!authorize(exec)) throw new Error('群工具授权已失效')
       if (!isObject(input) || !names.includes(input.action) || !isObject(input.args)) throw new Error('请提供有效的 action 与 args 对象')
       exec.signal.throwIfAborted()
       const result = await onTool(input.action, input.args, exec.signal, exec)
       exec.signal.throwIfAborted()
+      if (input.action === 'image_read') return formatImageReadResult(imageContext.ctx, result, exec, imageContext.fallbackRoute)
       return JSON.stringify(result ?? null)
     },
   })
@@ -195,14 +472,17 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       }
     }
     return onTool(action, args, signal,files)
-  },channel,options)
+  },channel,options,{ctx,fallbackRoute:route})
   const keep=dispose=>state.cleanup.push(dispose)
   const on=(name,fn)=>keep(scoped.on(name,fn))
   // A persistent native preset can already own the root. Never replace it.
   // Keep the preset's registry intact on ordinary turns. Relay's call-id
   // checks apply only to relay, never to DSH's own tools or nested calls.
   const nativeAllowed=()=>options.nativeTools?.()===true
+  const ask='ask_user_question'
+  const canAsk=channel==='public' && scoped.tools.getAll(agent).some(t=>t?.name===ask)
   if(options.acquireTools||options.checkOperation)on('tools/pre-execute',async(exec,next)=>{
+    if(canAsk && exec.name===ask && exec.agent===agent)return next()
     if(exec.agent!==agent||exec.name==='relay'||['read','glob','grep','read_image'].includes(exec.name))return next()
     const allowed=()=>state.committed&&!state.reason&&!state.invalid&&valid()&&nativeAllowed()&&!signal.aborted&&!exec.signal.aborted
     const denied={kind:'deny',reason:'群聊工具已取消、暂停或授权已变更'}
@@ -215,6 +495,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   keep(scoped.tools.guard(exec => {
     if(sessionGoals.includes(exec.name))return '这是群聊投递，不是本人直接操作。查看群目标用 relay goal，创建或更新用 relay goal_set；无权时用 relay request_human。'
     if(exec.name==='relay')return permitted(exec)?undefined:'群工具授权已失效'
+    if(canAsk && exec.name===ask && exec.agent===agent && state.committed && !state.invalid && !state.reason && valid() && !signal.aborted && options.canAsk?.()!==false)return
     if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed()){
       if(exec.agent===agent&&exec.name&&exec.name!=='relay_room_private'&&channel==='public'&&mode&&mode!=='project'&&state.committed&&!state.reason&&!state.invalid&&valid()&&!nativeAllowed()){
         const key=`${exec.name} · 已按工具上限拦截`
@@ -225,7 +506,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   }))
   keep(scoped.tools.register(tool))
   // relay is registered locally, not inherited. The mask applies to inherited tools only.
-  keep(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:[]}))
+  keep(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:canAsk?[ask]:[]}))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
     if (!entries.length&&ctx.agentPresets.presetForSession(agent.session)==='chat')return
@@ -471,7 +752,7 @@ export function createNative(ctx) {
       agentPreset:{type:'string',description:'成员的 DSH 原生会话模式 ID，查 catalog.presets；省略则新成员用默认，分支继承来源。'},
       source:{type:'string',enum:['new','current','session'],description:'current 为本对话的原生分支；session 需 sourceSessionId；分支默认继承模型。'},sourceSessionId:string,
       replace:{type:'string',description:'替换模板或复用群中的同名位置；未指定时追加。'}}}
-    const settingsSpec={type:'object',additionalProperties:false,properties:{name:string,description:string,notice:string,subject:string,background:bool,hidePrivateSessions:bool,privateLookup:bool,liveUpdates:bool,historyIndex:bool,adaptive:bool,syncTokens:integer,recent:integer,reserve:integer,syncMode:string,auto:{type:'string',enum:['manual','confirm','auto']},allowWatch:bool,allowDelegate:bool,allowReview:bool,allowMemberManage:bool,autoLimit:integer,pinned:bool,muted:bool,defaultPolicy:policySpec}}
+    const settingsSpec={type:'object',additionalProperties:false,properties:{name:string,description:string,notice:string,subject:string,background:bool,hidePrivateSessions:bool,privateLookup:bool,liveUpdates:bool,historyIndex:bool,adaptive:bool,syncTokens:integer,recent:integer,reserve:integer,syncMode:string,auto:{type:'string',enum:['manual','confirm','auto']},allowWatch:bool,allowDelegate:bool,allowReview:bool,allowMemberManage:bool,autoLimit:integer,pinned:bool,muted:bool,defaultPolicy:policySpec,autoRecall:bool,autoKnowledge:bool,autoBriefing:bool}}
     const guardOrdinary=(toolRef,input,exec)=>{
       const current=claim
       const parent=exec.parent&&programs.get(exec.parent.token)
@@ -577,7 +858,7 @@ export function createNative(ctx) {
         action:{type:'string',enum:avatarActions},
         args:{type:'object',additionalProperties:true},
       }},
-      output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
+      output:relayOutput,
       async execute(input,exec){
         const authorized=record?.active&&exec.agent===agent&&exec.name==='relay_room_private'&&exec.definition===tool&&!exec.parent
         if(!authorized)throw Error('Relay Room 私聊工具授权已失效')
@@ -586,6 +867,7 @@ export function createNative(ctx) {
         if(typeof privateRelayHandler!=='function')throw Error('Relay Room 群聊服务暂不可用')
         const result=await privateRelayHandler({sessionId:agent.id,callId:exec.callId,humanText:record.humanRequest,humanTurn:record.humanTurn,action:input.action,args:input.args})
         exec.signal.throwIfAborted()
+        if(input.action==='image_read')return formatImageReadResult(ctx,result,exec)
         return JSON.stringify(result??null)
       },
     })

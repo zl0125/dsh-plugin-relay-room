@@ -23,8 +23,26 @@ window.__ModuleLoader__.load({
 .rr7 .rrDocBody{min-width:0;display:grid;gap:3px;font-size:13px;font-weight:500}
 .rr7 .rrDocBody small{font-size:11px;font-weight:400;color:var(--dim)}
 .rr7 .rrResults button.rrOpen{border-radius:6px;padding:4px 6px;font-size:12px;flex:none}
-.rr7 .rrChanges{display:grid;gap:5px;margin-bottom:12px}.rr7 .rrResults .rrChanges button{width:100%}
-.rr7 .rrResults .rrPlus{color:var(--dsw-alias-state-success-primary)}.rr7 .rrResults .rrMinus{color:var(--warn)}
+.rr7 .rrChanges{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:12px}
+.rr7 .rrResults .rrChanges button{width:100%;border:0;border-radius:0;justify-content:flex-start}
+.rr7 .rrChanges .rrPreview{background:var(--tint);display:flex}
+.rr7 .rrChangeList{border-top:1px solid var(--line);padding:3px 0}
+.rr7 .rrResults .rrChangeList button{padding:6px 13px;font-size:12px;justify-content:space-between}
+.rr7 .rrResults .rrChangeList button.rrToggle{justify-content:flex-start}
+.rr7 .rrCounts{flex:none;white-space:nowrap;font-size:11px;font-variant-numeric:tabular-nums}
+.rr7 .rrPlus{color:var(--dsw-alias-state-success-primary)}.rr7 .rrMinus{color:var(--warn)}
+.rr7.rrReview{flex-direction:column;padding:0;font-size:12px;overflow:auto}
+.rr7.rrReview>.row{padding:5px;gap:3px;border-bottom:1px solid var(--line)}.rr7.rrReview select{flex:1;min-width:min(150px,100%);padding:4px}
+.rr7 .rrDiff{overflow:auto;flex:1;min-height:90px;font:12px/1.65 monospace;tab-size:4;white-space:pre;overflow-wrap:normal}
+.rr7 .rrDiff.wrap{white-space:pre-wrap;overflow-wrap:anywhere}
+.rr7 .rrHunk{background:var(--tint);color:var(--dim);padding:4px 10px}
+.rr7 .rrDiff{display:grid;align-content:start;grid-template-columns:minmax(max-content,1fr)}
+.rr7 .rrDiff.split{grid-template-columns:repeat(2,minmax(max-content,1fr))}
+.rr7 .rrDiff.wrap{grid-template-columns:minmax(0,1fr)}.rr7 .rrDiff.split.wrap{grid-template-columns:repeat(2,minmax(0,1fr))}
+.rr7 .rrDiffRow{display:contents}.rr7 .rrDiff>.rrHunk,.rr7 .rrDiff>.sub{grid-column:1/-1}
+.rr7 .rrDiffRow code{display:flex;font:inherit}.rr7 .rrDiffRow code+code{border-left:1px solid var(--line)}
+.rr7 .rrDiffRow code span{min-width:4em;flex:none;text-align:right;user-select:none;padding-right:1em;color:var(--dim)}
+.rr7 .rrDiffRow [data-sign="+"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 13%,var(--bg))}.rr7 .rrDiffRow [data-sign="-"]{background:color-mix(in srgb,var(--warn) 13%,var(--bg))}
 .rr7 .column.rrSized{position:relative;--rr-fit:min(var(--rr-width),calc(100% - 48px))}
 .rr7 .permissionNav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:2px 0 12px}
 .rr7 .permissionNav button{justify-content:flex-start;min-height:35px;padding:7px 10px;border-radius:9px;background:var(--tint)}
@@ -226,7 +244,7 @@ window.__ModuleLoader__.load({
           }
           return out.value;
         }
-        function ChatImage({workspaceId,roomId,sessionId,seq,offset,id,alt}){
+        function ChatImage({workspaceId,roomId,sessionId,seq,offset,id,alt,share}){
           const [image,set]=state(null),[error,fail]=state(false),[attempt,retry]=state(0),dialog=ref(null);
           effect(()=>{
             let active=true;
@@ -245,7 +263,7 @@ window.__ModuleLoader__.load({
               h('img',{src:image.src,alt,onError:()=>fail(true),style:{display:'block',maxWidth:'100%',maxHeight:'min(55vh,440px)',borderRadius:10}})),
             h('dialog',{ref:dialog,'aria-label':alt,style:{width:'fit-content',maxWidth:'94vw',maxHeight:'94vh',padding:12},onClick:e=>{if(e.target===dialog.current)dialog.current.close()}},
               h('img',{src:image.src,alt,style:{display:'block',maxWidth:'88vw',maxHeight:'78vh',objectFit:'contain'}}),
-              row(sub(alt),grow(),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
+              row(sub(alt),grow(),share&&!id&&btn('分享至群文件',()=>{dialog.current.close();share(image.name,image.src.split(',')[1])},'bare accent'),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
         }
         function* localImages(text){
           for(const match of text.matchAll(/```[\s\S]*?(?:```|$)|`[^`\n]*`|!\[([^\]\n]*)\]\(<?(?:file:\/\/\/|[a-z]:[\\/]|\/)[^<>\r\n]*?\.(?:png|jpe?g|webp|gif)>?\)/gi)){
@@ -255,12 +273,12 @@ window.__ModuleLoader__.load({
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
         const referenceNotice='选择图片会保存加密副本；其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
         const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
-        function readImageFile(file){
+        function readImageFile(file,kind='image'){
           return new Promise((resolve,reject)=>{
-            if(!file.size||file.size>8*1024*1024)return reject(Error('图片为空或超过 8 MiB，请缩小图片'));
+            if(!file.size||file.size>8*1024*1024)return reject(Error('附件为空或超过 8 MiB'));
             const reader=new FileReader();
-            reader.onerror=reader.onabort=()=>reject(Error('图片读取失败，请重新粘贴或选择'));
-            reader.onload=()=>resolve({kind:'image',name:file.name,base64:reader.result.split(',')[1]});
+            reader.onerror=reader.onabort=()=>reject(Error('附件读取失败，请重新粘贴或选择'));
+            reader.onload=()=>resolve({kind,name:file.name,base64:reader.result.split(',')[1]});
             reader.readAsDataURL(file);
           });
         }
@@ -304,23 +322,10 @@ window.__ModuleLoader__.load({
         }
         function TurnFiles({message,workspaceId,roomId,anchorId}){
           const {output,turn,seq}=message,{sessionId,changeSeq,files}=output;
-          const [changes,setChanges]=state(null),[error,setError]=state(''),[busy,setBusy]=state(false),[expanded,expand]=state(false);
+          const [error,setError]=state(''),[busy,setBusy]=state(false),[expanded,expand]=state(false);
           const lang=(zh,en)=>ctx.locale.resolveText({zh,en});
           const verify=index=>rpc({action:'verifyOutput',workspaceId,roomId,seq,index});
           const coords=n=>new URLSearchParams({sessionId,seq:String(n)});
-          effect(()=>{
-            if(changeSeq==null)return;
-            const controller=new AbortController(),signal=controller.signal;
-            (async()=>{
-              await verify();
-              const res=await fetch('api/changes.summary?'+coords(changeSeq),{signal});
-              if(!res.ok)throw Error();
-              const value=await res.json();
-              if(value.turn!==turn||!Array.isArray(value.files))throw Error();
-              if(!signal.aborted)setChanges(value.files);
-            })().catch(()=>{if(!signal.aborted)setChanges(false)});
-            return ()=>controller.abort();
-          },[sessionId,changeSeq,turn]);
           const act=(index,fn)=>async()=>{
             if(busy)return;
             setBusy(true);setError('');
@@ -328,9 +333,8 @@ window.__ModuleLoader__.load({
             catch(err){setError(err?.message||lang('无法打开，请核对原文件及成员会话是否仍可用。','Check whether the original file and member session are still available.'))}
             finally{setBusy(false)}
           };
-          const sid=encodeURIComponent(sessionId),viewSid=encodeURIComponent(anchorId||sessionId),glyph=path=>h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path,size:20}):icon('files'));
+          const viewSid=encodeURIComponent(anchorId||sessionId),glyph=path=>h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,{path,size:20}):icon('files'));
           const body=(name,info)=>h('span',{className:'rrDocBody'},h('span',{className:'cut'},name),h('small',{className:'cut'},info));
-          const review=i=>act(undefined,()=>ctx.sidebarRight.openResource(`dsh-resource://changes-review/session/${sid}/${changeSeq}/${turn}`,{params:{index:i}}));
           const encodePath=p=>p.replace(/\\/g,'/').split('/').map(x=>encodeURIComponent(x).replace(/%3A/gi,':')).join('/');
           const documentCard=(f,i)=>{
             const name=f.path.split(/[\\/]/).pop();
@@ -340,19 +344,18 @@ window.__ModuleLoader__.load({
                 const params=coords(f.seq);params.set('index',String(f.index));if(reveal)params.set('action','reveal');
                 const res=await fetch('api/present.open?'+params,{method:'POST'});
                 if(res.ok)return;
+                throw Error(res.status===422?'宿主不支持此打开方式':'原生交付文件打开失败，请核对原件或重试');
               }
               if(!desktopFiles)throw Error(lang('当前宿主不支持打开本地文件','Host desktop file opener is unavailable'));
               const result=await desktopFiles.open({path:filePath,...(reveal?{action:'reveal'}:{})},new AbortController().signal);
               if(!result?.ok)throw Error(lang('无法打开原文件，请核对文件位置与桌面权限','Could not open the original file'));
             });
-            return h('div',{key:f.path,className:'rrCard',onContextMenu:fileMenu(anchorId||sessionId,async()=>{const v=await verify(i);return v?.path||f.path})},
+            return h('div',{key:f.seq+':'+f.index,className:'rrCard',onContextMenu:fileMenu(anchorId||sessionId,async()=>{const v=await verify(i);return v?.path||f.path})},
               btn(h(Fragment,null,glyph(f.path),body(name,f.description||name.split('.').pop().toUpperCase())),act(i,verified=>ctx.sidebarRight.openResource(`dsh-resource://file/session/${viewSid}/${encodePath(verified?.path||f.path)}`)),'rrPreview',busy,{title:f.path,'aria-label':lang('预览 ','Preview ')+name}),
               ib('files',lang('打开所在目录','Show in folder'),open(true),'rrOpen',busy),
               btn('↗',open(false),'rrOpen',busy,{title:lang('用默认应用打开','Open with default application'),'aria-label':lang('打开 ','Open ')+name}));
           };
-          return div('rrResults',changes===false?sub(lang('原生修改记录不可用','Changes unavailable')):changes?.length?div('rrChanges',
-            ...changes.slice(0,4).map((f,i)=>h('div',{className:'rrCard',key:i},btn(h(Fragment,null,glyph(f.path),body(lang('已编辑 ','Edited ')+f.display,f.binary?lang('二进制文件','Binary'):h(Fragment,null,h('span',{className:'rrPlus'},'+'+f.added),'  ',h('span',{className:'rrMinus'},'−'+f.deleted)))),review(i),'rrPreview',busy,{title:lang('查看差异','View changes')}))),
-            changes.length>4&&btn(lang(`查看全部 ${changes.length} 个修改`,`View all ${changes.length} changes`),review(0),'bare',busy)):null,
+          return div('rrResults',changeSeq!=null&&h(ChangeCard,{address:changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn}),anchorId}),
             files.length>0&&div('rrDocuments',...files.slice(0,expanded?files.length:4).map(documentCard)),
             files.length>4&&btn(expanded?lang('收起','Collapse'):lang(`全部 ${files.length} 个文件`,`All ${files.length} files`),()=>expand(!expanded),'bare'),
             error&&h('small',{role:'status',className:'danger'},error));
@@ -860,7 +863,7 @@ window.__ModuleLoader__.load({
         }
         // This host exposes the occurrence identity on the conversation body, not
         // the root-scoped frame props. Never infer it from another focused panel.
-        register('conversation.hero.frame',{id:panel,order:1},function RoomFrame({children}){
+        register('conversation.hero.frame',{id:panel,order:1,children:{'relay-room.member-composer':{kind:'single',scope:'session'}}},function RoomFrame({children,SessionProvider,renderSlot,useSessionStatus}){
           const marker=ref(null),[id,setId]=state(null);
           React.useLayoutEffect(()=>{
             const body=marker.current?.closest('[data-conversation-content]');if(!body)return;
@@ -868,7 +871,7 @@ window.__ModuleLoader__.load({
             sync();const observer=new MutationObserver(sync);observer.observe(body,{attributes:true,attributeFilter:['data-conversation-session','data-conversation-variant']});
             return ()=>observer.disconnect();
           },[]);
-          return h(Fragment,null,h('span',{ref:marker,hidden:true}),id?.startsWith('relay-dm-')&&!releasedSessions.has(id)&&h(MemberHistory,{sessionId:id,key:id}),isRoom(id)?h(Manager,{sessionId:id,central:true,key:id}):children);
+          return h(Fragment,null,h('span',{ref:marker,hidden:true}),id?.startsWith('relay-dm-')&&!releasedSessions.has(id)&&h(MemberHistory,{sessionId:id,key:id}),isRoom(id)?h(Manager,{sessionId:id,central:true,key:id,seat:{SessionProvider,renderSlot,useSessionStatus}}):children);
         });
         register('conversation.chat.selection-actions',{id:panel,order:120},({readText,clearSelection,dismiss,sessionId})=>btn(label(),()=>{const text=readText();if(text){clearSelection();dismiss();go({sessionId,quote:text})}},'',false,{title:'把选中文本带入群聊草稿',onMouseDown:e=>e.preventDefault(),style:{font:'inherit',color:'inherit',cursor:'pointer',padding:'2px 6px',background:'transparent',border:0}}));
         const active=r=>['running','waiting','paused','stopping'].includes(r?.run?.status);
@@ -921,6 +924,172 @@ window.__ModuleLoader__.load({
             if(roomStreams.get(key)===entry)roomStreams.delete(key);
           };
         }
+        // --- client/changes.js ---
+        // DSH ReviewTab reads its dock's Session, not the one encoded in the URI.
+        // Keep the dock on the room, but resolve every read against the verified public turn.
+        const changeKind='relay-room-changes',changePrefix=`dsh-resource://${changeKind}/`;
+        function changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn}){
+          return changePrefix+[workspaceId,roomId,seq,sessionId,changeSeq,turn].map(encodeURIComponent).join('/');
+        }
+        function changeSource(address){
+          if(!address?.startsWith(changePrefix))return;
+          try{
+            const parts=address.slice(changePrefix.length).split('/').map(decodeURIComponent);
+            const [workspaceId,roomId,seq,sessionId,changeSeq,turn]=parts;
+            if(parts.length!==6||!workspaceId||!roomId||!sessionId||![seq,changeSeq,turn].every(x=>/^\d+$/.test(x)&&Number.isSafeInteger(+x))||+turn<1)return;
+            return {workspaceId,roomId,seq:+seq,sessionId,changeSeq:+changeSeq,turn:+turn};
+          }catch{return undefined}
+        }
+        async function verifiedChange(address,signal){
+          const source=changeSource(address);
+          if(!source)throw Error('无效的改动地址');
+          const {workspaceId,roomId,seq,sessionId,changeSeq,turn}=source;
+          const v=await rpc({action:'verifyOutput',workspaceId,roomId,seq},signal);
+          if(v.sessionId!==sessionId||v.changeSeq!==changeSeq||v.turn!==turn)throw Error('成员改动记录不匹配，请刷新群聊并确认插件已重载');
+          return new URLSearchParams({sessionId,seq:String(changeSeq)});
+        }
+        async function readChanges(address,signal,index,file){
+          const query=await verifiedChange(address,signal),summary=index==null;
+          if(!summary)query.set('index',String(index));
+          const res=await fetch('api/changes.'+(summary?'summary':'diff')+'?'+query,{signal});
+          if(!res.ok)throw Error(`无法读取成员${summary?'改动记录':'历史差异'}（${res.status}），请核对原会话与快照`);
+          const data=await res.json();
+          if(summary){
+            if(data.turn!==changeSource(address).turn||!Array.isArray(data.files)||!data.files.every(f=>typeof f.path==='string'))throw Error('改动轮次或文件列表不匹配');
+          }else if(data.path!==file.path||!['text','binary','oversized'].includes(data.kind)||data.kind==='text'&&!Array.isArray(data.hunks))throw Error('历史差异与所选文件不匹配');
+          return data;
+        }
+        function useChangeData(address,index,file){
+          const [result,set]=state(null),[attempt,retry]=state(0);
+          const key=JSON.stringify([address,index,file?.path,attempt]);
+          effect(()=>{
+            const c=new AbortController();
+            readChanges(address,c.signal,index,file).then(data=>{if(!c.signal.aborted)set({key,data})},err=>{if(!c.signal.aborted)set({key,error:err.message||'读取失败'})});
+            return ()=>c.abort();
+          },[key]);
+          if(result?.key!==key)return [null,sub('正在读取改动…')];
+          return result.error?[null,row(sub(result.error),btn('重试',()=>retry(n=>n+1),'bare'))]:[result.data];
+        }
+        const changeCounts=f=>h('span',{className:'rrCounts'},f.binary?'二进制文件':f.oversized?'文件过大':h(Fragment,null,h('span',{className:'rrPlus'},'+'+f.added),' ',h('span',{className:'rrMinus'},'−'+f.deleted)));
+        function changeList(files,expanded){
+          return {rows:expanded?files:files.slice(0,4),foldable:files.length>4};
+        }
+        function ChangeCard({address,anchorId}){
+          const [data,status]=useChangeData(address),[expanded,expand]=state(false),[error,fail]=state('');
+          if(!data)return status;
+          const {files,total}=data,single=total===1&&files[0];
+          if(!files.length)return null;
+          const {rows,foldable}=changeList(files,expanded);
+          const open=index=>async()=>{
+            fail('');
+            try{
+              if(anchorId&&ctx.sidebarRight.mounted.getSnapshot()!==anchorId)throw Error('请回到原群聊后打开改动');
+              await ctx.sidebarRight.openResource(address,{kind:changeKind,params:{index},destination:'sidebar'});
+            }catch(e){fail(e.message||'无法打开改动侧栏')}
+          };
+          return div('rrChanges',btn(h(Fragment,null,h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,single?{path:single.path,size:20}:{kind:'code',size:20}):icon('files')),
+            h('span',{className:'rrDocBody'},h('span',{className:'cut'},single?'已编辑 '+single.path.split(/[\\/]/).pop():`已编辑 ${total} 个文件`),changeCounts(single||data))),open(0),'rrPreview',false,{title:single?single.display:'查看本轮改动'}),
+            !single&&div('rrChangeList',...rows.map((f,index)=>btn(h(Fragment,null,h('span',{className:'cut'},f.display),changeCounts(f)),open(index),'bare',false,{key:index,title:f.display})),
+              foldable&&btn(h(Fragment,null,expanded?'收起':`全部 ${files.length} 个文件`,h(IconChevronDownOutlineRegular,{style:{transform:expanded?'rotate(180deg)':'none'}})),()=>expand(x=>!x),'bare rrToggle',false,{'aria-expanded':expanded})),
+            error&&h('small',{role:'alert'},error));
+        }
+        function changeRows(hunk,split){
+          let a=hunk.oldStart,b=hunk.newStart;
+          const rows=[],removed=[],added=[];
+          const flush=()=>{for(let i=0;i<Math.max(removed.length,added.length);i++)rows.push([removed[i],added[i]]);removed.length=added.length=0};
+          for(const line of hunk.lines){
+            const sign=line[0],text=line.slice(1),left=sign==='+'?null:{n:a++,sign,text},right=sign==='-'?null:{n:b++,sign,text};
+            if(!split)rows.push([{sign,text,n:`${left?.n??''}  ${right?.n??''}`}]);
+            else if(sign==='-')removed.push(left);
+            else if(sign==='+')added.push(right);
+            else{flush();rows.push([left,right])}
+          }
+          flush();return rows;
+        }
+        function ChangeDiff({address,index,file,split,wrap}){
+          const [diff,status]=useChangeData(address,index,file);
+          if(!diff)return status;
+          if(diff.kind!=='text')return sub(diff.kind==='binary'?'二进制文件，无法显示文本差异':'文件过大，宿主未生成文本差异');
+          if(!diff.hunks.length)return sub(!diff.before?'新增空文件':!diff.after?'已删除文件':'没有文本差异');
+          return div('rrDiff'+(split?' split':'')+(wrap?' wrap':''),diff.coarse&&sub('宿主提供的是粗略对比'),...diff.hunks.map((chunk,k)=>h(Fragment,{key:k},
+            div('rrHunk',`@@ -${chunk.oldStart},${chunk.oldLines} +${chunk.newStart},${chunk.newLines} @@`),
+            ...changeRows(chunk,split).map((cells,i)=>h('div',{className:'rrDiffRow',key:i},...cells.map((cell,j)=>h('code',{key:j,'data-sign':cell?.sign},cell&&h(Fragment,null,h('span',null,cell.n),cell.sign+cell.text))))))));
+        }
+        function ChangeReview({address,initial}){
+          const [data,status]=useChangeData(address),[index,choose]=state(initial),[split,toggle]=state(true),[wrap,reflow]=state(false),[error,fail]=state('');
+          if(!data)return status;
+          const file=data.files[index];
+          if(!file)return sub('本轮没有对应文件，请重新选择改动');
+          const launch=async reveal=>{
+            try{
+              fail('');const q=await verifiedChange(address);q.set('index',String(index));if(reveal)q.set('action','reveal');
+              const res=await fetch('api/changes.open?'+q,{method:'POST'});
+              if(!res.ok)throw Error(`当前文件无法打开（${res.status}），可能已移动或删除`);
+            }catch(e){fail(e.message||'打开失败')}
+          };
+          return h(Fragment,null,row(select(String(index),data.files.map((f,i)=>[String(i),f.display]),v=>{choose(+v);fail('')},'选择改动文件'),changeCounts(file),
+            btn(split?'并排':'统一',()=>toggle(x=>!x),'bare',false,{'aria-pressed':split}),btn('换行',()=>reflow(x=>!x),wrap?'sel':'bare',false,{'aria-pressed':wrap}),
+            ib('files','打开所在目录',()=>launch(true)),btn('打开原件',()=>launch(false),'bare')),
+            error&&sub(error),h(ChangeDiff,{address,index,file,split,wrap,key:index}));
+        }
+        const changeTab=panel+'/changes';
+        ctx.effect(()=>ctx.sidebarRightTabs.register({id:changeTab,kind:changeKind,patterns:[changePrefix+'**'],canOpen:a=>!!changeSource(a),title:a=>`第 ${changeSource(a)?.turn??'—'} 轮改动`}), 'relay-room: member changes');
+        register('sidebar.right.pane.tab',{key:changeTab},function ReviewPane({useTabInfo,sessionId}){
+          const {tab}=useTabInfo(),address=tab.contentId,source=changeSource(address);
+          if(!source||sessionId!==ANCHOR_PREFIX+source.roomId)return sub('请从对应群聊打开改动');
+          return div('rr7 rrReview',h('style',null,css),h(ChangeReview,{address,initial:tab.navigation.params?.index??0,key:address+':'+tab.navigation.revision}));
+        });
+        // --- client/interactions.js ---
+        // Use the same Session-scoped composer as DSH. No duplicate answer protocol,
+        // custom approval buttons, or copying member transcripts into the room.
+        const noTranscript=()=>null;
+        const memberSeat='relay-room.member-composer';
+        function memberRequests(r,status){
+          if(!r||r.archived||r.dissolving||!status)return [];
+          const live=new Set((r.live||[]).filter(x=>x.channel==='public').map(x=>x.id));
+          return r.members.filter(m=>{
+            if(!live.has(m.id)||m.removed||m.fresh||!isDmId(m.sessionId)||dmRoomId(m.sessionId)!==r.id)return false;
+            const pending=status.get(m.sessionId)?.pendingInteraction;
+            return pending?.sessionId===m.sessionId&&pending.review===undefined;
+          });
+        }
+        function openMemberTools(sessionId){
+          if(!isDmId(sessionId))return;
+          const fallback=()=>ctx.uiWorkspace.openSession(sessionId);
+          try{
+            return Promise.resolve(ctx.sidebarRight.openResource('dsh-resource://subagentchat/session/'+encodeURIComponent(sessionId),{kind:'subagentchat',destination:'sidebar'})).catch(fallback);
+          }catch{return fallback()}
+        }
+        register(memberSeat,{},function NativeComposer({sessionId,useSessionStatus,renderFactorySlot}){
+          const pending=useSessionStatus(s=>s.get(sessionId)?.pendingInteraction);
+          if(!pending||pending.sessionId!==sessionId||pending.review!==undefined)return null;
+          return renderFactorySlot('conversation.content',{variant:'embedded',phase:'active',hero:false,
+            onWorkspaceSelected:(id,adopt)=>ctx.uiWorkspace.openWorkspace(id,adopt)},
+            {slots:{views:noTranscript},fallback:btn('在原生会话处理',()=>openMemberTools(sessionId))});
+        });
+        function PendingMember({member:m,seat}){
+          const [binding,setBinding]=state(null);
+          effect(()=>{
+            let current=true,handle;
+            try{
+              handle=ctx.sessions.retain(m.sessionId,{source:'sidebarChat',facets:{conversation:true}});
+              handle.ready.then(()=>{if(current)setBinding(handle)},()=>{if(current)setBinding(false)});
+            }catch{setBinding(false)}
+            return ()=>{current=false;handle?.release()};
+          },[m.sessionId]);
+          return h('section',{'aria-label':m.name+' 的待处理交互'},
+            row(title(m.name),grow(),btn('查看原生会话',()=>openMemberTools(m.sessionId),'bare accent')),
+            binding&&binding.sessionId===m.sessionId&&seat.SessionProvider&&seat.renderSlot?
+              h('div',{className:'rrNativeComposer rrMarkdown',style:{height:'min(36vh,340px)',position:'relative'}},
+                h(seat.SessionProvider,{session:binding},seat.renderSlot(memberSeat,{}))):
+              sub(binding===null?'正在连接成员会话…':'请在原生会话处理'));
+        }
+        function MemberInteractions({room,seat}){
+          const status=seat.useSessionStatus(s=>s);
+          const members=memberRequests(room,status);
+          return members.length?h('div',{style:{maxHeight:'46vh',overflow:'auto',overscrollBehavior:'contain'}},
+            ...members.map(m=>h(PendingMember,{key:m.sessionId,member:m,seat}))):null;
+        }
         // --- client/manager.js ---
         function useMemberModels(room){
           const ids=(room?.members||[]).filter(m=>!m.removed&&!m.fresh&&m.sessionId).map(m=>m.sessionId).join('|');
@@ -950,7 +1119,7 @@ window.__ModuleLoader__.load({
             return x?.provider&&x.model?{...current,provider:x.provider,model:x.model,effort:x.reasoningEffort||''}:current;
           })};
         }
-        function Manager({sessionId,central=false}){
+        function Manager({sessionId,central=false,seat}){
           let focus=central?{sessionId}:destinations.get(sessionId)||{sessionId};
           const [intent,setIntent]=state(focus),[catalog,setCatalog]=state(null),[room,setRoom]=state(null);
           const [busy,setBusy]=state(false),lock=ref(false),seq=ref(0),current=ref(null),loadId=ref(0);
@@ -1200,7 +1369,7 @@ window.__ModuleLoader__.load({
             :stack(div('big',icon('group',31)),div('tag','RELAY ROOM  /  工作区'),h('h2',null,ws.title),sub(ws.path),
               ws.error?div('danger',ws.error):h(Fragment,null,
                 h('p',null,ws.enabled?'选择已有群聊，或创建一组独立会话。':'把不同模型邀请到同一个讨论里。开启后不会自动调用模型，也不会修改项目代码。'),
-                div('slab',title('群聊数据'),sub('群记录和旧附件加密保存在工作区的 .relay-room/ 目录。新分享只记录原文件位置。索引、密钥和原生会话由本机管理。'),sub('请避免将内部资料和聊天记录提交到版本库。')),
+                div('slab',title('群聊数据'),sub('群记录、图片和明确保存的副本加密保存在工作区 .relay-room/。位置引用跟随原件变化。索引、密钥和原生会话由本机管理。'),sub('请避免将内部资料和聊天记录提交到版本库。')),
                 common.source&&div('hint',common.source.quote?'已选中文本，进入群聊后可插入公开草稿。':common.source.model?'新建群聊时使用所选会话的模型，不复制其历史。':'该会话未提供可用的模型配置，请手动选择模型。'),
                 ws.enabled?stack(row(btn('＋ 新建群聊',()=>navigate(ws.id,null,true),'solid',busy),btn('从模板 / 已有群建群',()=>navigate(ws.id,null,false,'',true),'soft',busy)),
                   ...ordered(ws).map(r=>row(btn(r.name,()=>enter(r,source?.quote?{quote:source.quote}:null).catch(warn),'nav grow',busy,{key:r.id}),btn('管理',()=>navigate(ws.id,r.id),'bare',busy))),
@@ -1209,7 +1378,7 @@ window.__ModuleLoader__.load({
           return h('section',{className:'rr7','aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
             div('column',(error||note)&&h('div',{className:'note line '+(error?'danger':'accent'),role:error?'alert':'status'},div('grow',error||note),ib('close','关闭提示',()=>{fail('');notify('')})),
               room&&ws?.enabled&&!room.anchorId&&btn('在工作区显示此群聊',()=>act('link'),'bare accent',busy),
-              central?(room&&ws?.enabled?h(Chat,{...common,key:workspaceId+':'+roomId,toggleRail:()=>go({workspaceId,sessionId})}):sub(error?'':'正在打开群聊…')):
+              central?(room&&ws?.enabled?h(Chat,{...common,seat,key:workspaceId+':'+roomId,toggleRail:()=>go({workspaceId,sessionId})}):sub(error?'':'正在打开群聊…')):
               room&&ws?.enabled?h(Manage,{...common,key:roomId}):h(Fragment,null,div('bar',ib('menu','群聊列表',toggleRail,'bare fold'),title('群聊管理'),grow(),ib('refresh','重新加载',()=>{fail('');refresh(focus)})),div('scroll',div('center',intro())))),
             question&&h(Dialog,{question,finish:value=>{ask(null);question.done(value)}}));
         }
@@ -1739,12 +1908,15 @@ window.__ModuleLoader__.load({
           async function prepareAttachments(){
             if(!queued.length)return [];
             if(!pub)throw Error('私聊不能自动携带群资料');
-            if(queued.filter(isImageFile).reduce((n,f)=>n+f.size,0)>8*1024*1024)throw Error('图片合计超过 8 MiB，请缩小或分开发送');
-            const refs=queued.filter(f=>!isImageFile(f));
+            const documentCopy=f=>!isImageFile(f)&&/\.(pdf|xlsx|csv)$/i.test(f.name);
+            const copies=queued.filter(documentCopy);
+            if(queued.filter(f=>isImageFile(f)||documentCopy(f)).reduce((n,f)=>n+f.size,0)>8*1024*1024)throw Error('图片与文档副本合计超过 8 MiB，请分开发送或在群文件中引用位置');
+            if(copies.length&&!await confirm('发送文档副本到群聊？',copies.map(f=>f.name).join('\n')+'\n将加密保存完整文件（包括隐藏表格）。只分享位置请改用群文件中的相对路径。'))return null;
+            const refs=queued.filter(f=>!isImageFile(f)&&!documentCopy(f));
             const paths=refs.length?await resolveFiles(r,refs):[];
             if(paths.length&&!await confirm('确认分享匹配到的工作区文件？',paths.join('\n')+'\n'+referenceNotice))return null;
             let i=0;
-            return Promise.all(queued.map(f=>isImageFile(f)?readImageFile(f):{path:paths[i++]}));
+            return Promise.all(queued.map(f=>isImageFile(f)?readImageFile(f):documentCopy(f)?readImageFile(f,'document'):{path:paths[i++]}));
           }
           async function startCollected(){
             if(busy||sending.current||live||r.archived)return;
@@ -1815,7 +1987,9 @@ window.__ModuleLoader__.load({
                 m.replyTo&&btn('回复 #'+m.replyTo,()=>find(m.replyTo),'bare accent'),
                 isFailure
                   ?h(FailureCard,{message:m,room:r,who,models:props.models,run,act,busy:busy||r.archived,confirm,fail})
-                  :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq}):markdown(m.text)),
+                  :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq,share:r.archived?null:async(name,base64)=>{
+                    if(await confirm('公开保存这张图片？',name+' · 群成员可查询和对比该副本。'))await act('shareReference',{image:{name,base64}},'已保存至群文件');
+                  }}):markdown(m.text)),
                 m.mention&&sub(`定向给 @${m.mention}`),
                 mine&&m.intent==='opinion'&&sub('仅记录'),
                 mine&&m.intent==='collect'&&sub('暂存资料'),
@@ -1825,8 +1999,8 @@ window.__ModuleLoader__.load({
                   const k=m.fileIds[i],filename=file?.name;
                   return /\.(png|jpe?g|gif|webp)$/i.test(filename||'')?h(ChatImage,{key:k,id:k,workspaceId:ws.id,roomId:r.id,alt:filename}):btn('附件 · '+(filename||'不可用'),upload,'bare accent',false,{key:k});
                 }),
-                m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
-                m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s)))),
+                m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页',image_read:'查看图片',document_read:'读取文档',file_versions:'文件版本',file_compare:'版本对比',recall:'关联历史',knowledge:'长期记忆',briefing:'变化简报',evidence:'公开证据'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
+                m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s))),who&&!who.removed&&isDmId(m.output?.sessionId||m.originSession||who.sessionId)&&btn('查看原生工具与文件',()=>openMemberTools(m.output?.sessionId||m.originSession||who.sessionId),'bare accent')),
                 m.sourceSeq&&btn('关联执行 #'+m.sourceSeq,()=>find(m.sourceSeq),'bare accent'),
                 pub&&m.output&&h(TurnFiles,{key:m.output.inputId,message:m,workspaceId:ws.id,roomId:r.id,anchorId:r.anchorId}),
                 div('row mini',h(CopyAction,{text:isFailure?(m.failure.raw||m.text):m.text,fail}),pub?h(Fragment,null,
@@ -1883,8 +2057,9 @@ window.__ModuleLoader__.load({
                     sub(pub?'直接发消息即可由全体参与成员自主判断回应；句首写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),
                     pub&&div('hint row',div('grow',effective==='project'?h(Fragment,null,'当前工具权限为「',h('strong',{className:'accent'},'允许执行'),'」（可读写工作区并调用成员原生工具）；若仅讨论或粘贴外部材料，可先切换为只读检查。'):`当前工具权限：${levels[effective]||'受限'}`),effective==='project'&&btn('切为只读检查',()=>setPolicy('inspect'),'bare accent',busy),btn('切换权限',()=>expand('policy'),'bare',busy)),
                      pub&&div('row emptyPeople',...members.map(m=>h('div',{className:'tile',key:m.id},face(r,m,fail,view),btn('@'+m.name,()=>pickHandle(m.handle),'caption',false,{title:'@ '+m.name}))),div('tile',btn('＋',()=>view('add'),'tileAdd',false,{'aria-label':'添加成员'}),sub('添加'))))),
-                  ...list.slice(-limit).map(message),...streams.map(x=>h('article',{key:'live'+x.id,className:'msg'},by(x.id)&&face(r,by(x.id),fail,view),div('grow',row(title(name(x.id)),sub(x.activity?'正在调用 '+x.activity:'思考中…')),markdown(x.text,true)))))),
+                  ...list.slice(-limit).map(message),...streams.map(x=>h('article',{key:'live'+x.id,className:'msg'},by(x.id)&&face(r,by(x.id),fail,view),div('grow',row(title(name(x.id)),sub(x.activity?'正在调用 '+x.activity:'思考中…'),x.activity&&isDmId(by(x.id)?.sessionId)&&btn('查看原生工具',()=>openMemberTools(by(x.id).sessionId),'bare accent')),markdown(x.text,true)))))),
               div('dock',div('flow',fresh&&btn('↓ 最新消息',()=>{bottom.current=true;scroll.current.scrollTop=scroll.current.scrollHeight;more(false)},'bare accent'),
+                pub&&props.seat?.useSessionStatus&&h(MemberInteractions,{room:r,seat:props.seat}),
                 pub&&pending.length>0&&btn(`有 ${pending.length} 项邀请等待确认`,()=>open('run'),'bare accent'),
                 completed&&div('row rrRecap',
                   h('span',{role:'status'},'本轮交流已结束'),btn('查看详情',()=>open('run'),'bare'),grow(),
@@ -1970,6 +2145,29 @@ window.__ModuleLoader__.load({
               btn(r.archived?'解除归档':'归档群聊',async()=>{if(r.archived||await confirm('归档群聊？','保留群聊记录和资料，归档期间不能发言。'))act('settings',{patch:{archived:!r.archived}})},'bare',busy||live))),
               h('details',{className:'groupBlock'},h('summary',null,'危险操作'),!r.dissolving&&members.some(m=>/-side2?$/.test(m.sessionId))&&btn('重建为普通会话并删除旧群',()=>dissolve(true),'bare danger',busy||live||r.archived),btn(r.dissolving?'继续解散群聊':'解散群聊',()=>dissolve(),'bare danger',busy||live)));
         }
+        function KnowledgeList({room:r,act,confirm,busy,find}){
+          const [query,search]=state(''),[offset,page]=state(0),[result,show]=state(null),[old,include]=state(false);
+          effect(()=>{
+            const cancel=new AbortController();
+            const timer=setTimeout(()=>rpc({action:'knowledgeList',workspaceId:r.workspaceId,roomId:r.id,query,offset,includeOld:old},cancel.signal)
+              .then(value=>{if(!cancel.signal.aborted)show(value)}).catch(e=>{if(!cancel.signal.aborted)show({error:e.message})}),180);
+            return ()=>{clearTimeout(timer);cancel.abort()};
+          },[r.id,r.rev,query,offset,old]);
+          const labels={active:'有效',pending:'待核实',conflict:'有冲突',retired:'已停用',superseded:'已替代'};
+          return stack(title('自动整理'),sub('从公开记录提取，按成员可见范围分别计算。复核影响该来源整条消息，不会修改原文。'),
+            input(query,v=>{search(v);page(0)},'查找要求、决定、问题、验证…',{type:'search',maxLength:256}),
+            check('包含已替代和停用的记录',old,v=>{include(v);page(0)}),
+            result?.error&&sub(result.error),result?.items?.length===0&&sub('未找到相关记录'),
+            ...(result?.items||[]).map((x,i)=>h('div',{key:x.seq+':'+i,className:'slab'},
+              row(title(x.kind),sub(labels[x.status]||x.status),grow(),btn('#'+x.seq+' '+x.source.name,()=>find(x.seq),'bare accent')),
+              x.text,sub(({human_confirmed:'本人确认',human_stated:'本人提出',member_report:'成员自述',structured_record:'协作记录'})[x.confidence]||'未核实'),
+              x.supersededBy&&btn('替代记录 #'+x.supersededBy,()=>find(x.supersededBy),'bare accent'),
+              ...(x.conflictsWith||[]).map(n=>btn('冲突 #'+n,()=>find(n),'bare accent',false,{key:n})),
+              row(...[['confirmed','确认'],['pending','待核实'],['retired','停用']].map(([status,label])=>btn(label,async()=>{
+                if(await confirm(`${label}来源 #${x.seq} 的自动记录？`,x.text))await act('reviewKnowledge',{seq:x.seq,status});
+              },'bare',busy||r.archived,{key:status}))))),
+            row(offset>0&&btn('上一页',()=>page(Math.max(0,offset-15)),'bare'),result?.nextOffset!=null&&btn('下一页',()=>page(result.nextOffset),'bare')));
+        }
         function MemoryPanel({room:r,act,confirm,busy,memorySource,find}){
           const [source,setSource]=state(memorySource||''),[kind,setKind]=state('决定');
           const [text,setText]=state(r.messages[memorySource-1]?.text?.slice(0,500)||'');
@@ -1980,7 +2178,7 @@ window.__ModuleLoader__.load({
             select(kind,['决定','偏好','已否决','待核对'].map(x=>[x,x]),setKind,'记忆类型'),
             area(text,setText,'请核对或改写为简短结论，最多 500 字',{maxLength:500,rows:4}),
             btn('确认记住',async()=>{if(await act('remember',{source:Number(source),kind,text},'已加入群记忆')){setText('');setSource('')}},'solid',disabled||!source||!text.trim()),
-            ...items.filter(x=>!x.retired).map(entry),items.some(x=>x.retired)&&h('details',null,h('summary',null,'已停用'),...items.filter(x=>x.retired).map(entry)));
+            ...items.filter(x=>!x.retired).map(entry),items.some(x=>x.retired)&&h('details',null,h('summary',null,'已停用'),...items.filter(x=>x.retired).map(entry)),h(KnowledgeList,{room:r,act,confirm,busy,find}));
         }
         function GoalPanel({room:r,act,confirm,busy,live,goalDraft,clearGoalDraft,find,name,ctl}){
           const g=r.goal,revision=g?.revision||0,closed=['completed','ended'].includes(g?.status);
@@ -2205,6 +2403,10 @@ window.__ModuleLoader__.load({
               !limits&&div('hint','当前后台未报告新版预算范围。请在讨论结束后完整退出并重启 DSH。'),
               field('历史同步方式',select(mode,[['delta','智能增量 · 推荐'],['recent','最近消息'],['deep','深度回顾']],update('syncMode'),'历史同步方式')),
               r.lookupEnabled&&stack(
+                check('自动关联远期要求与相关历史',val('autoRecall')??true,update('autoRecall')),
+                check('附上长期记忆与待核实结论',val('autoKnowledge')??true,update('autoKnowledge')),
+                check('提供上次参与后的变化与待办简报',val('autoBriefing')??true,update('autoBriefing')),
+                sub('本地整理，不额外调用模型。共享历史预算；关闭自动附加不影响有权查阅的原文。'),
                 check('提供未同步消息索引',val('historyIndex')??true,update('historyIndex')),
                 check('讨论中提示其他成员的新回复',val('liveUpdates')??true,update('liveUpdates')),
                 check('头像私聊可查已授权的群记录和文件',val('privateLookup')??true,update('privateLookup')),
@@ -2247,11 +2449,22 @@ window.__ModuleLoader__.load({
             ...matches.slice(0,limit).map(m=>btn(stack(sub(`#${m.seq} · ${m.name} · ${time(m.at)}`),div('',m.text.slice(0,100))),()=>find(m.seq),'nav',false,{key:m.seq})),matches.length>limit&&btn('查看更多',()=>show(limit+50)));
         }
         function Files({room:r,files,attach,act,confirm,fail,busy,pub,find,live}){
+          const [base,choose]=state(null),[diff,compare]=state(null);
+          async function compareWith(f,offset=0){
+            load(true);try{
+              const result=await rpc({action:'compareFiles',roomId:r.id,workspaceId:r.workspaceId,beforeId:base.id,afterId:f.id,offset});
+              compare({result,f});
+            }catch(e){fail(e.message)}finally{load(false)}
+          }
           const [q,set]=state(''),[path,bind]=state(''),[image,preview]=state(null),[reading,load]=state(false);
           const disabled=busy||r.archived||reading;
-          async function upload(file){
+          async function upload(file,copy=false){
             if(!file)return;
             load(true);try{
+              if(copy){
+                if(await confirm('公开分享文档副本？',file.name+' · 加密保存，含隐藏工作表及现有公式缓存。'))await act('shareReference',{document:await readImageFile(file,'document')},'已分享文档');
+                return;
+              }
               if(isImageFile(file)){
                 if(await confirm('分享图片副本到群聊？',file.name+' · 图片将随群聊加密保存。'))await act('shareReference',{image:await readImageFile(file)},'已分享图片');
                 return;
@@ -2267,10 +2480,17 @@ window.__ModuleLoader__.load({
             const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));link.download=item.name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);
           }
           return stack(input(q,set,'查找文件名',{type:'search'}),pub&&div('slab',title('分享至群聊'),sub(referenceNotice),h('input',{type:'file','aria-label':'选择工作区文件',disabled,onChange:e=>{const f=e.target.files?.[0];e.target.value='';upload(f)}}),
-            input(path,bind,'工作区相对路径，如 results/报告.pdf'),btn('分享文件位置',async()=>{if(await confirm('公开分享文件位置？',path+'\n'+referenceNotice)&&await act('shareReference',{path},'已分享文件位置'))bind('')},'',disabled||!path.trim())),
+            input(path,bind,'工作区相对路径，如 results/报告.pdf'),btn('分享文件位置',async()=>{if(await confirm('公开分享文件位置？',path+'\n'+referenceNotice)&&await act('shareReference',{path},'已分享文件位置'))bind('')},'',disabled||!path.trim()),
+            field('加密文档副本 · PDF / XLSX / CSV / TXT / MD，最多 8 MiB',h('input',{type:'file',accept:'.pdf,.xlsx,.csv,.txt,.md',disabled,onChange:e=>{const f=e.target.files?.[0];e.target.value='';upload(f,true)}}))),
+            base&&row(sub('对比基准：#'+base.seq+' '+base.name),btn('取消对比',()=>{choose(null);compare(null)},'bare')),
+            diff&&div('slab',title('对比 #'+diff.f.seq+' · '+(diff.result.equal?'内容相同':'内容不同')),sub(`${diff.result.before.bytes} → ${diff.result.after.bytes} 字节`),
+              diff.result.kind==='text'?h('pre',{style:{whiteSpace:'pre-wrap',maxHeight:300,overflow:'auto'}},(diff.result.approximate?'近似差异\n':'')+diff.result.lines.map(x=>({add:'+ ',del:'− ',context:'  '})[x.type]+x.text+(x.clipped?'…':'')).join('\n')):sub('二进制文件仅比较字节，不代表内容含义相同。'),
+              diff.result.nextOffset!=null&&btn('继续查看',()=>compareWith(diff.f,diff.result.nextOffset),'bare',disabled)),
             ...r.files.filter(f=>f.name.toLowerCase().includes(q.toLowerCase())).reverse().map(f=>h('div',{className:'slab',key:f.id,onContextMenu:f.kind==='reference'?fileMenu(r.anchorId,()=>referencePath(r,f)):undefined},
               f.kind==='reference'?h(ReferenceCard,{room:r,file:f,panel:true}):h('strong',null,f.name),
-              f.kind!=='reference'&&sub(`${f.kind==='image'?'图片副本':'旧附件'} · ${f.bytes.toLocaleString()} 字节`),
+              f.kind!=='reference'&&sub(`${f.kind==='image'?'图片副本':f.kind==='snapshot'?'文件快照':'旧附件'} · ${f.bytes.toLocaleString()} 字节`),
+              pub&&row(f.kind==='reference'&&btn('保存当前版本',async()=>{if(await confirm('将当前文件保存为新的群文件？',f.path+' · 副本公开给当前群，原位置仍指向最新内容。'))await act('snapshotFile',{id:f.id})},'bare',disabled),
+                !base?btn('选为对比基准',()=>choose(f),'bare',disabled):base.id!==f.id&&btn('与基准比较',()=>compareWith(f),'bare accent',disabled)),
               image?.id===f.id&&h('img',{src:image.src,alt:f.name}),row(pub&&btn(files.includes(f.id)?'移出草稿':'引用',()=>attach(toggle(files,f.id)),'',disabled),
                 f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
                 f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));

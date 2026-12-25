@@ -77,6 +77,66 @@ export function decodeImage({name,base64}) {
   const stem=component(name||'截图').replace(/\.(png|jpe?g|gif|webp)$/i,'')||'截图'
   return {data,mediaType:'image/'+type,name:component(stem.slice(0,190)+'.'+(type==='jpeg'?'jpg':type))}
 }
+const docTypes={
+  pdf:'application/pdf',
+  xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv:'text/csv',
+  txt:'text/plain',
+  md:'text/markdown',
+}
+function isXlsxZip(data) {
+  if (data.length < 22 || data.readUInt32LE(0) !== 0x04034b50) return false
+  const min = Math.max(0, data.length - 65557)
+  let eocd = -1
+  for (let i = data.length - 22; i >= min; i--) {
+    if (data.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+  }
+  if (eocd < 0) return false
+  const cdCount = data.readUInt16LE(eocd + 10)
+  const cdSize = data.readUInt32LE(eocd + 12)
+  const cdOffset = data.readUInt32LE(eocd + 16)
+  if (cdCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize > eocd) return false
+  let pos = cdOffset, hasTypes = false, hasXl = false, count = 0
+  while (pos + 46 <= cdOffset + cdSize && count < cdCount) {
+    if (data.readUInt32LE(pos) !== 0x02014b50) return false
+    const nameLen = data.readUInt16LE(pos + 28)
+    const extraLen = data.readUInt16LE(pos + 30)
+    const commentLen = data.readUInt16LE(pos + 32)
+    if (pos + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) return false
+    const entry = data.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+    if (entry === '[Content_Types].xml') hasTypes = true
+    else if (entry.startsWith('xl/')) hasXl = true
+    pos += 46 + nameLen + extraLen + commentLen
+    count++
+  }
+  return hasTypes && hasXl
+}
+export function decodeDocument(item) {
+  check(item && typeof item === 'object' && !Array.isArray(item), '无效的文档参数')
+  const { name, base64 } = item
+  const safeName = component(name)
+  const match = /\.([a-z0-9]+)$/i.exec(safeName)
+  const ext = match?.[1]?.toLowerCase()
+  check(ext && Object.hasOwn(docTypes, ext), '仅支持 PDF、XLSX、CSV、TXT 或 MD 文件')
+  const stem = safeName.slice(0, -(ext.length + 1))
+  check(stem.length > 0, '无效的文件名或路径')
+  component(stem)
+  const maxBytes = 8 * MiB
+  check(typeof base64 === 'string' && base64.length <= Math.ceil(maxBytes / 3) * 4, '文档过大或数据无效')
+  const data = Buffer.from(base64, 'base64')
+  check(data.toString('base64') === base64 && data.length <= maxBytes, '文档过大或 Base64 数据无效')
+  if (ext === 'pdf') {
+    check(data.length >= 5 && data.subarray(0, 5).toString('latin1') === '%PDF-', '请发送有效的 PDF 文档')
+  } else if (ext === 'xlsx') {
+    check(isXlsxZip(data), '请发送有效的 XLSX 工作簿')
+  } else {
+    let text
+    try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data) }
+    catch { throw new Error('文本文件必须使用有效的 UTF-8 编码') }
+    check(!text.includes('\0'), '文本文件不能包含空字节')
+  }
+  return { data, mediaType: docTypes[ext], name: component(stem + '.' + ext) }
+}
 function create(file, bytes, mode = 0o600) {
   fs.writeFileSync(file, bytes, { flag: 'wx', mode, flush: true })
 }
@@ -183,6 +243,29 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     const file={id:randomUUID(),kind:'image',name,bytes:bytes.length,sha256:hash(bytes)}
     staged.set(file,bytes)
     return file
+  }
+  function stageDocument(item) {
+    const {data:bytes,name,mediaType}=decodeDocument(item)
+    const sha256=hash(bytes)
+    const file={id:randomUUID(),kind:'snapshot',name,mediaType,bytes:bytes.length,sha256}
+    staged.set(file,{id:file.id,kind:'snapshot',bytes,sha256})
+    return file
+  }
+  function snapshotFile(wid, rid, file) {
+    check(file && typeof file === 'object' && !Array.isArray(file) && file.kind === 'reference', '仅支持为工作区引用保存版本快照')
+    check(typeof file.id === 'string' && file.id.length > 0 && file.id.length <= 200 && typeof file.path === 'string' && file.path.length > 0, '无效的引用文件')
+    component(file.id)
+    return use(wid, b => {
+      current(b, rid)
+      const target = original(b.root, file.path)
+      const bytes = read(target, 32 * MiB)
+      const name = component(path.basename(target))
+      const sourcePath = path.relative(b.root, target).split(path.sep).join('/')
+      const sha256 = hash(bytes)
+      const snapshot = { id: randomUUID(), name, kind: 'snapshot', bytes: bytes.length, sha256, sourceId: file.id, sourcePath, capturedAt: Date.now() }
+      staged.set(snapshot, { wid, rid, id: snapshot.id, kind: 'snapshot', bytes, sha256 })
+      return snapshot
+    })
   }
   let db, closed = false
   check(path.isAbsolute(privateRoot), '缺少可信 DSH 数据目录')
@@ -355,8 +438,21 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       check((room.rev ?? 0) === (h?.rev ?? 0), '群聊版本冲突，请刷新后再试')
       const dir = roomDir(b, rid, !h)
       for(const f of room.files||[]) if(staged.has(f)) {
+        const entry=staged.get(f)
+        const bytes=Buffer.isBuffer(entry)?entry:(
+          check(
+            (!entry.wid||entry.wid===wid)&&
+            (!entry.rid||entry.rid===rid)&&
+            entry.id===f.id&&
+            entry.kind===f.kind&&
+            entry.sha256===f.sha256&&
+            entry.bytes.length===f.bytes,
+            '待保存的文件与当前群聊或元数据不匹配'
+          ),
+          entry.bytes
+        )
         const target=path.join(directory(dir,'assets',true),component(f.id))
-        create(target,seal(b.secret,`asset:${rid}:${f.id}`,staged.get(f)))
+        create(target,seal(b.secret,`asset:${rid}:${f.id}`,bytes))
         written.push(target)
       }
       if (h) previous = path.join(dir, h.token + '.room')
@@ -593,5 +689,5 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return resolved
   }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd: workspace, stageImage, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
+  return { list, enable, load, save, cwd: workspace, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }

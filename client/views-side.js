@@ -43,6 +43,29 @@
               btn(r.archived?'解除归档':'归档群聊',async()=>{if(r.archived||await confirm('归档群聊？','保留群聊记录和资料，归档期间不能发言。'))act('settings',{patch:{archived:!r.archived}})},'bare',busy||live))),
               h('details',{className:'groupBlock'},h('summary',null,'危险操作'),!r.dissolving&&members.some(m=>/-side2?$/.test(m.sessionId))&&btn('重建为普通会话并删除旧群',()=>dissolve(true),'bare danger',busy||live||r.archived),btn(r.dissolving?'继续解散群聊':'解散群聊',()=>dissolve(),'bare danger',busy||live)));
         }
+        function KnowledgeList({room:r,act,confirm,busy,find}){
+          const [query,search]=state(''),[offset,page]=state(0),[result,show]=state(null),[old,include]=state(false);
+          effect(()=>{
+            const cancel=new AbortController();
+            const timer=setTimeout(()=>rpc({action:'knowledgeList',workspaceId:r.workspaceId,roomId:r.id,query,offset,includeOld:old},cancel.signal)
+              .then(value=>{if(!cancel.signal.aborted)show(value)}).catch(e=>{if(!cancel.signal.aborted)show({error:e.message})}),180);
+            return ()=>{clearTimeout(timer);cancel.abort()};
+          },[r.id,r.rev,query,offset,old]);
+          const labels={active:'有效',pending:'待核实',conflict:'有冲突',retired:'已停用',superseded:'已替代'};
+          return stack(title('自动整理'),sub('从公开记录提取，按成员可见范围分别计算。复核影响该来源整条消息，不会修改原文。'),
+            input(query,v=>{search(v);page(0)},'查找要求、决定、问题、验证…',{type:'search',maxLength:256}),
+            check('包含已替代和停用的记录',old,v=>{include(v);page(0)}),
+            result?.error&&sub(result.error),result?.items?.length===0&&sub('未找到相关记录'),
+            ...(result?.items||[]).map((x,i)=>h('div',{key:x.seq+':'+i,className:'slab'},
+              row(title(x.kind),sub(labels[x.status]||x.status),grow(),btn('#'+x.seq+' '+x.source.name,()=>find(x.seq),'bare accent')),
+              x.text,sub(({human_confirmed:'本人确认',human_stated:'本人提出',member_report:'成员自述',structured_record:'协作记录'})[x.confidence]||'未核实'),
+              x.supersededBy&&btn('替代记录 #'+x.supersededBy,()=>find(x.supersededBy),'bare accent'),
+              ...(x.conflictsWith||[]).map(n=>btn('冲突 #'+n,()=>find(n),'bare accent',false,{key:n})),
+              row(...[['confirmed','确认'],['pending','待核实'],['retired','停用']].map(([status,label])=>btn(label,async()=>{
+                if(await confirm(`${label}来源 #${x.seq} 的自动记录？`,x.text))await act('reviewKnowledge',{seq:x.seq,status});
+              },'bare',busy||r.archived,{key:status}))))),
+            row(offset>0&&btn('上一页',()=>page(Math.max(0,offset-15)),'bare'),result?.nextOffset!=null&&btn('下一页',()=>page(result.nextOffset),'bare')));
+        }
         function MemoryPanel({room:r,act,confirm,busy,memorySource,find}){
           const [source,setSource]=state(memorySource||''),[kind,setKind]=state('决定');
           const [text,setText]=state(r.messages[memorySource-1]?.text?.slice(0,500)||'');
@@ -53,7 +76,7 @@
             select(kind,['决定','偏好','已否决','待核对'].map(x=>[x,x]),setKind,'记忆类型'),
             area(text,setText,'请核对或改写为简短结论，最多 500 字',{maxLength:500,rows:4}),
             btn('确认记住',async()=>{if(await act('remember',{source:Number(source),kind,text},'已加入群记忆')){setText('');setSource('')}},'solid',disabled||!source||!text.trim()),
-            ...items.filter(x=>!x.retired).map(entry),items.some(x=>x.retired)&&h('details',null,h('summary',null,'已停用'),...items.filter(x=>x.retired).map(entry)));
+            ...items.filter(x=>!x.retired).map(entry),items.some(x=>x.retired)&&h('details',null,h('summary',null,'已停用'),...items.filter(x=>x.retired).map(entry)),h(KnowledgeList,{room:r,act,confirm,busy,find}));
         }
         function GoalPanel({room:r,act,confirm,busy,live,goalDraft,clearGoalDraft,find,name,ctl}){
           const g=r.goal,revision=g?.revision||0,closed=['completed','ended'].includes(g?.status);
@@ -278,6 +301,10 @@
               !limits&&div('hint','当前后台未报告新版预算范围。请在讨论结束后完整退出并重启 DSH。'),
               field('历史同步方式',select(mode,[['delta','智能增量 · 推荐'],['recent','最近消息'],['deep','深度回顾']],update('syncMode'),'历史同步方式')),
               r.lookupEnabled&&stack(
+                check('自动关联远期要求与相关历史',val('autoRecall')??true,update('autoRecall')),
+                check('附上长期记忆与待核实结论',val('autoKnowledge')??true,update('autoKnowledge')),
+                check('提供上次参与后的变化与待办简报',val('autoBriefing')??true,update('autoBriefing')),
+                sub('本地整理，不额外调用模型。共享历史预算；关闭自动附加不影响有权查阅的原文。'),
                 check('提供未同步消息索引',val('historyIndex')??true,update('historyIndex')),
                 check('讨论中提示其他成员的新回复',val('liveUpdates')??true,update('liveUpdates')),
                 check('头像私聊可查已授权的群记录和文件',val('privateLookup')??true,update('privateLookup')),
@@ -320,11 +347,22 @@
             ...matches.slice(0,limit).map(m=>btn(stack(sub(`#${m.seq} · ${m.name} · ${time(m.at)}`),div('',m.text.slice(0,100))),()=>find(m.seq),'nav',false,{key:m.seq})),matches.length>limit&&btn('查看更多',()=>show(limit+50)));
         }
         function Files({room:r,files,attach,act,confirm,fail,busy,pub,find,live}){
+          const [base,choose]=state(null),[diff,compare]=state(null);
+          async function compareWith(f,offset=0){
+            load(true);try{
+              const result=await rpc({action:'compareFiles',roomId:r.id,workspaceId:r.workspaceId,beforeId:base.id,afterId:f.id,offset});
+              compare({result,f});
+            }catch(e){fail(e.message)}finally{load(false)}
+          }
           const [q,set]=state(''),[path,bind]=state(''),[image,preview]=state(null),[reading,load]=state(false);
           const disabled=busy||r.archived||reading;
-          async function upload(file){
+          async function upload(file,copy=false){
             if(!file)return;
             load(true);try{
+              if(copy){
+                if(await confirm('公开分享文档副本？',file.name+' · 加密保存，含隐藏工作表及现有公式缓存。'))await act('shareReference',{document:await readImageFile(file,'document')},'已分享文档');
+                return;
+              }
               if(isImageFile(file)){
                 if(await confirm('分享图片副本到群聊？',file.name+' · 图片将随群聊加密保存。'))await act('shareReference',{image:await readImageFile(file)},'已分享图片');
                 return;
@@ -340,10 +378,17 @@
             const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([data],{type:'application/octet-stream'}));link.download=item.name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);
           }
           return stack(input(q,set,'查找文件名',{type:'search'}),pub&&div('slab',title('分享至群聊'),sub(referenceNotice),h('input',{type:'file','aria-label':'选择工作区文件',disabled,onChange:e=>{const f=e.target.files?.[0];e.target.value='';upload(f)}}),
-            input(path,bind,'工作区相对路径，如 results/报告.pdf'),btn('分享文件位置',async()=>{if(await confirm('公开分享文件位置？',path+'\n'+referenceNotice)&&await act('shareReference',{path},'已分享文件位置'))bind('')},'',disabled||!path.trim())),
+            input(path,bind,'工作区相对路径，如 results/报告.pdf'),btn('分享文件位置',async()=>{if(await confirm('公开分享文件位置？',path+'\n'+referenceNotice)&&await act('shareReference',{path},'已分享文件位置'))bind('')},'',disabled||!path.trim()),
+            field('加密文档副本 · PDF / XLSX / CSV / TXT / MD，最多 8 MiB',h('input',{type:'file',accept:'.pdf,.xlsx,.csv,.txt,.md',disabled,onChange:e=>{const f=e.target.files?.[0];e.target.value='';upload(f,true)}}))),
+            base&&row(sub('对比基准：#'+base.seq+' '+base.name),btn('取消对比',()=>{choose(null);compare(null)},'bare')),
+            diff&&div('slab',title('对比 #'+diff.f.seq+' · '+(diff.result.equal?'内容相同':'内容不同')),sub(`${diff.result.before.bytes} → ${diff.result.after.bytes} 字节`),
+              diff.result.kind==='text'?h('pre',{style:{whiteSpace:'pre-wrap',maxHeight:300,overflow:'auto'}},(diff.result.approximate?'近似差异\n':'')+diff.result.lines.map(x=>({add:'+ ',del:'− ',context:'  '})[x.type]+x.text+(x.clipped?'…':'')).join('\n')):sub('二进制文件仅比较字节，不代表内容含义相同。'),
+              diff.result.nextOffset!=null&&btn('继续查看',()=>compareWith(diff.f,diff.result.nextOffset),'bare',disabled)),
             ...r.files.filter(f=>f.name.toLowerCase().includes(q.toLowerCase())).reverse().map(f=>h('div',{className:'slab',key:f.id,onContextMenu:f.kind==='reference'?fileMenu(r.anchorId,()=>referencePath(r,f)):undefined},
               f.kind==='reference'?h(ReferenceCard,{room:r,file:f,panel:true}):h('strong',null,f.name),
-              f.kind!=='reference'&&sub(`${f.kind==='image'?'图片副本':'旧附件'} · ${f.bytes.toLocaleString()} 字节`),
+              f.kind!=='reference'&&sub(`${f.kind==='image'?'图片副本':f.kind==='snapshot'?'文件快照':'旧附件'} · ${f.bytes.toLocaleString()} 字节`),
+              pub&&row(f.kind==='reference'&&btn('保存当前版本',async()=>{if(await confirm('将当前文件保存为新的群文件？',f.path+' · 副本公开给当前群，原位置仍指向最新内容。'))await act('snapshotFile',{id:f.id})},'bare',disabled),
+                !base?btn('选为对比基准',()=>choose(f),'bare',disabled):base.id!==f.id&&btn('与基准比较',()=>compareWith(f),'bare accent',disabled)),
               image?.id===f.id&&h('img',{src:image.src,alt:f.name}),row(pub&&btn(files.includes(f.id)?'移出草稿':'引用',()=>attach(toggle(files,f.id)),'',disabled),
                 f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
                 f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));
