@@ -41,6 +41,11 @@ const actions = {
   watch:'{kind:discussion|member|reply|batch|revision|file|outcome|review|user,target?:成员代号,seq?:消息编号,fileId?,repeat?:boolean,label?} 登记事件关注，不轮询',
   watch_list:'{} 查询自己的关注',unwatch:'{id} 取消自己的关注',
   wait: '{target:成员代号,label,repeat?:boolean} 等待指定结果，无需轮询',cancel_wait:'{id} 取消自己的等待',
+  watch_job:'{label,condition:{type:file_exists|file_count|log_match,...},failureCondition?,wakeTarget?:成员代号,checkIntervalSeconds?,timeoutMinutes?,cooldownSeconds?,maxTriggers?,workId?} 登记宿主级零Token后台任务监听（文件生成/文件数量达标/日志匹配），启动后台进程后立刻登记并结束当前发言，不要sleep轮询',
+  wake_after:'{label,minutes,wakeTarget?:成员代号,maxTriggers?,timeoutMinutes?,workId?} 登记宿主级定时唤醒巡检，到期自动唤醒检查进度，无需sleep等待',
+  job_watch_list:'{} 查看本群所有后台任务监听及进度',
+  job_watch_check:'{id?} 立即手动检测指定或全部活跃后台监听',
+  job_watch_cancel:'{id} 取消指定的后台任务监听',
   reply:'{seq,text?} 针对指定公开消息回应',claim:'{scope} 认领具体操作范围，不会扩大权限',request_human:'{text} 请求人类决定',
   outcome: '{id?,label?,text} 按 handoffs 的 id 提交委派结果，或按 label 提交具名成果',
   review: '{id,verdict,text,target?} 对 handoffs 中的结果复查：pass 成员认可、rework 返回修改（可另指 target）、blocked 暂停请人决定；text 写依据或具体意见',
@@ -49,11 +54,12 @@ const actions = {
   move: '{path,destination,expectedSha256} 用户明确要求时移动或重命名已读文件，不覆盖目标',
   delete: '{path,expectedSha256} 仅在用户明确要求时删除已读文件',
 }
+const readonlyNativeTools=new Set(['read','glob','grep','read_image','search_context','web_search','web_fetch','job_list','job_output','list_agents','list_mcp_resources','read_mcp_resource','get_goal'])
 const isObject = value => value != null && typeof value === 'object' && !Array.isArray(value)
 const hasPending = agent => agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0
 // The standard DSH preset appends these trusted context blocks after pre-step.
 // They can never commit a delivery or authorize a room tool by themselves.
-const contextKinds=new Set(['agent-instructions','runtime-context','ptc-mode','skill-catalog','time-context','tool-registry'])
+const contextKinds=new Set(['agent-instructions','runtime-context','ptc-mode','skill-catalog','time-context','tool-registry','agent-preset','working-directory-context','compaction','session-checkpoint'])
 // Only known host-generated context, never arbitrary notices or queued input.
 const contextForms=new Map([
   ['model-selection','notice'],['repeat-tool-reminder','notice'],['plan-mode','notice'],
@@ -415,7 +421,8 @@ function relayTool(mode, authorize, onTool, channel='public', options={}, imageC
     },
     output: relayOutput,
     async execute(input, exec) {
-      if (!authorize(exec)) throw new Error('群工具授权已失效')
+      const deny = authorize(exec)
+      if (deny) throw new Error(typeof deny === 'string' ? deny : '群工具授权已失效')
       if (!isObject(input) || !names.includes(input.action) || !isObject(input.args)) throw new Error('请提供有效的 action 与 args 对象')
       exec.signal.throwIfAborted()
       const result = await onTool(input.action, input.args, exec.signal, exec)
@@ -451,19 +458,35 @@ async function checkHistory(session, ownerId, requestId) {
 function scopeDelivery(ctx, agent, options, state, route, valid) {
   const { mode, channel='public', onTool, onDelta, signal } = options
   const scoped = agent.ctx
-  const permitted = exec => {
-    if (!(state.started && state.committed && !state.reason && !state.invalid && !signal.aborted &&
-      exec.agent === agent && exec.name === 'relay' && !exec.parent && valid())) return false
-    if (!(exec.definition === tool || exec.definition?.origin === tool)) return false
-    if (exec.toolStep) {
-      return exec.toolStep.agent === agent &&
-        (exec.toolStep.declares?.(tool) || exec.toolStep.declares?.(exec.definition)) &&
-        state.calls.has(exec.callId)
+  const programs = new Map()
+  const relayDenyReason = exec => {
+    if (!state.started || state.reason || signal.aborted) return '群工具授权已失效（当前成员发言轮次已结束或已取消）[RELAY_DELIVERY_ENDED]'
+    if (!state.committed) return '群工具授权已失效（当前轮次投递尚未提交）[RELAY_INPUT_NOT_COMMITTED]'
+    if (state.invalid) return '群工具授权已失效（当前会话收到外部输入或状态冲突）[RELAY_EXTERNAL_INPUT_CONFLICT]'
+    if (!valid()) return '群工具授权已失效（成员会话绑定或工作区已变化）[RELAY_SESSION_REBOUND]'
+    if (exec.agent !== agent || exec.name !== 'relay') return '群工具授权已失效（调用主体与当前成员会话不匹配）[RELAY_AGENT_MISMATCH]'
+    if (!(exec.definition === tool || exec.definition?.origin === tool)) return '群工具授权已失效（工具定义与当前轮次不匹配）[RELAY_TOOL_DEFINITION_MISMATCH]'
+    if (exec.parent) {
+      const parent = typeof exec.parent === 'object' && exec.parent?.token ? programs.get(exec.parent.token) : null
+      if (!parent || parent.root !== exec.rootCallId || parent.step !== exec.toolStep) {
+        return '群工具授权已失效（不允许在非受信子调用中执行群工具）[RELAY_PARENT_NOT_ALLOWED]'
+      }
     }
-    return true
+    if (exec.toolStep) {
+      if (exec.toolStep.agent !== agent) return '群工具授权已失效（工具步骤所属成员与当前会话不匹配）[RELAY_TOOL_STEP_MISMATCH]'
+      if (!exec.parent) {
+        if (!(exec.toolStep.declares?.(tool) || exec.toolStep.declares?.(exec.definition))) {
+          return '群工具授权已失效（当前工具步骤未声明群工具）[RELAY_TOOL_DEFINITION_MISMATCH]'
+        }
+        if (!state.calls.has(exec.callId)) {
+          return '群工具授权已失效（未在当前步骤观测到该群工具调用）[RELAY_CALL_NOT_OBSERVED]'
+        }
+      }
+    }
+    return null
   }
   const files=memberFiles(ctx,options,agent.session)
-  const tool = relayTool(mode, permitted, (action, args, signal, exec) => {
+  const tool = relayTool(mode, relayDenyReason, (action, args, signal, exec) => {
     if (action === 'write') {
       const policy = ctx.sandboxPolicy?.resolve({ session: exec.agent.session })
       if (!policy || !['workspace-write', 'danger-full-access'].includes(policy.mode) ||
@@ -475,6 +498,14 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   },channel,options,{ctx,fallbackRoute:route})
   const keep=dispose=>state.cleanup.push(dispose)
   const on=(name,fn)=>keep(scoped.on(name,fn))
+  keep(() => programs.clear())
+  // Allow trusted run_code / PTC SDK child calls of relay during this live turn.
+  on('tools/execute', async (exec, next) => {
+    if (exec.agent !== agent || exec.parent || exec.name !== 'run_code' ||
+        typeof exec.token !== 'symbol' || !exec.toolStep?.declares?.(exec.definition)) return next()
+    programs.set(exec.token, { root: exec.rootCallId, step: exec.toolStep })
+    try { return await next() } finally { programs.delete(exec.token) }
+  })
   // A persistent native preset can already own the root. Never replace it.
   // Keep the preset's registry intact on ordinary turns. Relay's call-id
   // checks apply only to relay, never to DSH's own tools or nested calls.
@@ -494,7 +525,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   })
   keep(scoped.tools.guard(exec => {
     if(sessionGoals.includes(exec.name))return '这是群聊投递，不是本人直接操作。查看群目标用 relay goal，创建或更新用 relay goal_set；无权时用 relay request_human。'
-    if(exec.name==='relay')return permitted(exec)?undefined:'群工具授权已失效'
+    if(exec.name==='relay')return relayDenyReason(exec) || undefined
     if(canAsk && exec.name===ask && exec.agent===agent && state.committed && !state.invalid && !state.reason && valid() && !signal.aborted && options.canAsk?.()!==false)return
     if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed()){
       if(exec.agent===agent&&exec.name&&exec.name!=='relay_room_private'&&channel==='public'&&mode&&mode!=='project'&&state.committed&&!state.reason&&!state.invalid&&valid()&&!nativeAllowed()){
@@ -514,13 +545,14 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   }
   const ours = msg => msg.source?.kind === PRESET && msg.source.ownerId === state.ownerId &&
     msg.source.requestId === options.requestId && state.sent.has(msg.id)
+  const isRoster = msg => msg.source?.kind === 'relay-room-roster' && state.rosterIds.has(msg.id)
   on('agent/inbox/inserted', ({ message }) => {
-    if (!ours(message)&&!contextKinds.has(message.source?.kind)) state.invalid = true
+    if (!ours(message) && !contextOnly(message) && !isRoster(message)) state.invalid = true
   })
   let lastRoster=options.roster,lastSupplement=0
   on('agent/pre-step', async (event, next) => {
     const { messages, turn, modelSelection } = event
-    if (!state.started || state.invalid || !valid() || !messages.every(m=>ours(m)||contextOnly(m)) ||
+    if (!state.started || state.invalid || !valid() || !messages.every(m=>ours(m)||contextOnly(m)||isRoster(m)) ||
         (state.turn == null ? !messages.some(m => m.id === state.id) : state.turn !== turn) ||
         modelSelection.provider !== route.provider || modelSelection.model !== route.model ||
         modelSelection.reasoningEffort !== route.reasoningEffort) {
@@ -532,7 +564,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     checkTools()
     const decision = await next()
     if (decision.kind === 'enter' && (state.invalid || !valid() ||
-        !decision.messages.every(m => ours(m) || contextOnly(m)) ||
+        !decision.messages.every(m => ours(m) || contextOnly(m) || isRoster(m)) ||
         !messages.every(m => decision.messages.some(x => x.id === m.id)))) {
       state.invalid = true
       return { kind: 'reject' }
@@ -543,7 +575,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       if(roster!==lastRoster||notes.length){
         const updated=withRoster(decision,[roster!==lastRoster?roster:'',...notes.map(n=>n.text)].filter(Boolean).join('\n'))
         if(notes.length)lastSupplement=notes.at(-1).seq
-        state.rosterId=updated.messages.at(-1).id
+        state.rosterIds.add(updated.messages.at(-1).id)
         lastRoster=roster
         return updated
       }
@@ -553,7 +585,7 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   on('session/event', (session, { type, data, seq }) => {
     if (session !== agent.session || !state.started || state.invalid) return
     if (type === 'user/message') {
-      if (contextOnly(data)||data.source?.kind==='relay-room-roster'&&data.id===state.rosterId) return
+      if (contextOnly(data) || isRoster(data)) return
       if (!ours(data)) state.invalid = true
       else if (data.id === state.id) {state.committed = true;state.inputSeq=seq}
       return
@@ -588,6 +620,8 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
       state.calls.add(data.callId)
     }
     if(type==='tool/call'&&data.name!=='relay'){
+      state.nativeToolCalls++
+      if(!readonlyNativeTools.has(data.name))state.mutatedTools.add(data.name)
       const files=[]
       try{
         if(['edit','write','apply_patch'].includes(data.name)){
@@ -1185,7 +1219,7 @@ export function createNative(ctx) {
       throw new Error('不允许接管其他会话，或群成员的原生会话已失效')
     }
     const catalog = await ctx.modelController.catalog()
-    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), calls: new Set(), nativeCalls:new Map(),evidence:new Map(),presented:new Map(),steps: 0, usage: null, cleanup:[] }
+    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), rosterIds: new Set(), calls: new Set(), nativeCalls:new Map(), mutatedTools: new Set(), nativeToolCalls: 0, evidence:new Map(),presented:new Map(),steps: 0, usage: null, cleanup:[] }
     function input(id, content) {
       state.sent.add(id)
       return { id, role: 'user', content, source: { kind: PRESET, requestId, ownerId, form: 'relay', ...(id===state.id&&options.display?{display:options.display}:{}) } }
@@ -1248,11 +1282,12 @@ export function createNative(ctx) {
       const output=Number.isSafeInteger(state.inputSeq)&&(state.presented.size||state.changeSeq!=null)?{
         inputSeq:state.inputSeq,inputId:state.id,changeSeq:state.changeSeq,files:[...state.presented.values()]
       }:undefined
+      const hasSideEffects=state.mutatedTools.size>0||state.presented.size>0||state.changeSeq!=null
       const retryInfo=state.lastRetry?`已自动重试 ${state.lastRetry.retry}/${state.lastRetry.maxRetries} 次`:''
       const partial=state.invalid?'':publicText(state.partial||'',true).trim().slice(-240)
       const failWith=(code,message)=>{
         const err=new Error(message)
-        err.detail=classifyFailure(code,message,{provider,model,effort:effort||'',steps:state.steps,lastActivity:state.lastActivity||'',partial,retryInfo,evidence,output})
+        err.detail=classifyFailure(code,message,{provider,model,effort:effort||'',steps:state.steps,lastActivity:state.lastActivity||'',partial,retryInfo,evidence,output,hasSideEffects,nativeToolCalls:state.nativeToolCalls})
         return err
       }
       // The owned handle closes and flushes only this Session in finally.
@@ -1263,13 +1298,18 @@ export function createNative(ctx) {
         throw failWith(code,errInfo?.message || `原生会话未完成：${state.reason?.kind ?? '未知'}`)
       }
       const message = state.final
-      if (!state.committed || !message || message.source.provider !== provider || message.source.model !== model ||
-          message.content.some(b => b.type === 'tool-call') || !textOf(message).trim()) throw failWith('EMPTY_RESPONSE','没有可发布的原生最终回答')
-      const raw=textOf(message),isPublic=(options.channel??'public')==='public'
-      const silent=isPublic&&/^\[(?:SILENT|PASS)\]$/.test(raw.trim())
-      const text=isPublic?publicText(raw):raw
-      if(!silent&&!text.trim())throw failWith('EMPTY_RESPONSE','没有可发布的原生最终回答')
-      return { text:silent?'':text,...(silent?{silent:true}:{}), turn: state.turn, usage: state.usage, provider, model, effort,agentPreset:preset,evidence,output }
+      const isPublic=(options.channel??'public')==='public'
+      const validFinal = Boolean(state.committed && message && message.source.provider === provider && message.source.model === model && !message.content.some(b => b.type === 'tool-call'))
+      const raw = validFinal ? textOf(message) : ''
+      const silent = isPublic && validFinal && /^\[(?:SILENT|PASS)\]$/.test(raw.trim())
+      const text = isPublic ? publicText(raw) : raw
+      if (!validFinal || (!silent && !text.trim())) {
+        if (isPublic && state.committed && !message?.content?.some(b => b.type === 'tool-call') && options.allowEmpty?.({ nativeToolCalls: state.nativeToolCalls, hasSideEffects })) {
+          return { text: '', emptyProse: true, turn: state.turn, usage: state.usage, provider, model, effort, agentPreset: preset, evidence, output, nativeToolCalls: state.nativeToolCalls, hasSideEffects }
+        }
+        throw failWith('EMPTY_RESPONSE','没有可发布的原生最终回答')
+      }
+      return { text:silent?'':text,...(silent?{silent:true}:{}), turn: state.turn, usage: state.usage, provider, model, effort,agentPreset:preset,evidence,output,nativeToolCalls:state.nativeToolCalls,hasSideEffects }
     } catch (err) {
       if (err && !err.detail && !signal.aborted) {
         const retryInfo=state.lastRetry?`已自动重试 ${state.lastRetry.retry}/${state.lastRetry.maxRetries} 次`:''
@@ -1278,6 +1318,8 @@ export function createNative(ctx) {
           provider: activeProvider, model: activeModel, effort: activeEffort,
           steps: state.steps, lastActivity: state.lastActivity || '', partial, retryInfo,
           evidence: Array.from(state.evidence, ([key, count]) => `${key} × ${count}`),
+          hasSideEffects: state.mutatedTools.size > 0 || state.presented.size > 0 || state.changeSeq != null,
+          nativeToolCalls: state.nativeToolCalls,
         })
       }
       throw err

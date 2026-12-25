@@ -1257,28 +1257,30 @@ test('room templates support listing defaults, creating, editing, deleting and r
   const api=createEngine(store,{models:async()=>[],dispose(){}},async r=>'relay-room-nav-'+r.id)
   t.after(async()=>{await api.dispose();store.dispose();fs.rmSync(dir,{recursive:true,force:true})})
   const defaults=await api.rpc({action:'templates'})
-  assert.equal(defaults.length,4)
+  assert.equal(defaults.length,5)
+  assert.ok(defaults.some(x=>x.id==='pipeline'))
   // Add custom template with explicit and auto-matched models
   const added=await api.rpc({action:'saveTemplate',template:{name:'自定义评审',desc:'自定义模板说明',members:[{name:'主控',provider:'openai-codex',model:'gpt-6.3-astra',effort:'high',hint:'统筹'},{name:'复核',provider:'',model:'',effort:'',hint:'挑错'}]}})
-  assert.equal(added.length,5)
+  assert.equal(added.length,6)
   assert.equal(added[0].name,'自定义评审')
   const customId=added[0].id
   // Edit custom template
   const edited=await api.rpc({action:'saveTemplate',template:{id:customId,name:'自定义评审V2',desc:'更新说明',members:[{name:'主控',provider:'openai-codex',model:'gpt-6.3-astra',effort:'',hint:'新提示'}]}})
-  assert.equal(edited.length,5)
+  assert.equal(edited.length,6)
   assert.equal(edited.find(x=>x.id===customId).name,'自定义评审V2')
   // Duplicate member names rejected
   await assert.rejects(api.rpc({action:'saveTemplate',template:{name:'重名测试',members:[{name:'A',provider:'',model:''},{name:'a',provider:'',model:''}]}}),/重复/)
   // Delete built-in and custom templates
   const afterDel=await api.rpc({action:'deleteTemplate',id:customId})
   assert.equal(afterDel.some(x=>x.id===customId),false)
-  assert.equal(afterDel.length,4)
+  assert.equal(afterDel.length,5)
   // Reset restores defaults
   await api.rpc({action:'deleteTemplate',id:'multi'})
-  assert.equal((await api.rpc({action:'templates'})).length,3)
+  assert.equal((await api.rpc({action:'templates'})).length,4)
   const resetList=await api.rpc({action:'resetTemplates'})
-  assert.equal(resetList.length,4)
+  assert.equal(resetList.length,5)
   assert.ok(resetList.some(x=>x.id==='multi'))
+  assert.ok(resetList.some(x=>x.id==='pipeline'))
 })
 test('relay_room_templates tool is exposed to ordinary and other non-internal sessions and creates persisted templates',async t=>{
   const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'rr-tpl-tool-')))
@@ -1325,7 +1327,7 @@ test('relay_room_templates tool is exposed to ordinary and other non-internal se
   assert.equal(nav._tools.some(x=>x.name==='relay_room_templates'),false)
   // Execute list and save from ordinary and subagent sessions
   const listed=JSON.parse(await ordTool.execute({action:'list'},{agent:ordinary,name:ordTool.name,definition:ordTool,signal:new AbortController().signal}))
-  assert.equal(listed.templates.length,4)
+  assert.equal(listed.templates.length,5)
   assert.equal(listed.models[0].model,'gpt-6.3-astra')
   const created=JSON.parse(await subTool.execute({action:'save',template:{name:'AI设计模板',desc:'由对话设计',members:[{name:'架构师',provider:'openai-codex',model:'gpt-6.3-astra',effort:'high',hint:'审架构'},{name:'测试官',hint:'查边界'}]}},{agent:subagent,name:subTool.name,definition:subTool,signal:new AbortController().signal}))
   assert.equal(created.saved.name,'AI设计模板')

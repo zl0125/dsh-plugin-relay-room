@@ -170,7 +170,7 @@ function textBytes(text, max) {
 function memberPolicy(m) {
   const policy = { toolPolicy: m.toolPolicy === undefined ? 'project' : m.toolPolicy }
   check(['chat', 'inspect', 'project'].includes(policy.toolPolicy), '无效的成员工具范围')
-  for (const key of ['participate', 'canWatch', 'autoReply', 'allowDelegation']) {
+  for (const key of ['participate', 'canWatch', 'autoReply', 'canInvite', 'allowInvites', 'canDirect', 'allowDelegation']) {
     check(m[key] === undefined || typeof m[key] === 'boolean', `${key} 需要开关值`)
     policy[key] = m[key] ?? true
   }
@@ -417,6 +417,7 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     const label = JSON.stringify({ id: rid, name: room.name, archived: !!room.archived, dissolved:!!room.dissolved,
       anchorId: room.anchorId, pinned: !!room.settings?.pinned, muted: !!room.settings?.muted,
       hidePrivateSessions: room.settings?.hidePrivateSessions!==false, rev:next,
+      activeJobWatches: (room.jobWatches || []).filter(w => w?.status === 'active').length,
       lastSeq: room.messages?.findLast(x=>x.channel==='public')?.seq || 0 })
     // Only a fully flushed snapshot can become the trusted committed head.
     create(path.join(dir, token + '.room'), seal(b.secret, `room:${rid}:${token}`, payload))
@@ -605,6 +606,26 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       members: [
         { name: '起草', provider: '', model: '', effort: '', hint: '紧扣目标受众和重点，写出清晰、自然、结构完整的正文。' },
         { name: '润色校对', provider: '', model: '', effort: '', hint: '检查逻辑衔接、表述精炼度、歧义与格式问题，给出具体修改建议。' },
+      ],
+    },
+    {
+      id: 'pipeline', name: '流水线协作', desc: '总控拆解派单、执行落地与后台监听、质检复查返工闭环，适合渲染/训练/视频制作/多阶段工程流水线。',
+      members: [
+        {
+          name: '总导演', provider: '', model: '', effort: '',
+          hint: '负责拆解阶段目标、用 relay delegate 向执行成员派单并协调节奏；收到质检或异常汇报后决定推进、返工或请人类拍板，不重复替执行方干活。',
+          participate: true, canWatch: true, autoReply: true, canInvite: true, allowInvites: true, canDirect: true, allowDelegation: true, toolPolicy: 'project',
+        },
+        {
+          name: '制作执行', provider: '', model: '', effort: '',
+          hint: '负责具体工具执行与产物生成。启动长耗时后台脚本/渲染/训练后，严禁 sleep 轮询，立刻用 relay watch_job 或 wake_after 登记宿主监听并简短汇报；收到自动唤醒后先核验实际产出再用 relay outcome 交回。',
+          participate: true, canWatch: true, autoReply: true, canInvite: true, allowInvites: true, canDirect: true, allowDelegation: true, toolPolicy: 'project',
+        },
+        {
+          name: '质检审核', provider: '', model: '', effort: '',
+          hint: '负责独立核验交付物完整性、质量与规范要求；检查通过用 relay review pass，发现问题用 relay review rework 明确指出返工项，遇关键取舍用 blocked 请人类确认。',
+          participate: true, canWatch: true, autoReply: true, canInvite: true, allowInvites: true, canDirect: true, allowDelegation: true, toolPolicy: 'project',
+        },
       ],
     },
   ]

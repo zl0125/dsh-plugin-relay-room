@@ -108,6 +108,7 @@
           const {channel,id}=ch, pub=channel==='public',key=[ws.id,r.id,channel,id].join(':'),[text,edit]=state(()=>drafts.get(key)||'');
           const members=r.members.filter(m=>!m.removed), by=k=>r.members.find(m=>m.id===k),name=k=>by(k)?.name||'历史成员';
           const run=r.run,live=active(r),pending=(r.invites||[]).filter(i=>i.status==='pending');
+          const activeJobs=(r.jobWatches||[]).filter(w=>w.status==='active');
           const privateMatches=m=>m.channel===channel&&(pub||m.target===id||m.author===id);
           const list=r.messages.filter(privateMatches),streams=(r.live||[]).filter(x=>x.channel===channel&&(pub||x.id===id));
           const previews=streams.map(x=>x.text?.length||0).join(',');
@@ -116,7 +117,7 @@
           const policy=tool??r.settings.defaultPolicy??'project';
           const [memorySource,rememberFrom]=state(null);
           const [dismissed,dismiss]=state(null);
-          const completed=pub&&!r.archived&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
+          const completed=pub&&!r.archived&&!activeJobs.length&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
           const collecting=Boolean(pub&&!live&&(collectMode||r.collecting));
           const [queued,queue]=state([]);
           const [goalSource,setGoalSource]=state(null);
@@ -356,8 +357,12 @@
                 completed&&div('row rrRecap',
                   h('span',{role:'status'},'本轮交流已结束'),btn('查看详情',()=>open('run'),'bare'),grow(),
                   ib('close','关闭本轮结束提示',()=>dismiss(run.id))),
+                pub&&!r.archived&&activeJobs.length>0&&div('row rrProgress',
+                  btn(h(Fragment,null,icon('run'),h('span',{className:'cut',role:'status'},`后台任务执行中 · 满足条件后自动继续（监听项：${activeJobs.map(w=>w.label+(w.progress?` · ${w.progress}`:'')).join('；')}）`),'›'),()=>open('run'),'grow bare accent',false,{title:'查看后台任务监听详情'}),
+                  btn('立即检查',()=>act('jobWatchCheck',{},'已完成后台监听检查'),'bare accent',busy),
+                  btn('取消监听',()=>act('jobWatchCancel',{},'已取消后台监听'),'bare danger',busy)),
                 pub&&['blocked','ready','paused'].includes(r.goal?.status)&&btn(h(Fragment,null,icon('goal'),h('span',{className:'grow cut'},r.goal.objective),h('small',null,goalLabel(r)+' ›')),()=>open('goal'),'settingRow accent'),
-                run&&(live||run.status==='failed')&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
+                run&&(live||run.status==='failed')&&!(run.status==='waiting'&&activeJobs.length>0&&!streams.length)&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
                   live&&run.status==='paused'&&run.failures?.length>0&&btn('处理异常',()=>find(run.failures[0].seq),'bare accent',busy),
                   live&&run.status==='paused'&&run.limitPaused&&btn('提高上限 +20',()=>ctl('adjustAutoLimit',{autoLimit:Math.min(1000,(run.autoLimit||50)+20)}),'bare accent',busy),
                   live&&['running','paused'].includes(run.status)&&btn(run.status==='paused'?(run.failures?.length?'重试继续':run.limitPaused?'继续交流':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新唤醒，之后可继续'}),

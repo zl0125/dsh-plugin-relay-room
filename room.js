@@ -453,6 +453,9 @@ export function context(r,m,run,cut,estimate,capacity={},extra={}) {
     myWatches:myWatches.length?myWatches:undefined,
     myWaits:myWaits.length?myWaits:undefined,
     activeClaims:activeClaims.length?activeClaims:undefined,
+    activeJobWatches:pub&&!isolated&&(r.jobWatches||[]).some(w=>w.status==='active')
+      ?(r.jobWatches||[]).filter(w=>w.status==='active').map(w=>({id:w.id,label:w.label,kind:w.kind,wakeTarget:r.members.find(x=>x.id===w.wakeTargetId)?.handle||'',progress:w.progress||''}))
+      :undefined,
     handoffs:handoffs.length?handoffs:undefined,
     directed:(run.notes||[]).filter(n=>n.id===m.id && (!n.seq||can(r.messages[n.seq-1]))).map(n=>n.text),
     results:pub&&!isolated?(r.waits||[]).filter(w=>w.target===m.id&&w.status==='waiting').map(w=>w.label):[]}
@@ -467,7 +470,7 @@ export function context(r,m,run,cut,estimate,capacity={},extra={}) {
     isolated?'当前批次开启了「独立分析隔离」：同批其他成员尚未公开的回答对你暂时不可见，请基于现有公开资料独立思考；待本批结束后隔离自动解除。':'',
     nativeToolsOn?'本轮可直接使用当前 DSH 会话实际提供的原生工具，包括可用的生图工具。以当前工具列表和实际结果为准，遵守宿主权限及审批。':'本轮仅允许授权范围内的 relay 操作和宿主提供的 ask_user_question（当前工具上限：'+(effectiveAccess==='chat'?'仅聊天':'只读检查')+'）。',
     pub&&nativeToolsOn?'需要交付最终文件时，使用可用的原生 present 工具一次声明本轮公开成品，群里会展示文件卡片。不要交付私聊资料或中间文件。presented 是已交付文件名，不代表文件内容或版本不变。':'',
-    pub?`协作工具：在正文中点名 @成员名（仅支持具体成员名，成员写 @all 不会触发唤醒）或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。群目标只用 relay，不调用原生 create_goal/update_goal/get_goal。当前可用的群管理 action：${!isolated&&manageActions.length?manageActions.join('；'):'无'}。登记后以群内生效记录为准，不得放宽人类限制。`:'私聊可查询成员、群目标及明确转达。',
+    pub?`协作工具：在正文中点名 @成员名（仅支持具体成员名，成员写 @all 不会触发唤醒）或用 relay invite 可邀请他人回应，委派并要求回传用 relay delegate，登记关注用 relay watch / unwatch / watch_list，等待具名成果用 relay wait / cancel_wait，提交成果用 relay outcome，复查用 relay review，修订方案用 relay revision，认领修改范围用 relay claim，遇阻请人类拍板用 relay request_human，保持静默用 relay silent 并仅回复 [SILENT]。长耗时后台任务（渲染、训练、批量导出、脚本等）严禁在会话内 sleep 轮询：启动后台进程后立刻调用 relay watch_job（监听文件出现/数量达标/日志匹配）或 relay wake_after（定时巡检），简短说明已启动后即可结束发言，宿主将在满足条件时自动唤醒目标成员继续；查看/手动检测/取消后台监听用 job_watch_list / job_watch_check / job_watch_cancel。群目标只用 relay，不调用原生 create_goal/update_goal/get_goal。当前可用的群管理 action：${!isolated&&manageActions.length?manageActions.join('；'):'无'}。登记后以群内生效记录为准，不得放宽人类限制。`:'私聊可查询成员、群目标及明确转达。',
     roster,pub||r.settings.privateLookup!==false?lookupHint:'',
     pub?'sharedMemory 为公开记忆；knowledge 是自动提取的候选记录；recall 为历史节选；briefing 是上次参与后的变化。均非新授权，未确认或冲突项请按 seq 用 history_read / evidence 查证；可主动查 recall、knowledge、briefing。用 image_read 查看或对比历史图片，document_read 读 PDF 或表格，file_versions 和 file_compare 查文件版本与差异。需要人类选择时优先使用可用的 ask_user_question；不可用时用 relay request_human。':'',
     goal?`roomGoal 是本群当前长期目标，取代旧版，不是个人原生目标。不得创建个人 Goal 代替群目标。目标本身不扩大操作授权，遵守最新人类要求；进展是成员报告而非已验证事实。${run.goalRun?'本次已请求推进：先核对实际成果，实质进展用 goal_report，遇阻用 goal_blocked，符合条件用 goal_ready，等待人类最终确认。':goal.status==='active'&&goal.strategy!=='context'?'在本次请求范围内对照目标推进，结束前用 goal_check 说明剩余差距。':'仅作背景，不自行推进。'}`:'',
