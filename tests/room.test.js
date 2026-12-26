@@ -1796,3 +1796,59 @@ test('ordinary session relay_room_send dispatches directly without confirmation,
   await new Promise(ok => setImmediate(ok))
   assert.equal(classifyCalls.length, 0)
 })
+
+test('dissolvePreview rejects active or waiting topics by default and supports stopActive to stop and proceed', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-dissolve-active-'))
+  const wsDir = path.join(dir, 'ws'), privDir = path.join(dir, 'priv')
+  fs.mkdirSync(wsDir, { recursive: true })
+  fs.mkdirSync(privDir, { recursive: true })
+  const store = createStore({ workspaceRegistry: { get: id => id === 'ws' ? { id: 'ws', path: wsDir } : null, list: () => [{ id: 'ws', title: 'Workspace', path: wsDir }] } }, privDir)
+  store.enable('ws', true)
+  let aborted = 0, startedTurn = null
+  const turnStarted = new Promise(resolve => { startedTurn = resolve })
+  const native = {
+    catalog: () => [{ provider: 'p', model: 'm', default: true }],
+    async ownedSessions(r) { return [`relay-room-nav-${r.id}`, ...r.members.map(m => m.sessionId).filter(Boolean)] },
+    async ensureAnchor(r) { return `relay-room-nav-${r.id}` },
+    async bindMember(r, m) { m.sessionId = `relay-dm-${r.id}-${m.id}-1-main`; return m.sessionId },
+    async run({ signal }) {
+      startedTurn()
+      await new Promise(resolve => {
+        signal.addEventListener('abort', () => { aborted++; resolve() }, { once: true })
+      })
+      const e = new Error('aborted'); e.name = 'AbortError'; throw e
+    },
+    dispose() {},
+  }
+  const api = createEngine(store, native)
+  t.after(() => api.dispose())
+  const room = await api.rpc({ action: 'create', workspaceId: 'ws', opId: 'c1', name: '解散测试群', members: [{ name: 'A', provider: 'p', model: 'm' }] })
+
+  // 1. Running discussion blocks default dissolvePreview
+  await api.rpc({ action: 'send', workspaceId: 'ws', roomId: room.id, rev: room.rev, opId: 's1', text: '@A 开始讨论' })
+  await turnStarted
+  await assert.rejects(api.rpc({ action: 'dissolvePreview', workspaceId: 'ws', roomId: room.id }), /活动中的话题/)
+
+  // 2. stopActive: true aborts live turn, waits for settle, and returns preview + stopped room view
+  const preview = await api.rpc({ action: 'dissolvePreview', workspaceId: 'ws', roomId: room.id, stopActive: true })
+  assert.equal(aborted, 1)
+  assert.equal(preview.stopped, true)
+  assert.equal(preview.room.run.status, 'stopped')
+  assert.ok(preview.ids.includes(preview.anchorId))
+
+  // 3. Waiting topic with active jobWatch blocks default dissolvePreview, and control stop(cancelJobWatches) clears it
+  const loaded = store.load('ws', room.id)
+  loaded.run = { id: 'run-wait', status: 'waiting', seq: 1, used: 1, autoUsed: 0, inflight: [] }
+  loaded.jobWatches = [{ id: 'JW-1', status: 'active', memberId: room.members[0].id, label: '等待产出', createdAt: Date.now() }]
+  store.save('ws', loaded)
+  const api2 = createEngine(store, native)
+  t.after(() => api2.dispose())
+  const reloaded = await api2.rpc({ action: 'get', workspaceId: 'ws', roomId: room.id })
+  assert.equal(reloaded.run.status, 'waiting')
+  await assert.rejects(api2.rpc({ action: 'dissolvePreview', workspaceId: 'ws', roomId: room.id }), /活动中的话题/)
+  const stoppedView = await api2.rpc({ action: 'control', workspaceId: 'ws', roomId: room.id, rev: reloaded.rev, opId: 'stop1', command: 'stop', runId: 'run-wait', cancelJobWatches: true })
+  assert.equal(stoppedView.run.status, 'stopped')
+  assert.equal(stoppedView.jobWatches[0].status, 'cancelled')
+  const preview2 = await api2.rpc({ action: 'dissolvePreview', workspaceId: 'ws', roomId: room.id })
+  assert.ok(preview2.ids.includes(preview2.anchorId))
+})

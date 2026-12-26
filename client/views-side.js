@@ -38,10 +38,16 @@
             h('details',{className:'groupBlock'},h('summary',null,'历史交流 · '+runs.size),...[...runs.values()].reverse().map(m=>btn(h(Fragment,null,sub('#'+m.seq),h('span',{className:'cut grow'},m.text||'附件')),()=>find(m.seq),'nav',false,{key:m.seq}))));
         }
         function RoomActions({ws,room:r,act,busy,live,confirm,members,dissolve}){
+          const activeWatches=(r.jobWatches||[]).filter(w=>w.status==='active').length;
+          const topicLive=live||(r.live?.length>0)||activeWatches>0;
+          const liveLabel=r.run?.status==='waiting'&&activeWatches>0?'后台任务等待中':(states[r.run?.status]||(activeWatches>0?'后台监听活跃':'进行中'));
           return stack(
               h('details',{className:'groupBlock',open:true},h('summary',null,'导出与归档'),sub(ws.title+' · .relay-room/'),row(btn('导出公开记录',async()=>{if(await confirm('导出公开记录？','公开消息将以明文 Markdown 保存至工作区，不包含单聊记录和附件正文。'))act('export')},'bare',busy),
               btn(r.archived?'解除归档':'归档群聊',async()=>{if(r.archived||await confirm('归档群聊？','保留群聊记录和资料，归档期间不能发言。'))act('settings',{patch:{archived:!r.archived}})},'bare',busy||live))),
-              h('details',{className:'groupBlock'},h('summary',null,'危险操作'),!r.dissolving&&members.some(m=>/-side2?$/.test(m.sessionId))&&btn('重建为普通会话并删除旧群',()=>dissolve(true),'bare danger',busy||live||r.archived),btn(r.dissolving?'继续解散群聊':'解散群聊',()=>dissolve(),'bare danger',busy||live)));
+              h('details',{className:'groupBlock'},h('summary',null,'危险操作'),
+                topicLive&&sub(`当前有活动中的话题（${liveLabel}），点击解散后可选择先停止话题再解散。`),
+                !r.dissolving&&members.some(m=>/-side2?$/.test(m.sessionId))&&btn('重建为普通会话并删除旧群',()=>dissolve(true),'bare danger',busy||r.archived),
+                btn(r.dissolving?'继续解散群聊':'解散群聊',()=>dissolve(),'bare danger',busy)));
         }
         function KnowledgeList({room:r,act,confirm,busy,find}){
           const [query,search]=state(''),[offset,page]=state(0),[result,show]=state(null),[old,include]=state(false);

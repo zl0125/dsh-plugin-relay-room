@@ -59,6 +59,10 @@
               const w=data.workspaces.find(x=>isRoom(open.sessionId)?x.rooms.some(r=>r.anchorId===open.sessionId):x.id===id||x.sessionIds?.includes(open.sessionId));
               const selected=(open.create||open.importToRoom)?null:w?.rooms.find(r=>r.id===open.roomId||(open.sessionId&&r.anchorId===open.sessionId));
               if(central&&(!w?.enabled||!selected)){fail('群聊未开启或已归档，请从工作区右键管理。');return}
+              if(open.dissolve&&w?.enabled&&selected&&current.current?.id===selected.id&&current.current?.workspaceId===w.id){
+                if(!central)destinations.set(sessionId,{workspaceId:w.id,roomId:selected.id});
+                return;
+              }
               setSource(null);navigate(w?.id,w?.enabled?selected?.id:null,Boolean(open.create&&w?.enabled),open.importToRoom||'');
               if(selected)return;
               if(!w&&open.sessionId&&!open.importToRoom)fail('该会话不属于已登记的工作区。请先从 DSH 侧栏选择工作区。');
@@ -144,14 +148,80 @@
               return value;
             }catch(e){if(generation===seq.current)warn(e)}finally{setBusy(false);lock.current=false}
           }
+          function describeActiveTopic(r,activeWatches){
+            const status=r?.run?.status;
+            if(status==='running'){
+              const n=r.live?.length||0;
+              return n>0?`讨论进行中（${n} 位成员发言中）`:'讨论进行中';
+            }
+            if(status==='waiting')return activeWatches>0?`后台任务等待唤醒中（${activeWatches} 项监听）`:'等待成员回应中';
+            if(status==='paused')return r.run?.reason?`话题已暂停（${r.run.reason}）`:'话题已暂停待处理';
+            if(status==='stopping')return '话题正在停止中';
+            if(activeWatches>0)return `后台任务监听活跃（${activeWatches} 项）`;
+            if(r?.live?.length>0)return `成员发言中（${r.live.length} 位）`;
+            return '活动中的话题';
+          }
           async function dissolve(rebuild=false){
             rebuild=rebuild===true;
             if(lock.current||!room)return;
             const addr={workspaceId,roomId};
-            lock.current=true;setBusy(true);fail('');
+            lock.current=true;setBusy(true);fail('');notify('');
             let started=false;
             try{
-              const preview=await rpc({...addr,action:'dissolvePreview'});
+              let stopActive=false;
+              const actionLabel=rebuild?'重建':'解散';
+              const activeWatches=(room.jobWatches||[]).filter(w=>w.status==='active').length;
+              const hasTopic=active(room)||(room.live?.length>0)||activeWatches>0;
+              const askActiveTopic=async(detailText)=>{
+                const pickedAction=await chooseDialog('当前群聊有活动中的话题',detailText,[
+                  {
+                    value:'stop_and_dissolve',
+                    label:`停止当前话题并继续${actionLabel}`,
+                    detail:`立即停止群内当前讨论${activeWatches>0?'并取消后台监听':''}，等待发言中断后进入${actionLabel}确认。`,
+                    confirmLabel:`停止并继续${actionLabel}`,
+                    danger:true,
+                  },
+                  {
+                    value:'stop_only',
+                    label:'仅停止当前话题，暂不解散',
+                    detail:'先停止当前活跃讨论并保留群聊，方便确认结果后再决定是否解散。',
+                    confirmLabel:'仅停止话题',
+                  },
+                ]);
+                if(!pickedAction)return null;
+                if(pickedAction==='stop_only'){
+                  try{
+                    const latest=current.current||room;
+                    const stopped=await rpc({...addr,action:'control',command:'stop',rev:latest?.rev,opId:newKey(),...(latest?.run?.id?{runId:latest.run.id}:{}),cancelJobWatches:true});
+                    publish(stopped);
+                    notify('已停止当前话题，现在可以重新点击解散群聊');
+                  }catch(err){
+                    if(/没有正在进行的讨论/.test(err?.message||''))notify('当前话题已结束，现在可以解散群聊');
+                    else throw err;
+                  }
+                  return 'stopped';
+                }
+                return 'proceed';
+              };
+              if(hasTopic){
+                const statusText=describeActiveTopic(room,activeWatches);
+                const runningJobs=(room.memberJobs||[]).filter(j=>j.status==='running'||j.status==='stopping').length;
+                const jobHint=runningJobs>0?` 当前成员私聊中仍有 ${runningJobs} 个运行中的后台任务，停止群话题会取消自动唤醒监听，下一步可选择保留或删除成员私聊。`:'';
+                const decision=await askActiveTopic(`「${room.name}」当前处于「${statusText}」，无法在话题活动期间直接${actionLabel}，请选择处理方式：${jobHint}`);
+                if(decision!=='proceed')return;
+                stopActive=true;
+              }
+              let preview;
+              try{
+                preview=await rpc({...addr,action:'dissolvePreview',...(stopActive?{stopActive:true}:{})});
+              }catch(err){
+                if(!stopActive&&/活动中的话题|请先结束讨论/.test(err?.message||'')){
+                  const decision=await askActiveTopic(`「${room.name}」当前仍有活动中的话题或未结束的讨论，无法直接${actionLabel}，请选择处理方式：`);
+                  if(decision!=='proceed')return;
+                  preview=await rpc({...addr,action:'dissolvePreview',stopActive:true});
+                }else throw err;
+              }
+              if(preview.room)publish(preview.room);
               const {ids,rev}=preview;
               const anchorId=preview.anchorId||(ANCHOR_PREFIX+room.id);
               const memberIds=preview.memberIds||ids.filter(id=>id!==anchorId);
@@ -174,7 +244,7 @@
               const groups=await prepareSessionDeletes(deleteIds,'存在未核实的关联会话，不能安全解散');
               let replacement;
               if(rebuild){
-                if(room.rev!==rev||!current.length)throw Error('旧群已变化或没有有效成员');
+                if((preview.room?.rev??room.rev)!==rev||!current.length)throw Error('旧群已变化或没有有效成员');
                 replacement=await rpc({action:'create',workspaceId,name:room.name,members:current,opId:'replacement:'+room.id});
                 if(!replacement.anchorId||replacement.id===roomId||replacement.members.length!==current.length||replacement.messages.length)throw Error('新群状态异常，旧群未删除');
                 const target={workspaceId,roomId:replacement.id};
@@ -250,7 +320,6 @@
           effect(()=>{
             if(central||!intent.dissolve||consumed.current===intent||busy||!room||room.anchorId!==intent.sessionId||room.id!==roomId||room.workspaceId!==workspaceId)return;
             consumed.current=intent;
-            if(active(room)){fail('请先停止群内讨论，再解散群聊');return}
             void dissolve();
           },[intent,room,busy,central,workspaceId,roomId]);
           const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,presets:catalog?.presets||[],navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};

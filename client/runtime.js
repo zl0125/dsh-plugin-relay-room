@@ -234,7 +234,7 @@
           const ticket=++navigation;
           if(next.sessionId && next.sessionId!==mount.getSnapshot())await ctx.uiWorkspace.openSession(next.sessionId);
           else if(!next.sessionId && next.workspaceId && !mount.getSnapshot())await ctx.uiWorkspace.openWorkspace(next.workspaceId);
-          for(let i=0;i<30 && navigation===ticket;i++){
+          for(let i=0;i<90 && navigation===ticket;i++){
             await new Promise(requestAnimationFrame);
             const id=mount.getSnapshot();if(!id || (next.sessionId && next.sessionId!==id))continue;
             destinations.set(id,next);

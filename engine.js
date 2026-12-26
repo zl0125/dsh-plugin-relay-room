@@ -1436,17 +1436,17 @@ export function createEngine(store, native, ensure, options = {}) {
     jobs.add(job)
   }
 
-  function stopRun(s) {
+  function stopRun(s, { cancelJobWatches = false } = {}) {
     const r = s.r, q = r.run
     s.idleToken = null
     clearInboxes(r)
     releaseClaims(r)
-    if (q) {
+    if (cancelJobWatches || (q?.status === 'waiting' && !s.live.size)) {
+      for (const w of activeJobWatches(r)) { w.status = 'cancelled'; w.lastOutcome = 'stopped_by_user' }
+    }
+    if (q && hasActiveRun(r)) {
       q.awaitingHuman = false
       if (q.failures?.length) { for (const f of q.failures) resolveFailureRow(r, f, 'stopped', '讨论已停止'); q.failures = [] }
-      if (q.status === 'waiting' && !s.live.size) {
-        for (const w of activeJobWatches(r)) { w.status = 'cancelled'; w.lastOutcome = 'stopped_by_user' }
-      }
       delete q.waitingSince
       finish(q, s.live.size ? 'stopping' : 'stopped', '已停止自动发言')
       for (const i of r.invites || []) if (i.runId === q.id && i.status === 'pending') i.status = 'cancelled'
@@ -1455,13 +1455,32 @@ export function createEngine(store, native, ensure, options = {}) {
     for (const h of s.live.values()) h.controller.abort()
   }
 
+  async function waitRoomSettled(s, timeoutMs = 10000) {
+    const deadline = Date.now() + timeoutMs
+    while (!closed && (s.driving || s.live.size > 0 || s.opening > 0)) {
+      const left = deadline - Date.now()
+      if (left <= 0) break
+      const pendingJob = s.driveJob
+      if (pendingJob && s.driving) {
+        await Promise.race([pendingJob.catch(() => {}), new Promise(res => setTimeout(res, Math.min(left, 200)))])
+      } else {
+        await new Promise(res => setTimeout(res, Math.min(left, 100)))
+      }
+    }
+    return !hasActiveRun(s.r) && !s.live.size && !s.driving && !s.opening && !activeJobWatches(s.r).length
+  }
+
   function control(s, b) {
     const r = s.r, q = r.run
     if (b.runId != null && q) check(q.id === b.runId, '讨论已切换，请刷新后重试')
     if (b.command === 'summary') return startRun(r, { targets: [b.id], text: '请总结当前公开讨论，区分共识、分歧和未验证事项。' })
+    if (b.command === 'stop' && b.cancelJobWatches === true && !hasActiveRun(r) && activeJobWatches(r).length > 0) {
+      stopRun(s, { cancelJobWatches: true })
+      return
+    }
     check(hasActiveRun(r), '没有正在进行的讨论')
     switch (b.command) {
-      case 'stop': stopRun(s); break
+      case 'stop': stopRun(s, { cancelJobWatches: b.cancelJobWatches === true }); break
       case 'interrupt': { const h = s.live.get(b.id); check(h, '成员当前未运行'); h.controller.abort(); break }
       case 'pause': check(q.status === 'running', '不可暂停'); finish(q, 'paused', '手动暂停'); break
       case 'adjustAutoLimit': {
@@ -1888,13 +1907,29 @@ export function createEngine(store, native, ensure, options = {}) {
   }
 
   async function handleDissolve(s, r, ws, b) {
-    check(!s.cleaning && !pending(r) && !s.live.size && !s.driving && !s.opening, '请先结束讨论及正在打开的会话')
+    check(!s.cleaning, '群聊正在执行解散操作，请稍候')
+    const topicActive = () => hasActiveRun(r) || s.live.size > 0 || s.driving || activeJobWatches(r).length > 0
+    if (b.action === 'dissolvePreview' && b.stopActive === true) {
+      if (topicActive() || s.opening > 0) {
+        if (topicActive()) {
+          stopRun(s, { cancelJobWatches: true })
+          save(s)
+          if (r.run) deliverResultNotification(r, r.run)
+        }
+        const settled = await waitRoomSettled(s, 10000)
+        check(settled && !topicActive() && !s.opening, '正在停止当前话题或等待成员中断完成，请稍等几秒后重试解散')
+      }
+      check(!s.cleaning, '群聊正在执行解散操作，请稍候')
+    } else {
+      check(!topicActive(), '当前群聊有活动中的话题，请先停止讨论后再解散')
+      check(!s.opening, '正在打开成员会话，请稍候再解散')
+    }
     s.cleaning = true
     try {
       const ids = await native.ownedSessions(r, store.cwd(ws), releasedSet)
       const anchor = makeAnchorId(r.id)
       const memberIds = ids.filter(id => id !== anchor)
-      if (b.action === 'dissolvePreview') return { ids, anchorId: anchor, memberIds, rev: r.rev }
+      if (b.action === 'dissolvePreview') return b.stopActive ? { ids, anchorId: anchor, memberIds, rev: r.rev, stopped: true, room: view(s) } : { ids, anchorId: anchor, memberIds, rev: r.rev }
       check(b.rev === r.rev && !closed, '群聊已变化，请重新确认')
       if (b.action === 'dissolveStart') {
         const mode = b.mode ?? 'delete'
@@ -2181,7 +2216,7 @@ export function createEngine(store, native, ensure, options = {}) {
         return view(s)
       } finally { s.opening-- }
     }
-    check(b.rev === r.rev || b.action === 'send' || b.action === 'opinion' || b.action === 'dismissMigration' || (b.action === 'control' && ['stop', 'pause', 'resume'].includes(b.command) && b.runId && b.runId === r.run?.id), '群聊已更新，请刷新后重试')
+    check(b.rev === r.rev || b.action === 'send' || b.action === 'opinion' || b.action === 'dismissMigration' || (b.action === 'control' && ['stop', 'pause', 'resume'].includes(b.command) && ((b.runId && b.runId === r.run?.id) || (b.command === 'stop' && b.cancelJobWatches === true))), '群聊已更新，请刷新后重试')
     let deleteTarget = null, deleteSessionIds = []
     if (b.action === 'deleteMember') {
       const m = member(r, b.id, true)
