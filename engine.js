@@ -756,12 +756,18 @@ export function createEngine(store, native, ensure, options = {}) {
     return s
   }
   function view(s, since) {
-    const r = s.r, etag = `${r.rev}:${s.version}`
+    const r = s.r
+    const memberJobs = native.memberJobs?.(r) || []
+    const jobsSig = memberJobs.length
+      ? memberJobs.map(j => `${j.id}:${j.status}:${j.outputBytes}:${j.progress || ''}`).join('|')
+      : ''
+    const etag = jobsSig ? `${r.rev}:${s.version}:${jobsSig}` : `${r.rev}:${s.version}`
     if (etag === since) return null
     const { ops, outcomes, jobWatches: rawJobWatches, ...rest } = r
     return {
       ...rest, etag, syncLimits, toolCeiling: roomLimit(r), lookupEnabled: true,
       jobWatches: (rawJobWatches || []).map(w => summarizeJobWatch(w, r)),
+      memberJobs,
       live: [...s.live.values()].map(({ id, text, channel, activity }) => ({ id, text, channel, activity })),
     }
   }
@@ -1965,6 +1971,29 @@ export function createEngine(store, native, ensure, options = {}) {
       const [current] = store.references(ws, [f.path]); return path.join(store.cwd(ws), current.path)
     },
     download(s, r, ws, b) { const f = r.files.find(x => x.id === b.id); check(f, '文件不存在'); return { name: f.name, base64: store.getFile(ws, r.id, f).toString('base64') } },
+    memberJobs(s, r) {
+      return native.memberJobs?.(r) || []
+    },
+    memberJobOutput(s, r, ws, b) {
+      check(typeof native.memberJobOutput === 'function', '当前环境不支持读取后台任务输出')
+      const m = member(r, b.memberId, true)
+      const allowedSids = new Set([m.sessionId, ...(m.pastSessions || []).map(x => x?.id)].filter(Boolean))
+      const sessionId = b.sessionId ? str(b.sessionId, 160) : m.sessionId
+      check(sessionId && allowedSids.has(sessionId), '后台任务会话不属于指定群成员')
+      const jobId = str(b.jobId, 128)
+      const from = b.from == null ? undefined : number(b.from, 0, Number.MAX_SAFE_INTEGER)
+      return { ...native.memberJobOutput({ sessionId, jobId, from }), memberId: m.id, memberName: m.name, sessionId }
+    },
+    memberJobKill(s, r, ws, b) {
+      check(typeof native.killMemberJob === 'function', '当前环境不支持停止后台任务')
+      const m = member(r, b.memberId, true)
+      const allowedSids = new Set([m.sessionId, ...(m.pastSessions || []).map(x => x?.id)].filter(Boolean))
+      const sessionId = b.sessionId ? str(b.sessionId, 160) : m.sessionId
+      check(sessionId && allowedSids.has(sessionId), '后台任务会话不属于指定群成员')
+      const jobId = str(b.jobId, 128)
+      const res = native.killMemberJob({ sessionId, jobId })
+      return { ...res, room: view(s) }
+    },
     async jobWatchCheck(s, r, ws, b) {
       await checkRoomJobWatches(ws, r.id, b.id ? { forceWatchId: str(b.id, 64) } : { forceAll: true })
       return view(s)

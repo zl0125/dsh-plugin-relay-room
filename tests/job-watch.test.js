@@ -514,3 +514,116 @@ test('pipeline default template enables full inter-member collaboration permissi
     assert.equal(m.toolPolicy, 'project')
   }
 })
+
+test('memberJobs aggregates per-member DSH background jobs with owner fence, non-consuming readAt output, and kill support', async t => {
+  const { base, dir, priv } = makeTempEnv('rr-member-jobs-')
+  const store = createStore({
+    workspaceRegistry: {
+      list: () => [{ id: 'ws', title: '工作区', path: dir }],
+      get: id => (id === 'ws' ? { id, title: '工作区', path: dir } : undefined),
+    },
+  }, priv)
+
+  const jobsById = new Map()
+  let consumingReadCalled = 0
+  const jobsSvc = {
+    list(caller) {
+      return [...jobsById.values()].filter(j => j.owner === caller || !j.owner)
+    },
+    get(id, caller) {
+      const j = jobsById.get(id)
+      if (!j || (j.owner && j.owner !== caller)) throw new Error('foreign job')
+      return j
+    },
+    read() { consumingReadCalled++; throw new Error('must never call consuming read()') },
+    readAt(id, from, caller) {
+      const j = jobsSvc.get(id, caller)
+      return { chunks: j._chunks.filter(c => c.at >= from || from === 0), next: j.output.total, lossy: false }
+    },
+    kill(id, caller, reason) {
+      const j = jobsSvc.get(id, caller)
+      j.status = 'killed'
+      j.detail = reason
+      j.finishedAt = Date.now()
+      return 'requested'
+    },
+  }
+  const nativeCtx = {
+    get: name => (name === 'jobs' ? jobsSvc : undefined),
+    workspaceRegistry: { list: () => [{ id: 'ws', title: '工作区', path: dir }], get: id => (id === 'ws' ? { id, title: '工作区', path: dir, sessionIds: [] } : undefined), archivedSessionIds: [] },
+    modelController: { catalog: async () => ({ default: { provider: 'openai', model: 'm1' }, groups: [{ id: 'openai', models: [{ id: 'm1', reasoning: { efforts: [] } }] }] }) },
+    agents: { list: () => [], get: () => undefined },
+    agentPresets: { presetForSession: () => 'standard', composedPreset: () => undefined },
+    on() { return () => {} },
+    effect() { return () => {} },
+  }
+  const native = createNative(nativeCtx)
+  const api = createEngine(store, native, async r => 'relay-room-nav-' + r.id, { autoWatch: false })
+  t.after(async () => { await api.dispose(); store.dispose(); fs.rmSync(base, { recursive: true, force: true }) })
+
+  await api.rpc({ action: 'enable', workspaceId: 'ws', enabled: true })
+  const created = await api.rpc({
+    action: 'create', workspaceId: 'ws', name: '音画制作群',
+    members: [
+      { name: '音画制作师', provider: 'openai', model: 'm1' },
+      { name: '总导演', provider: 'openai', model: 'm1' },
+    ],
+  })
+  const m1 = created.members[0]
+  const m2 = created.members[1]
+
+  // Seed: 1 running job for m1, 1 completed job for m2, 1 unowned job, 1 foreign session job
+  jobsById.set('pwsh-live-1', {
+    id: 'pwsh-live-1', kind: 'pwsh', label: 'python run_serial_pipeline.py', owner: m1.sessionId,
+    status: 'running', progress: '阶段 1/2 配音中', detail: '', exitCode: null,
+    startedAt: Date.now() - 120000, finishedAt: null, output: { total: 42, earliest: 0 },
+    _chunks: [{ at: 0, text: 'VoxCPM2 generating 12/33...\n', channel: 'stdout' }],
+  })
+  jobsById.set('pwsh-done-2', {
+    id: 'pwsh-done-2', kind: 'pwsh', label: 'echo check', owner: m2.sessionId,
+    status: 'completed', progress: '', detail: '', exitCode: 0,
+    startedAt: Date.now() - 300000, finishedAt: Date.now() - 290000, output: { total: 5, earliest: 0 },
+    _chunks: [{ at: 0, text: 'ok\n', channel: 'stdout' }],
+  })
+  jobsById.set('pwsh-unowned', {
+    id: 'pwsh-unowned', kind: 'pwsh', label: 'system task', owner: undefined,
+    status: 'running', startedAt: Date.now(), output: { total: 0, earliest: 0 }, _chunks: [],
+  })
+  jobsById.set('pwsh-foreign', {
+    id: 'pwsh-foreign', kind: 'pwsh', label: 'other room secret', owner: 'other-session-id',
+    status: 'running', startedAt: Date.now(), output: { total: 0, earliest: 0 }, _chunks: [],
+  })
+
+  // 1. Room get view exposes ONLY room members' owned jobs, running first, with member attribution
+  const v1 = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
+  assert.equal(v1.memberJobs.length, 2)
+  assert.equal(v1.memberJobs[0].id, 'pwsh-live-1')
+  assert.equal(v1.memberJobs[0].memberName, '音画制作师')
+  assert.equal(v1.memberJobs[1].id, 'pwsh-done-2')
+  assert.equal(v1.memberJobs[1].memberName, '总导演')
+  // Etag stays unchanged when jobs are unchanged
+  assert.equal(await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id, since: v1.etag }), null)
+
+  // 2. Non-consuming output read works and never calls read(); rejects foreign sessionId
+  const out = await api.rpc({
+    action: 'memberJobOutput', workspaceId: 'ws', roomId: created.id,
+    memberId: m1.id, sessionId: m1.sessionId, jobId: 'pwsh-live-1',
+  })
+  assert.match(out.text, /VoxCPM2 generating/)
+  assert.equal(consumingReadCalled, 0)
+  await assert.rejects(api.rpc({
+    action: 'memberJobOutput', workspaceId: 'ws', roomId: created.id,
+    memberId: m1.id, sessionId: 'other-session-id', jobId: 'pwsh-foreign',
+  }), /不属于指定群成员/)
+
+  // 3. Kill updates job status and invalidates etag automatically
+  const killed = await api.rpc({
+    action: 'memberJobKill', workspaceId: 'ws', roomId: created.id,
+    memberId: m1.id, sessionId: m1.sessionId, jobId: 'pwsh-live-1',
+  })
+  assert.equal(killed.outcome, 'requested')
+  assert.equal(killed.room.memberJobs.find(x => x.id === 'pwsh-live-1').status, 'killed')
+  const v2 = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id, since: v1.etag })
+  assert.ok(v2)
+  assert.equal(v2.memberJobs.find(x => x.id === 'pwsh-live-1').status, 'killed')
+})

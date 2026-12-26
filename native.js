@@ -1544,5 +1544,98 @@ export function createNative(ctx) {
       agent.model.select({provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})})
     }finally{await handle?.dispose()}
   }
-  return { models, presets, classifyFailure, memberRoute, selectMemberModel, notifyResult, run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
+  function jobsService(){
+    return ctx.get?.('jobs') ?? ctx.jobs ?? null
+  }
+  function memberJobs(room){
+    const svc=jobsService()
+    if(!svc||typeof svc.list!=='function'||!room?.members?.length)return []
+    const out=[],seen=new Set()
+    for(const m of room.members){
+      const sids=[...new Set([m.sessionId,...(m.pastSessions||[]).map(x=>x?.id)].filter(id=>typeof id==='string'&&id))]
+      for(const sid of sids){
+        let rows=[]
+        try{rows=svc.list(sid)||[]}catch{rows=[]}
+        for(const j of rows){
+          if(!j||j.owner!==sid||seen.has(j.id))continue
+          seen.add(j.id)
+          out.push({
+            id:String(j.id),
+            kind:String(j.kind||'job'),
+            label:String(j.label||j.id).slice(0,500),
+            status:String(j.status||'running'),
+            progress:typeof j.progress==='string'?j.progress.slice(0,300):'',
+            detail:typeof j.detail==='string'?j.detail.slice(0,500):'',
+            exitCode:Number.isInteger(j.exitCode)?j.exitCode:null,
+            startedAt:Number.isFinite(j.startedAt)?j.startedAt:0,
+            finishedAt:Number.isFinite(j.finishedAt)?j.finishedAt:null,
+            outputBytes:Number.isFinite(j.output?.total)?j.output.total:0,
+            memberId:m.id,
+            memberName:m.name,
+            memberRemoved:Boolean(m.removed),
+            sessionId:sid,
+          })
+        }
+      }
+    }
+    const isLive=s=>s==='running'||s==='stopping'
+    out.sort((a,b)=>(isLive(b.status)-isLive(a.status))||((b.startedAt||0)-(a.startedAt||0)))
+    if(out.length>40){
+      const live=out.filter(x=>isLive(x.status))
+      const settled=out.filter(x=>!isLive(x.status)).slice(0,Math.max(0,40-live.length))
+      return [...live,...settled]
+    }
+    return out
+  }
+  function memberJobOutput({sessionId,jobId,from,maxChars=16000}){
+    const svc=jobsService()
+    if(!svc||typeof svc.get!=='function'||typeof svc.readAt!=='function')throw Error('当前环境不支持读取后台任务输出')
+    const job=svc.get(jobId,sessionId)
+    if(!job||job.owner!==sessionId)throw Error('后台任务不存在或不属于该成员会话')
+    const earliest=Number.isFinite(job.output?.earliest)?job.output.earliest:0
+    const total=Number.isFinite(job.output?.total)?job.output.total:0
+    const startOffset=from==null?Math.max(earliest,total-32768):Math.max(0,Math.trunc(Number(from)||0))
+    const read=svc.readAt(jobId,startOffset,sessionId)
+    const chunks=(read?.chunks||[]).map(c=>({
+      at:c.at,
+      text:typeof c.text==='string'?c.text:'',
+      channel:c.channel||'stdout',
+      ...(c.gapBefore?{gapBefore:true}:{}),
+    }))
+    let text=chunks.map(c=>c.text).join('')
+    let truncated=Boolean(read?.lossy||startOffset>earliest)
+    if(text.length>maxChars){
+      text=text.slice(-maxChars)
+      truncated=true
+    }
+    return {
+      job:{
+        id:String(job.id),
+        kind:String(job.kind||'job'),
+        label:String(job.label||job.id).slice(0,500),
+        status:String(job.status||'running'),
+        progress:typeof job.progress==='string'?job.progress.slice(0,300):'',
+        detail:typeof job.detail==='string'?job.detail.slice(0,500):'',
+        exitCode:Number.isInteger(job.exitCode)?job.exitCode:null,
+        startedAt:Number.isFinite(job.startedAt)?job.startedAt:0,
+        finishedAt:Number.isFinite(job.finishedAt)?job.finishedAt:null,
+        outputBytes:total,
+      },
+      text,
+      next:Number.isFinite(read?.next)?read.next:total,
+      lossy:Boolean(read?.lossy),
+      truncated,
+    }
+  }
+  function killMemberJob({sessionId,jobId}){
+    const svc=jobsService()
+    if(!svc||typeof svc.kill!=='function')throw Error('当前环境不支持停止后台任务')
+    if(typeof svc.get==='function'){
+      const job=svc.get(jobId,sessionId)
+      if(!job||job.owner!==sessionId)throw Error('后台任务不存在或不属于该成员会话')
+    }
+    const outcome=svc.kill(jobId,sessionId,'cancelled by user from Relay Room')
+    return {outcome}
+  }
+  return { models, presets, classifyFailure, memberRoute, selectMemberModel, notifyResult, run, busy, idleSignal, privateSession, forkMemberSession, inspectImportSource, importCandidates, pastSessions, memberReply, verifyOutput, ownedSessions, memberOwnedSessions, releaseSessions, setSessionArchived, workspaceSessionIds, memberJobs, memberJobOutput, killMemberJob, bindHost, setPrivateRelayHandler(fn){bindHost({privateTool:fn})}, setLaunchHandler(fn){bindHost({launch:fn})}, setTemplateHandler(fn){bindHost({templateTool:fn})}, setReleasedChecker(fn){bindHost({isReleased:fn})}, dispose }
 }

@@ -679,7 +679,8 @@
                   if(!entry.ended)for(const s of entry.subs)s.onError?.(e);
                 }finally{entry.fetching=false}
               }
-              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:4000);
+              const hasLiveMemberJobs=entry.room?.memberJobs?.some(j=>j.status==='running'||j.status==='stopping');
+              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:hasLiveMemberJobs?2000:4000);
             };
             entry.visible=()=>{if(!document.hidden&&entry.timer!=null){clearTimeout(entry.timer);tick()}};
             document.addEventListener('visibilitychange',entry.visible);

@@ -393,9 +393,10 @@
                 f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
                 f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));
         }
-        function Discussion({room:r,live,pending,ctl,act,busy,members,name,find}){
+        function Discussion({room:r,live,pending,ctl,act,busy,members,name,find,confirm,fail}){
           const [selected,waiter]=state(''),[requested,who]=state(''),[label,desc]=state(''),[repeat,again]=state(false);
           const [nextLimit,setNextLimit]=state(()=>String(r.run?.autoLimit||r.settings.autoLimit||50));
+          const [now,setNow]=state(()=>Date.now());
           const id=members.find(m=>m.id===selected)?.id||members[0]?.id||'';
           const others=members.filter(m=>m.id!==id);
           const target=others.find(m=>m.id===requested)?.id||others[0]?.id||'';
@@ -403,8 +404,25 @@
           const inboxEntries=Object.entries(r.inboxes||{}).filter(([,list])=>list?.length>0);
           const watches=(r.watches||[]).filter(w=>w.status==='active'),claims=(r.claims||[]).filter(c=>c.active);
           const jobWatches=r.jobWatches||[],activeJobs=jobWatches.filter(w=>w.status==='active'),pastJobs=jobWatches.filter(w=>w.status!=='active').slice(-8).reverse();
+          const memberJobs=r.memberJobs||[],runningMemberJobs=memberJobs.filter(j=>j.status==='running'||j.status==='stopping'),settledMemberJobs=memberJobs.filter(j=>j.status!=='running'&&j.status!=='stopping');
+          effect(()=>{
+            if(!runningMemberJobs.length)return;
+            const t=setInterval(()=>setNow(Date.now()),1000);
+            return ()=>clearInterval(t);
+          },[runningMemberJobs.length>0]);
           const jobStatusLabel={active:'监听中',triggered:'已唤醒',failed:'命中异常',expired:'已超时',cancelled:'已取消',invalid:'目标不可用'};
-          return stack(q?div('slab',title(describe(q)+' · '+(q.status==='waiting'&&activeJobs.length?'后台任务等待中':states[q.status])),
+          const MAX_SIDE_LIVE=20,MAX_SIDE_SETTLED=12;
+          const visibleLiveJobs=runningMemberJobs.slice(0,MAX_SIDE_LIVE);
+          const visibleSettledJobs=settledMemberJobs.slice(0,MAX_SIDE_SETTLED);
+          return stack(
+            memberJobs.length>0&&div('slab',
+              row(title(`成员后台任务 · ${runningMemberJobs.length>0?`运行中 ${runningMemberJobs.length} / 共 ${memberJobs.length}`:`共 ${memberJobs.length}`}`),grow(),sub('只读聚合各成员私聊任务')),
+              visibleLiveJobs.length>0&&div('rrJobList',...visibleLiveJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail}))),
+              runningMemberJobs.length>MAX_SIDE_LIVE&&sub(`运行中任务已达展示上限（最多 ${MAX_SIDE_LIVE} 条），其余 ${runningMemberJobs.length-MAX_SIDE_LIVE} 条请在对应成员私聊查看`),
+              settledMemberJobs.length>0&&(runningMemberJobs.length>0
+                ?h('details',null,h('summary',null,`已结束后台任务 · ${settledMemberJobs.length}${settledMemberJobs.length>MAX_SIDE_SETTLED?`（显示最近 ${MAX_SIDE_SETTLED} 条）`:''}`),h('div',{className:'rrJobList',style:{marginTop:8}},...visibleSettledJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail}))))
+                :h('div',{className:'rrJobList'},...visibleSettledJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail})),settledMemberJobs.length>MAX_SIDE_SETTLED&&sub(`仅展示最近 ${MAX_SIDE_SETTLED} 条已结束任务`)))),
+            q?div('slab',title(describe(q)+' · '+(q.status==='waiting'&&activeJobs.length?'后台任务等待中':states[q.status])),
             sub(`已发言 ${q.used||0} 次 · 自动唤醒 ${q.autoUsed||0}/${q.autoLimit||r.settings.autoLimit||50} · ${channels[q.channel]||q.channel} · ${levels[q.access]||q.access}`),
             sub('参与者：'+(q.participants||[]).map(name).join('、')),
             q.reason&&sub(q.reason),

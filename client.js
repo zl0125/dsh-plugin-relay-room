@@ -110,6 +110,26 @@ window.__ModuleLoader__.load({
 .rr7 .rrFailureRaw pre{margin:6px 0 0;padding:8px 10px;border-radius:8px;background:var(--tint);border:1px solid var(--line);font-size:11.5px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dim);max-height:180px;overflow:auto}
 .rr7 .rrFailureActions{gap:6px;padding-top:2px}
 .rr7 .rrFailureSwitch{padding:10px 11px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.rr7 .rrJobsDock{border:1px solid var(--line);border-radius:11px;background:var(--tint);overflow:hidden}
+.rr7 .rrJobsDockHead{display:flex;align-items:center;gap:6px;padding:5px 9px;min-width:0}
+.rr7 .rrJobsDockHead button.rrJobsSummary{justify-content:flex-start;text-align:left;min-width:0;padding:4px 4px;font-size:13px}
+.rr7 .rrJobsDockBody{border-top:1px solid var(--line);padding:8px 10px;max-height:min(38vh,340px);overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:9px;background:var(--bg)}
+.rr7 .rrJobsSection{display:flex;flex-direction:column;gap:6px}
+.rr7 .rrJobsSectionHead{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--dim)}
+.rr7 .rrJobList{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;overscroll-behavior:contain;padding-right:2px}
+.rr7 .rrWatchItem{border:1px solid var(--line);border-radius:9px;padding:7px 9px;background:var(--bg);display:flex;flex-direction:column;gap:4px}
+.rr7 .rrJobItem{border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden;flex-shrink:0}
+.rr7 .rrJobHead{width:100%;display:flex;align-items:center;justify-content:flex-start;gap:7px;padding:7px 9px;border:0;border-radius:0;text-align:left;min-width:0}
+.rr7 .rrJobHead .ava{width:22px;height:22px;border-radius:6px;font-size:11px;flex:none}
+.rr7 .rrJobDot{width:8px;height:8px;border-radius:999px;flex:none;background:var(--dim)}
+.rr7 .rrJobDot.running{background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+.rr7 .rrJobDot.completed{background:var(--dsw-alias-state-success-primary)}
+.rr7 .rrJobDot.failed,.rr7 .rrJobDot.killed{background:var(--warn)}
+.rr7 .rrJobMeta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--dim)}
+.rr7 .rrJobBody{border-top:1px solid var(--line);padding:8px 10px;display:flex;flex-direction:column;gap:7px;background:color-mix(in srgb,var(--tint) 55%,var(--bg))}
+.rr7 .rrJobCmd{padding:6px 8px;border-radius:7px;background:var(--tint);border:1px solid var(--line);font:12px/1.45 monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:84px;overflow:auto;color:var(--ink)}
+.rr7 .rrJobLog{margin:0;padding:7px 9px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font:11.5px/1.45 monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:190px;overflow:auto;color:var(--ink)}
+.rr7 .rrJobTime{font-size:11.5px;color:var(--dim);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
 `;
     const CLIENT_API_VERSION = 3;
     const ANCHOR_PREFIX = 'relay-room-nav-';
@@ -906,7 +926,8 @@ window.__ModuleLoader__.load({
                   if(!entry.ended)for(const s of entry.subs)s.onError?.(e);
                 }finally{entry.fetching=false}
               }
-              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:4000);
+              const hasLiveMemberJobs=entry.room?.memberJobs?.some(j=>j.status==='running'||j.status==='stopping');
+              if(!entry.ended)entry.timer=setTimeout(tick,active(entry.room)?650:hasLiveMemberJobs?2000:4000);
             };
             entry.visible=()=>{if(!document.hidden&&entry.timer!=null){clearTimeout(entry.timer);tick()}};
             document.addEventListener('visibilitychange',entry.visible);
@@ -1817,6 +1838,7 @@ window.__ModuleLoader__.load({
           const members=r.members.filter(m=>!m.removed), by=k=>r.members.find(m=>m.id===k),name=k=>by(k)?.name||'历史成员';
           const run=r.run,live=active(r),pending=(r.invites||[]).filter(i=>i.status==='pending');
           const activeJobs=(r.jobWatches||[]).filter(w=>w.status==='active');
+          const memberJobs=r.memberJobs||[],runningMemberJobs=memberJobs.filter(j=>j.status==='running'||j.status==='stopping');
           const privateMatches=m=>m.channel===channel&&(pub||m.target===id||m.author===id);
           const list=r.messages.filter(privateMatches),streams=(r.live||[]).filter(x=>x.channel===channel&&(pub||x.id===id));
           const previews=streams.map(x=>x.text?.length||0).join(',');
@@ -1825,7 +1847,7 @@ window.__ModuleLoader__.load({
           const policy=tool??r.settings.defaultPolicy??'project';
           const [memorySource,rememberFrom]=state(null);
           const [dismissed,dismiss]=state(null);
-          const completed=pub&&!r.archived&&!activeJobs.length&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
+          const completed=pub&&!r.archived&&!activeJobs.length&&!runningMemberJobs.length&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
           const collecting=Boolean(pub&&!live&&(collectMode||r.collecting));
           const [queued,queue]=state([]);
           const [goalSource,setGoalSource]=state(null);
@@ -2046,6 +2068,7 @@ window.__ModuleLoader__.load({
           return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog'))picking?expand(false):open('')}},
             h(ChatColumn,{fail},div('bar',!pub&&ib('back','回到群聊',()=>talk('public')),
               div('grow',h('h3',{className:'cut'},pub?`${r.name} (${members.length})`:`${name(id)} · ${channels[channel]}`),h('div',{className:'sub cut',title:ws.path},ws.title+' / '+(r.archived?'已归档':pub?['群内公开',r.settings.subject].filter(Boolean).join(' · '):r.name))),
+              pub&&(memberJobs.length>0||activeJobs.length>0)&&btn(h(Fragment,null,h('span',{className:'rrJobDot '+(runningMemberJobs.length||activeJobs.length?'running':'completed')}),h('span',null,(runningMemberJobs.length||activeJobs.length)?`后台任务 ${runningMemberJobs.length+activeJobs.length}`:`后台任务 ${memberJobs.length}`)),()=>open('run'),'bare'+(runningMemberJobs.length||activeJobs.length?' accent':''),false,{title:'查看成员后台任务与自动监听详情'}),
               ib('search','查找聊天记录',()=>open('search')),pub&&ib('files','群文件',upload),ib('group','群成员与群聊信息',toggleRail)),
               pub&&r.settings.notice&&h('details',{className:'hint',style:{maxHeight:'19%',overflow:'auto'}},h('summary',{className:'cut'},'群公告 · '+r.settings.notice),r.settings.notice),
               pub&&r.migration?.needsReview&&div('note line accent',div('grow',`已自动升级至自主群聊（已备份原文件）：${r.migration.reason||'未完成状态已整理，请核对后继续。'}`),btn('知道了',()=>act('dismissMigration'),'bare accent',busy)),
@@ -2065,10 +2088,7 @@ window.__ModuleLoader__.load({
                 completed&&div('row rrRecap',
                   h('span',{role:'status'},'本轮交流已结束'),btn('查看详情',()=>open('run'),'bare'),grow(),
                   ib('close','关闭本轮结束提示',()=>dismiss(run.id))),
-                pub&&!r.archived&&activeJobs.length>0&&div('row rrProgress',
-                  btn(h(Fragment,null,icon('run'),h('span',{className:'cut',role:'status'},`后台任务执行中 · 满足条件后自动继续（监听项：${activeJobs.map(w=>w.label+(w.progress?` · ${w.progress}`:'')).join('；')}）`),'›'),()=>open('run'),'grow bare accent',false,{title:'查看后台任务监听详情'}),
-                  btn('立即检查',()=>act('jobWatchCheck',{},'已完成后台监听检查'),'bare accent',busy),
-                  btn('取消监听',()=>act('jobWatchCancel',{},'已取消后台监听'),'bare danger',busy)),
+                pub&&!r.archived&&(runningMemberJobs.length>0||activeJobs.length>0)&&h(MemberJobsDock,{room:r,runningJobs:runningMemberJobs,activeWatches:activeJobs,act,busy,open,confirm,fail}),
                 pub&&['blocked','ready','paused'].includes(r.goal?.status)&&btn(h(Fragment,null,icon('goal'),h('span',{className:'grow cut'},r.goal.objective),h('small',null,goalLabel(r)+' ›')),()=>open('goal'),'settingRow accent'),
                 run&&(live||run.status==='failed')&&!(run.status==='waiting'&&activeJobs.length>0&&!streams.length)&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
                   live&&run.status==='paused'&&run.failures?.length>0&&btn('处理异常',()=>find(run.failures[0].seq),'bare accent',busy),
@@ -2103,6 +2123,137 @@ window.__ModuleLoader__.load({
           const [url,set]=state('');
           effect(()=>{if(!/^image\/(png|jpe?g|webp|gif)$/.test(file.type))return;const u=URL.createObjectURL(file);set(u);return ()=>URL.revokeObjectURL(u)},[file]);
           return btn(h(Fragment,null,url?h('img',{alt:file.name,src:url}):h('span',{className:'cut'},file.name),'×'),remove,'bare',false,{title:'移除 '+file.name});
+        }
+        const jobRunStatusLabel={running:'运行中',stopping:'停止中',completed:'已完成',failed:'执行失败',killed:'已终止'};
+        function formatJobDuration(ms){
+          const total=Math.max(0,Math.floor(ms/1000));
+          const hr=Math.floor(total/3600),min=Math.floor((total%3600)/60),sec=total%60;
+          if(hr>0)return `${hr}小时${min}分`;
+          if(min>0)return `${min}分${sec}秒`;
+          return `${sec}秒`;
+        }
+        function formatJobBytes(n){
+          const v=Number(n)||0;
+          if(v<1024)return `${v} B`;
+          if(v<1024*1024)return `${(v/1024).toFixed(1)} KB`;
+          return `${(v/1024/1024).toFixed(2)} MB`;
+        }
+        function MemberJobItem({room:r,job,now,confirm,fail,compact}){
+          const [openDetail,setOpenDetail]=state(false);
+          const [loading,setLoading]=state(false);
+          const [output,setOutput]=state(null);
+          const [killing,setKilling]=state(false);
+          const isLive=job.status==='running'||job.status==='stopping';
+          async function loadOutput(){
+            setLoading(true);
+            try{
+              const res=await rpc({action:'memberJobOutput',workspaceId:r.workspaceId,roomId:r.id,memberId:job.memberId,sessionId:job.sessionId,jobId:job.id});
+              setOutput(res);
+            }catch(e){fail?.(e.message)}finally{setLoading(false)}
+          }
+          effect(()=>{
+            if(!openDetail)return;
+            let activeFlag=true;
+            const pull=async()=>{
+              setLoading(true);
+              try{
+                const res=await rpc({action:'memberJobOutput',workspaceId:r.workspaceId,roomId:r.id,memberId:job.memberId,sessionId:job.sessionId,jobId:job.id});
+                if(activeFlag)setOutput(res);
+              }catch(e){if(activeFlag)fail?.(e.message)}finally{if(activeFlag)setLoading(false)}
+            };
+            pull();
+            if(!isLive)return ()=>{activeFlag=false};
+            const timer=setInterval(pull,2500);
+            return ()=>{activeFlag=false;clearInterval(timer)};
+          },[openDetail,job.id,isLive]);
+          async function stopJob(){
+            if(killing)return;
+            if(!await confirm('停止成员后台任务？',`成员：${job.memberName}\n任务：${job.id}\n${job.label.slice(0,220)}`))return;
+            setKilling(true);
+            try{
+              const res=await rpc({action:'memberJobKill',workspaceId:r.workspaceId,roomId:r.id,memberId:job.memberId,sessionId:job.sessionId,jobId:job.id});
+              if(res?.room)publishRoom(r.workspaceId,r.id,res.room);
+              if(openDetail)await loadOutput();
+            }catch(e){fail?.(e.message)}finally{setKilling(false)}
+          }
+          const latest=output?.job||job;
+          const timeText=isLive
+            ?formatJobDuration(Math.max(0,(now||Date.now())-(job.startedAt||now||Date.now())))
+            :(job.finishedAt?time(job.finishedAt):(jobRunStatusLabel[job.status]||job.status));
+          return div('rrJobItem',
+            h('button',{type:'button',className:'rrJobHead bare',onClick:()=>setOpenDetail(v=>!v),'aria-expanded':openDetail},
+              avatar(job.memberName),
+              h('span',{className:'rrJobDot '+job.status,title:jobRunStatusLabel[job.status]||job.status}),
+              h('span',{className:'cut',style:{fontWeight:500,flex:'0 1 auto',maxWidth:compact?112:124}},job.memberName+(job.memberRemoved?'（已退出）':'')),
+              h('span',{className:'cut grow',style:{color:'var(--dim)',fontSize:12},title:job.label},job.label),
+              h('span',{className:'rrJobTime'},timeText),
+              h('span',{className:'rrJobTime'},openDetail?'▴':'▾')),
+            openDetail&&div('rrJobBody',
+              div('rrJobMeta',
+                h('span',{className:'badge'},jobRunStatusLabel[latest.status]||latest.status),
+                h('span',null,job.id),
+                h('span',null,'类型 '+job.kind),
+                latest.exitCode!=null&&h('span',null,'退出码 '+latest.exitCode),
+                h('span',null,'输出 '+formatJobBytes(latest.outputBytes??job.outputBytes))),
+              div('rrJobCmd',job.label),
+              latest.progress&&sub('进度：'+latest.progress),
+              latest.detail&&sub('说明：'+latest.detail),
+              h('pre',{className:'rrJobLog'},loading&&!output?'正在读取输出…':(output?.text?output.text:'暂无输出日志')),
+              output?.truncated&&sub('仅展示最新尾部输出（只读模式，不干扰成员读取）'),
+              row(
+                btn(loading?'刷新中…':'刷新输出',loadOutput,'bare accent',loading),
+                isDmId(job.sessionId)&&btn('查看私聊',()=>openMemberTools(job.sessionId),'bare'),
+                grow(),
+                isLive&&btn(killing?'停止中…':'停止任务',stopJob,'bare danger',killing))));
+        }
+        function MemberJobsDock({room:r,runningJobs,activeWatches,act,busy,open,confirm,fail}){
+          const [expanded,setExpanded]=state(false);
+          const [now,setNow]=state(()=>Date.now());
+          const MAX_DOCK_JOBS=10,MAX_DOCK_WATCHES=10;
+          effect(()=>{
+            if(!runningJobs.length)return;
+            const t=setInterval(()=>setNow(Date.now()),1000);
+            return ()=>clearInterval(t);
+          },[runningJobs.length>0]);
+          const shownJobs=runningJobs.slice(0,MAX_DOCK_JOBS);
+          const shownWatches=activeWatches.slice(0,MAX_DOCK_WATCHES);
+          const totalCount=runningJobs.length+activeWatches.length;
+          const headParts=[];
+          if(runningJobs.length&&activeWatches.length)headParts.push(`后台运行中 · 进程 ${runningJobs.length} / 监听 ${activeWatches.length}`);
+          else if(runningJobs.length)headParts.push(`成员后台任务运行中 · ${runningJobs.length} 项`);
+          else headParts.push(`后台监听等待中 · ${activeWatches.length} 项 · 满足条件后自动继续`);
+          if(runningJobs.length){
+            const j=runningJobs[0];
+            headParts.push(`${j.memberName}：${j.label.slice(0,26)}${j.label.length>26?'…':''} (${formatJobDuration(Math.max(0,now-(j.startedAt||now)))})`);
+          }else if(activeWatches.length){
+            const w=activeWatches[0];
+            headParts.push(`${w.label}${w.progress?' · '+w.progress:''}`);
+          }
+          return div('rrJobsDock',
+            div('rrJobsDockHead',
+              runningJobs.length>0?h('span',{className:'rrJobDot running'}):icon('run',15),
+              btn(h('span',{className:'cut',role:'status'},headParts.join(' · ')),()=>setExpanded(v=>!v),'grow bare accent rrJobsSummary',false,{title:'点击展开或收起后台进程与监听列表'}),
+              activeWatches.length>0&&btn('立即检查',()=>act('jobWatchCheck',{},'已完成后台监听检查'),'bare accent',busy),
+              btn(expanded?'收起':(totalCount>1?`展开 (${totalCount})`:'展开'),()=>setExpanded(v=>!v),'bare accent'),
+              btn('全部详情',()=>open('run'),'bare')),
+            expanded&&div('rrJobsDockBody',
+              runningJobs.length>0&&div('rrJobsSection',
+                div('rrJobsSectionHead',h('span',null,`运行中进程 · ${runningJobs.length}${runningJobs.length>MAX_DOCK_JOBS?`（最多展示 ${MAX_DOCK_JOBS} 条）`:''}`)),
+                div('rrJobList',...shownJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail,compact:true}))),
+                runningJobs.length>MAX_DOCK_JOBS&&row(sub(`还有 ${runningJobs.length-MAX_DOCK_JOBS} 条运行中进程未展开`),grow(),btn('在右侧查看全部',()=>open('run'),'bare accent'))),
+              activeWatches.length>0&&div('rrJobsSection',
+                div('rrJobsSectionHead',
+                  h('span',null,`自动唤醒监听 · ${activeWatches.length}${activeWatches.length>MAX_DOCK_WATCHES?`（最多展示 ${MAX_DOCK_WATCHES} 条）`:''}`),
+                  grow(),
+                  btn('全部检查',()=>act('jobWatchCheck',{},'已完成后台监听检查'),'bare accent',busy),
+                  btn('全部取消',()=>act('jobWatchCancel',{},'已取消全部后台监听'),'bare danger',busy)),
+                div('rrJobList',...shownWatches.map(w=>h('div',{key:w.id,className:'rrWatchItem'},
+                  row(h('strong',{className:'cut',style:{fontSize:12.5}},w.label),h('span',{className:'badge'},w.id),grow(),
+                    btn('检查',()=>act('jobWatchCheck',{id:w.id},'已检查「'+w.label+'」'),'bare accent',busy),
+                    btn('取消',()=>act('jobWatchCancel',{id:w.id},'已取消「'+w.label+'」'),'bare danger',busy)),
+                  sub(`唤醒 @${w.wakeTargetName} · ${w.condition}${w.failureCondition?' · 异常：'+w.failureCondition:''}`),
+                  sub(`${w.progress||'等待首次检测'}${w.deadline?' · 时限 '+time(w.deadline):''}`)))),
+                activeWatches.length>MAX_DOCK_WATCHES&&row(sub(`还有 ${activeWatches.length-MAX_DOCK_WATCHES} 条监听未展开`),grow(),btn('在右侧查看全部',()=>open('run'),'bare accent')))));
         }
         // --- client/views-side.js ---
         function Side(p){
@@ -2500,9 +2651,10 @@ window.__ModuleLoader__.load({
                 f.kind==='reference'?btn('打开文件位置',()=>revealReference(r,f).catch(e=>fail(e.message)),'bare',busy):btn('下载',()=>download(f),'bare',busy),
                 f.kind!=='reference'&&/\.(png|webp|gif|jpe?g)$/i.test(f.name)&&btn('预览',()=>download(f,true),'bare',busy),pub&&btn(`定位消息 #${f.seq}`,()=>find(f.seq),'bare')))),!r.files.length&&sub('还没有共享文件。'));
         }
-        function Discussion({room:r,live,pending,ctl,act,busy,members,name,find}){
+        function Discussion({room:r,live,pending,ctl,act,busy,members,name,find,confirm,fail}){
           const [selected,waiter]=state(''),[requested,who]=state(''),[label,desc]=state(''),[repeat,again]=state(false);
           const [nextLimit,setNextLimit]=state(()=>String(r.run?.autoLimit||r.settings.autoLimit||50));
+          const [now,setNow]=state(()=>Date.now());
           const id=members.find(m=>m.id===selected)?.id||members[0]?.id||'';
           const others=members.filter(m=>m.id!==id);
           const target=others.find(m=>m.id===requested)?.id||others[0]?.id||'';
@@ -2510,8 +2662,25 @@ window.__ModuleLoader__.load({
           const inboxEntries=Object.entries(r.inboxes||{}).filter(([,list])=>list?.length>0);
           const watches=(r.watches||[]).filter(w=>w.status==='active'),claims=(r.claims||[]).filter(c=>c.active);
           const jobWatches=r.jobWatches||[],activeJobs=jobWatches.filter(w=>w.status==='active'),pastJobs=jobWatches.filter(w=>w.status!=='active').slice(-8).reverse();
+          const memberJobs=r.memberJobs||[],runningMemberJobs=memberJobs.filter(j=>j.status==='running'||j.status==='stopping'),settledMemberJobs=memberJobs.filter(j=>j.status!=='running'&&j.status!=='stopping');
+          effect(()=>{
+            if(!runningMemberJobs.length)return;
+            const t=setInterval(()=>setNow(Date.now()),1000);
+            return ()=>clearInterval(t);
+          },[runningMemberJobs.length>0]);
           const jobStatusLabel={active:'监听中',triggered:'已唤醒',failed:'命中异常',expired:'已超时',cancelled:'已取消',invalid:'目标不可用'};
-          return stack(q?div('slab',title(describe(q)+' · '+(q.status==='waiting'&&activeJobs.length?'后台任务等待中':states[q.status])),
+          const MAX_SIDE_LIVE=20,MAX_SIDE_SETTLED=12;
+          const visibleLiveJobs=runningMemberJobs.slice(0,MAX_SIDE_LIVE);
+          const visibleSettledJobs=settledMemberJobs.slice(0,MAX_SIDE_SETTLED);
+          return stack(
+            memberJobs.length>0&&div('slab',
+              row(title(`成员后台任务 · ${runningMemberJobs.length>0?`运行中 ${runningMemberJobs.length} / 共 ${memberJobs.length}`:`共 ${memberJobs.length}`}`),grow(),sub('只读聚合各成员私聊任务')),
+              visibleLiveJobs.length>0&&div('rrJobList',...visibleLiveJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail}))),
+              runningMemberJobs.length>MAX_SIDE_LIVE&&sub(`运行中任务已达展示上限（最多 ${MAX_SIDE_LIVE} 条），其余 ${runningMemberJobs.length-MAX_SIDE_LIVE} 条请在对应成员私聊查看`),
+              settledMemberJobs.length>0&&(runningMemberJobs.length>0
+                ?h('details',null,h('summary',null,`已结束后台任务 · ${settledMemberJobs.length}${settledMemberJobs.length>MAX_SIDE_SETTLED?`（显示最近 ${MAX_SIDE_SETTLED} 条）`:''}`),h('div',{className:'rrJobList',style:{marginTop:8}},...visibleSettledJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail}))))
+                :h('div',{className:'rrJobList'},...visibleSettledJobs.map(j=>h(MemberJobItem,{key:j.id,room:r,job:j,now,confirm,fail})),settledMemberJobs.length>MAX_SIDE_SETTLED&&sub(`仅展示最近 ${MAX_SIDE_SETTLED} 条已结束任务`)))),
+            q?div('slab',title(describe(q)+' · '+(q.status==='waiting'&&activeJobs.length?'后台任务等待中':states[q.status])),
             sub(`已发言 ${q.used||0} 次 · 自动唤醒 ${q.autoUsed||0}/${q.autoLimit||r.settings.autoLimit||50} · ${channels[q.channel]||q.channel} · ${levels[q.access]||q.access}`),
             sub('参与者：'+(q.participants||[]).map(name).join('、')),
             q.reason&&sub(q.reason),
