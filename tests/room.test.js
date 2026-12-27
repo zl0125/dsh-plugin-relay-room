@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {createEngine} from '../engine.js'
 import {lookup} from '../lookup.js'
 import {createNative} from '../native.js'
+import {createAnchor} from '../anchor.js'
 import {memberFiles} from '../member-files.js'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -453,6 +454,38 @@ test('reject unconfirmed writes',async t=>{
   const {req}=await setup(t,(_,i)=>String(i))
   await assert.rejects(req('send',{text:'@A change',paths:['x'],access:'write'}))
 })
+test('DSH 0.4 resolves the default environment and preserves old room bindings across upgrades',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'relay-env-'))
+  const main=path.join(dir,'main'),other=path.join(dir,'other')
+  fs.mkdirSync(main);fs.mkdirSync(other)
+  const ws={id:'w',title:'W',path:main,sessionIds:[],async attachSession(id){this.sessionIds.push(id)}}
+  const registry={get:id=>id===ws.id?ws:undefined,list:()=>[ws],archivedSessionIds:[]}
+  const store=createStore({workspaceRegistry:registry},path.join(dir,'private'))
+  t.after(()=>{store.dispose();fs.rmSync(dir,{recursive:true,force:true})})
+  store.enable('w',true)
+  const room=createRoom('w',initial)
+  store.save('w',room)
+  delete ws.path
+  ws.defaultEnvironmentId='env'
+  let root=main
+  registry.environments={mainDirectory(id){assert.equal(id,'env');return root}}
+  assert.equal(store.list()[0].path,main)
+  assert.equal(store.load('w',room.id).id,room.id)
+  const id='relay-room-nav-'+room.id
+  const session={id,header:{cwd:main,agentPreset:'relay-room'}}
+  const ensure=createAnchor({workspaceRegistry:registry,on(){},agents:{get:()=>({id,session,inbox:{nextTurn:[],nextStep:[]}})},
+    sessionQuery:{getListMetadata:()=>({blank:false})},sessionTitle:{get(){},rename(){}}})
+  assert.equal(await ensure(room,main),id)
+  assert.deepEqual(ws.sessionIds,[id])
+  registry.resolveBySession=()=>({id:'another-workspace'})
+  await assert.rejects(ensure(room,main),/其他工作区/)
+  root=other
+  assert.throws(()=>store.cwd('w'),/主目录已变化/)
+  assert.equal(store.list()[0].enabled,false)
+  assert.equal(fs.existsSync(path.join(other,'.relay-room')),false)
+  root=undefined;ws.path=main
+  assert.throws(()=>store.cwd('w'),/缺少主目录/)
+})
 test('member preset is passed to native creation and mount, without changing the default or an existing session',async t=>{
   const modes=[],attached=['anchor'],ws={path:'/w',sessionIds:attached,attachSession:id=>attached.push(id)}
   const ctx={agents:{get(){},list:()=>[],async create({sessionId,meta,setup}){
@@ -657,7 +690,7 @@ test('native adapter reuses an idle avatar, follows native selection and release
     }}
   const hostEvents=new Map(),saved=new Map();let pluginCleanup,selectedPreset='chat'
   const api=createNative({on(k,f){hostEvents.set(k,f);return ()=>hostEvents.delete(k)},effect(fn){pluginCleanup=fn();return ()=>pluginCleanup?.()},
-    workspaceRegistry:{archivedSessionIds:[],get:()=>({path:cwd,sessionIds:[parentSession,sessionId]})},agents:{get:()=>agent,list:()=>[agent]},
+    workspaceRegistry:{archivedSessionIds:[],get:()=>({defaultEnvironmentId:'env',sessionIds:[parentSession,sessionId]}),environments:{mainDirectory:id=>id==='env'?cwd:null}},agents:{get:()=>agent,list:()=>[agent]},
     agentPresets:{presetForSession:()=>selectedPreset},workingDirectory:{get:()=>cwd,host:()=>null},sessionPersistence:{stat:async()=>({header}),list:async()=>[sessionId,sessionId.replace('1-side','2-side'),sessionId.replace(memberId,roomId)].map(id=>({header:{...header,id}})),open:async()=>({read:async seq=>({events:[saved.get(seq)]}),close(){}})},
     modelController:{catalog:async()=>({default:{},groups:[{id:'p',models:[{id:'chosen'}]}]})},attachments:{admitPromptContent:async x=>x}})
   const input={sessionId,parentSession,ownerId:`${roomId}:${memberId}`,workspaceId:'w',cwd,prompt:'group',requestId:'one'}
@@ -697,7 +730,9 @@ test('native adapter reuses an idle avatar, follows native selection and release
         emit(session,{type:'turn/end',data:{turn,reason:{kind:'completed'}}})
         emit(session,{type:'user/message',data:{source:{kind:'user'}}})
       }
-      controller.abort();this.status='idle'
+      if(privateStarted)controller.abort()
+      else void hostEvents.get('workspace/session-stop')({sessionIds:['unrelated',sessionId]})
+      this.status='idle'
     }
     await assert.rejects(api.run({...input,requestId:'cancel-'+privateStarted,signal:controller.signal}),{name:'AbortError'})
     assert.equal(cancelled,1)
@@ -938,12 +973,12 @@ test('cross-workspace ordinary session branch import creates native forked membe
     ['src-sub',{header:{id:'src-sub',cwd:'/ws-b',agentPreset:'standard',origin:'subagent',parentSession:'src-ordinary',isSeeded:true,delegationDepth:1,createdAt:80},events:[{seq:0,type:'turn/end',data:{turn:1}}]}],
   ])
   for(const [id,entry] of observedLogs)stored.set(id,{header:entry.header})
-  const forkedCalls=[],renamed=[],selectedModels=[]
+  const forkedCalls=[],renamed=[],selectedModels=[],childEvents=[]
   const ctx={
     agents:{
       list:()=>[],get:()=>undefined,
       async createFromData(data,{setup}){
-        const agent={id:data.header.id,session:{id:data.header.id,header:data.header},inbox:{nextTurn:[],nextStep:[]},model:{select(sel){selectedModels.push({id:data.header.id,sel})}}}
+        const agent={id:data.header.id,session:{id:data.header.id,header:data.header,append:(...args)=>childEvents.push(args)},inbox:{nextTurn:[],nextStep:[]},model:{select(sel){selectedModels.push({id:data.header.id,sel})}}}
         await setup({on(){return ()=>{}}},agent)
         stored.set(data.header.id,{header:data.header})
         return {agent,async dispose(){}}
@@ -1061,6 +1096,14 @@ test('cross-workspace ordinary session branch import creates native forked membe
   await assert.rejects(call({...target,action:'update_member',targets:['维护'],patch:{reset:true}}),/无效成员配置/)
   const stale=await call(create);ctx.workspaceRegistry.archivedSessionIds.push('src-ordinary')
   await assert.rejects(confirm(stale),/归档/);assert.equal(savedRooms.size,3)
+  assert.equal(childEvents.length,0)
+  ctx.workspaceRegistry.archivedSessionIds.pop()
+  for(const w of workspaces.values())w.defaultEnvironmentId='env-'+w.id
+  ctx.workspaceRegistry.environments={mainDirectory:id=>'/'+id.slice(4)}
+  observedLogs.get('src-ordinary').events.splice(3,1,{seq:3,type:'environment/change',data:{id:'env-ws-b'}})
+  await native.forkMemberSession({sourceSessionId:'src-ordinary',sessionId:`relay-dm-${room.id}-${crypto.randomUUID()}-1-main`,parentSession:room.anchorId,workspaceId:'ws-a',cwd:'/ws-a',member:{},title:'fork'})
+  assert.deepEqual(childEvents,[['environment/change',{id:'env-ws-a'}]])
+  assert.equal(observedLogs.get('src-ordinary').events[3].data.id,'env-ws-b')
 })
 test('client context menus expose workspace create, collapsible session branch import, icons and live refresh',async t=>{
   const fs=await import('node:fs')

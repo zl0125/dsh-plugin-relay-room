@@ -6,7 +6,7 @@ import * as fs from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { isDmId } from './protocol.js'
+import { isDmId, workspaceDirectory } from './protocol.js'
 
 const MiB = 1024 * 1024
 const dshHome = process.env.DSH_HOME?.trim() || path.join(homedir(), '.dsh')
@@ -276,9 +276,10 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
   function workspace(id) {
     check(!closed, '群聊存储已关闭')
     const w = ctx.workspaceRegistry.get(id)
-    check(w && w.id === id && path.isAbsolute(w.path), '工作区未注册')
-    const root = fs.realpathSync.native(w.path)
-    check(stat(root)?.isDirectory() && equal(root, w.path), '工作区丢失或路径已变化')
+    const main = workspaceDirectory(ctx.workspaceRegistry, w)
+    check(w && w.id === id && typeof main === 'string' && path.isAbsolute(main), '工作区未注册')
+    const root = fs.realpathSync.native(main)
+    check(stat(root)?.isDirectory() && equal(root, main), '工作区丢失或路径已变化')
     check(!protectedRoots.some(p => under(root, p) || under(p, root)) &&
       !root.split(path.sep).some(p => /^(\.relay-room|\.dsh|.*\.asar)$/i.test(p)), '工作区与受保护目录重叠')
     return root
@@ -340,6 +341,15 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     check(typeof rid === 'string' && /^[a-z0-9_-]{1,128}$/i.test(rid), '无效群聊编号')
     return db.prepare('SELECT * FROM heads WHERE sid=? AND rid=?').get(b.sid, rid)
   }
+  // Long-lived rooms and their file watchers must not follow a changed main directory.
+  function cwd(wid) {
+    const root = workspace(wid)
+    if (ctx.workspaceRegistry.environments && database(false)) {
+      const saved = db.prepare('SELECT root FROM bindings WHERE wid=?').get(wid)
+      check(!saved || saved.root === root, '工作区主目录已变化，请恢复原主目录后再使用群聊')
+    }
+    return root
+  }
   function roomDir(b, rid, init = false) {
     const rooms = directory(b.dir, 'rooms', init)
     return directory(rooms, hash(rid), init)
@@ -370,10 +380,11 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     })
   }
   function list() {
-    return ctx.workspaceRegistry.list().map(({ id, path, title }) => {
-      const item = { id, title, path, enabled: false, rooms: [] }
+    return ctx.workspaceRegistry.list().map(({ id, title }) => {
+      const item = { id, title, path: '', enabled: false, rooms: [] }
       try {
         const root = workspace(id)
+        item.path = root
         if (!database(false) || !db.prepare('SELECT 1 FROM bindings WHERE wid=?').get(id)) {
           if (stat(root + '/.relay-room')) item.error = '发现未绑定群聊目录，禁止自动接管'
           return item
@@ -699,7 +710,7 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return next
   }
   function deliveredFile(wid, filePath) {
-    const root = workspace(wid)
+    const root = cwd(wid)
     check(typeof filePath === 'string' && filePath.trim() && !filePath.includes('\0') && !/^(?:\\\\|\/\/)/.test(filePath) && filePath.length <= 4096, '无效的交付文件路径')
     const resolved = path.resolve(root, filePath)
     const parts = path.relative(path.parse(resolved).root, resolved).split(path.sep).filter(Boolean)
@@ -710,5 +721,5 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return resolved
   }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd: workspace, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
+  return { list, enable, load, save, cwd, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }

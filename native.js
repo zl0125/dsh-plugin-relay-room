@@ -4,7 +4,7 @@ import {manageKeys} from './room.js'
 const managementFields=Object.fromEntries(manageKeys.map(k=>[k,{type:'boolean'}]))
 const sessionGoals=['create_goal','update_goal','get_goal']
 import {lookupActions} from './lookup.js'
-import {PRESET,ANCHOR_PREFIX,DM_PREFIX,anchorId as makeAnchorId,isDmId,parseDmId,parseAnyDmId} from './protocol.js'
+import {PRESET,ANCHOR_PREFIX,DM_PREFIX,anchorId as makeAnchorId,isDmId,parseDmId,parseAnyDmId,workspaceDirectory,checkSessionOwner} from './protocol.js'
 const privateActions=['members','goal','tell_member',...Object.keys(lookupActions)]
 const avatarActions=[...privateActions,'publish_files']
 function memberHeader(id,h,anchor){
@@ -755,6 +755,7 @@ function capacityHint(session,route){
 }
 export function createNative(ctx) {
   const active = new Map()
+  const directory = ws => workspaceDirectory(ctx.workspaceRegistry, ws)
   let closed = false
   let privateRelayHandler
   function flatten(catalog) {
@@ -821,9 +822,10 @@ export function createNative(ctx) {
     if(!record?.subscriptions?.delete(key))return false
     try{
       const {agent,session}=record,ws=ctx.workspaceRegistry.get(workspaceId)
+      const cwd=directory(ws)
       if(closed||!record.active||agent!==ctx.agents.get(sessionId)||agent.session!==session||session.id!==sessionId||
          !isOrdinarySessionHeader(sessionId,session.header)||sessionPreset(agent)===PRESET||busy(sessionId)||
-         !ws?.path||ws.path!==session.header.cwd||ctx.workingDirectory.get(session)!==ws.path||ctx.workingDirectory.host(session)||
+         !cwd||cwd!==session.header.cwd||ctx.workingDirectory.get(session)!==cwd||ctx.workingDirectory.host(session)||
          !ws.sessionIds.includes(sessionId)||!ws.sessionIds.includes(makeAnchorId(roomId))||ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)||
          ctx.workspaceRegistry.list().filter(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(sessionId)).length!==1||
          typeof agent.ctx.tools.guard!=='function'||typeof text!=='string'||!text.trim())return false
@@ -1063,6 +1065,14 @@ export function createNative(ctx) {
   ctx.effect(()=>{
     const created=ctx.on('agent/created',({agent})=>{attachPrivateTool(agent);attachTemplateTool(agent)})
     const disposed=ctx.on('agent/disposed',({agent})=>{detachPrivateTool(agent);detachTemplateTool(agent)})
+    const stopSessions=ctx.on('workspace/session-stop',async ({sessionIds,sessionId})=>{
+      const stopped=[]
+      for(const id of sessionIds??[sessionId]){
+        const item=active.get(id)
+        if(item){item.abort.abort();stopped.push(item.done)}
+      }
+      await Promise.allSettled(stopped)
+    })
     const switched=ctx.on('session/event',(session,event)=>{
       if(event.type!=='agent-preset/selected')return
       const agent=ctx.agents.get(session.id)
@@ -1074,13 +1084,14 @@ export function createNative(ctx) {
       attachLauncher(agent)
     })
     for(const agent of ctx.agents.list()){attachPrivateTool(agent);attachTemplateTool(agent)}
-    return ()=>{created();disposed();switched();for(const record of [...privateTools.values()])detachPrivateTool(record.agent);for(const record of [...templateTools.values()])detachTemplateTool(record.agent)}
+    return ()=>{created();disposed();switched();stopSessions();for(const record of [...privateTools.values()])detachPrivateTool(record.agent);for(const record of [...templateTools.values()])detachTemplateTool(record.agent)}
   },'relay-room: expose member relay tool in native Session')
   async function privateSession({sessionId, parentSession, workspaceId, cwd, member, title}) {
     if (opening.has(sessionId)) return opening.get(sessionId)
     const task = (async () => {
       const ws = ctx.workspaceRegistry.get(workspaceId)
-      if (closed || !ws || ws.path !== cwd || !sessionId.startsWith('relay-dm-') || !ws.sessionIds.includes(parentSession)) throw Error('私聊工作区已变化')
+      if (closed || !ws || directory(ws) !== cwd || !sessionId.startsWith('relay-dm-') || !ws.sessionIds.includes(parentSession)) throw Error('私聊工作区已变化')
+      checkSessionOwner(ctx.workspaceRegistry,workspaceId,sessionId)
       if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) throw Error('私聊已归档，请先在 DSH 中恢复该会话')
       if(member.fresh&&sessionId.endsWith('-side')&&ws.sessionIds.includes(sessionId+'2'))
         return privateSession({sessionId:sessionId+'2',parentSession,workspaceId,cwd,member,title})
@@ -1117,6 +1128,7 @@ export function createNative(ctx) {
           await agent.whenIdle()
           if(ctx.sessionQuery.getListMetadata(agent.session).blank||agent.session.requestHeader())throw Error('无法初始化私聊')
         }
+        if(directory(ctx.workspaceRegistry.get(workspaceId))!==cwd||!ws.sessionIds.includes(parentSession))throw Error('私聊工作区已变化')
         if(!header)agent.model.select(selection)
         ctx.sessionTitle.rename(agent.session, title)
         await ws.attachSession(sessionId)
@@ -1128,7 +1140,7 @@ export function createNative(ctx) {
   }
   function sourceWorkspaceOf(sessionId){
     const ws=ctx.workspaceRegistry.list().find(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(sessionId))
-    return ws?{id:ws.id,title:ws.title||ws.path,path:ws.path}:null
+    return ws?{id:ws.id,title:ws.title||directory(ws)}:null
   }
   function inspectObserved(sourceSessionId,observed){
     const h=observed.header
@@ -1174,7 +1186,8 @@ export function createNative(ctx) {
     const bySession=new Map()
     for(const w of ctx.workspaceRegistry.list()){
       const rec=ctx.workspaceRegistry.get(w.id)
-      for(const id of rec?.sessionIds||[])bySession.set(id,{workspaceId:w.id,workspaceTitle:w.title||w.path,workspacePath:w.path})
+      const root=directory(rec)
+      for(const id of rec?.sessionIds||[])bySession.set(id,{workspaceId:w.id,workspaceTitle:w.title||root,workspacePath:root})
     }
     const items=[],seen=new Set()
     const push=(h)=>{
@@ -1201,7 +1214,7 @@ export function createNative(ctx) {
     if(opening.has(sessionId))return opening.get(sessionId)
     const task=(async()=>{
       const ws=ctx.workspaceRegistry.get(workspaceId)
-      if(closed||!ws||ws.path!==cwd||!sessionId.startsWith('relay-dm-')||!sessionId.endsWith('-main')||!ws.sessionIds.includes(parentSession))
+      if(closed||!ws||directory(ws)!==cwd||!sessionId.startsWith('relay-dm-')||!sessionId.endsWith('-main')||!ws.sessionIds.includes(parentSession))
         throw Error('群聊工作区或入口已变化')
       if(ctx.workspaceRegistry.archivedSessionIds.includes(sessionId))throw Error('成员会话已归档，请先恢复')
       if(!sourceSessionId||sourceSessionId===sessionId)throw Error('无效的源会话')
@@ -1243,6 +1256,13 @@ export function createNative(ctx) {
           const {agent}=handle
           if(!memberHeader(sessionId,agent.session.header,parentSession))throw Error('分支成员会话类型与预期不符')
           if(ctx.agentPresets.presetForSession&&ctx.agentPresets.presetForSession(agent.session)!==preset)throw Error('分支模式已锁定，请继承来源模式')
+          if(directory(ctx.workspaceRegistry.get(workspaceId))!==cwd||!ws.sessionIds.includes(parentSession))throw Error('分支目标工作区已变化')
+          // A native fork copies the parent's environment even when meta.cwd changes.
+          // Override it on the new child only, before any member turn can run.
+          const inherited=observed.events.findLast(e=>e.seq<=info.atSeq&&e.type==='environment/change')
+          if(ws.defaultEnvironmentId && inherited && inherited.data.id!==ws.defaultEnvironmentId){
+            agent.session.append('environment/change',{id:ws.defaultEnvironmentId})
+          }
           agent.model.select(selection)
           ctx.sessionTitle.rename(agent.session,title)
           await ws.attachSession(sessionId)
@@ -1269,10 +1289,13 @@ export function createNative(ctx) {
     signal.throwIfAborted()
     if (!sessionId || !requestId || !ownerId || !cwd || !workspaceId || !prompt || !!options.provider !== !!options.model) throw new Error('原生会话请求参数不完整')
     const workspace = ctx.workspaceRegistry.get(workspaceId)
-    if (!workspace || workspace.path !== cwd || !parentSession || !workspace.sessionIds.includes(parentSession)) throw new Error('请先将群聊关联至当前工作区')
-    const available = () => !signal.aborted && ctx.workspaceRegistry.get(workspaceId)?.path === cwd &&
-      !ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
-    if (!available() || !workspace.sessionIds.includes(sessionId)) throw new Error('会话已归档或工作区已关闭')
+    if (!workspace || directory(workspace) !== cwd || !parentSession || !workspace.sessionIds.includes(parentSession)) throw new Error('请先将群聊关联至当前工作区')
+    const available = () => {
+      const current=ctx.workspaceRegistry.get(workspaceId)
+      return !signal.aborted && directory(current)===cwd && current.sessionIds.includes(parentSession) &&
+        current.sessionIds.includes(sessionId) && !ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+    }
+    if (!available()) throw new Error('会话已归档或工作区已关闭')
     const stored = await ctx.sessionPersistence.stat(sessionId, { signal })
     const [roomId,memberId]=ownerId.split(':')
     let preset
@@ -1428,13 +1451,14 @@ export function createNative(ctx) {
       const group=h.agentPreset===PRESET&&(id===anchor?!h.parentSession:child||legacy.has(id)&&!h.parentSession)
       const owned=direct&&(sameRoom.suffix==='-main'?memberHeader(id,h,anchor):child||(!h.parentSession&&!sameRoom.suffix))
       if(h.cwd!==cwd||!(owned||group)||(h.isSeeded&&!(owned&&sameRoom?.suffix==='-main')))throw Error('存在无法确认归属的关联会话，已停止解散')
+      checkSessionOwner(ctx.workspaceRegistry,r.workspaceId,id)
       const a=ctx.agents.get(id)
       if(opening.has(id)||active.has(id)||a&&(a.status!=='idle'||hasPending(a)))throw Error('有成员会话正在运行或排队，请先停止')
       ids.push(id)
     }
     return ids.sort((a,b)=>Number(a===anchor)-Number(b===anchor)||a.localeCompare(b))
   }
-  async function memberOwnedSessions({roomId,memberId,generation,cwd,exclude=new Set()}){
+  async function memberOwnedSessions({workspaceId,roomId,memberId,generation,cwd,exclude=new Set()}){
     const anchor=makeAnchorId(roomId)
     const ids=[]
     for(const {header:h} of await ctx.sessionPersistence.list()){
@@ -1443,19 +1467,21 @@ export function createNative(ctx) {
       if(h.cwd!==cwd)continue
       const ok=parsed.suffix==='-main'?memberHeader(id,h,anchor):!h.isSeeded&&h.origin==='side'&&h.parentSession===anchor
       if(!ok)continue
+      checkSessionOwner(ctx.workspaceRegistry,workspaceId,id)
       ids.push(id)
     }
     return ids.sort((a,b)=>a.localeCompare(b))
   }
   async function releaseSessions({workspaceId,cwd,sessionIds,titles={}}){
     const ws=ctx.workspaceRegistry.get(workspaceId)
-    if(closed||!ws||ws.path!==cwd)throw Error('工作区状态已变化')
+    if(closed||!ws||directory(ws)!==cwd)throw Error('工作区状态已变化')
     const released=[]
     for(const id of sessionIds||[]){
       if(!isDmId(id))continue
       const live=ctx.agents.get(id)
       const header=live?.session?.header??(await ctx.sessionPersistence.stat(id))?.header
       if(!header||header.cwd!==cwd)continue
+      checkSessionOwner(ctx.workspaceRegistry,workspaceId,id)
       if(live)detachPrivateTool(live)
       if(!ws.sessionIds.includes(id))await ws.attachSession(id)
       if(live&&titles[id])ctx.sessionTitle?.rename?.(live.session,titles[id])
@@ -1466,7 +1492,7 @@ export function createNative(ctx) {
   // Discover pre-upgrade generations too. Listing must never resume or create an Agent.
   async function pastSessions({workspaceId,cwd,roomId,memberId,generation,includeCurrent=false}){
     const ws=ctx.workspaceRegistry.get(workspaceId),anchor=makeAnchorId(roomId)
-    if(!ws||ws.path!==cwd||!ws.sessionIds.includes(anchor))throw Error('群聊工作区已变化')
+    if(!ws||directory(ws)!==cwd||!ws.sessionIds.includes(anchor))throw Error('群聊工作区已变化')
     const rows=[],archived=new Set(ctx.workspaceRegistry.archivedSessionIds)
     for(const {header:h} of await ctx.sessionPersistence.list()){
       const parsed=parseDmId(h.id)
@@ -1540,7 +1566,7 @@ export function createNative(ctx) {
     try{
       const agent=live||handle.agent
       validate()
-      if(agent.status!=='idle'||hasPending(agent)||agent.session.id!==id||agent.session.header.cwd!==ws.path||!memberHeader(id,agent.session.header,r.anchorId))throw Error('成员会话已变化')
+      if(agent.status!=='idle'||hasPending(agent)||agent.session.id!==id||!ws.sessionIds.includes(id)||agent.session.header.cwd!==directory(ws)||!memberHeader(id,agent.session.header,r.anchorId))throw Error('成员会话已变化')
       agent.model.select({provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})})
     }finally{await handle?.dispose()}
   }

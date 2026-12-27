@@ -1724,6 +1724,10 @@ export function createEngine(store, native, ensure, options = {}) {
       if (ws) { wsId = ws.id; s = open(ws.id, roomId) }
     }
     check(s && wsId, '群聊未开启或已解散')
+    if (native.workspaceSessionIds) {
+      const ids = native.workspaceSessionIds(wsId)
+      check(ids.includes(expectedAnchor) && ids.includes(sessionId), '成员会话或群聊入口已移出原工作区')
+    }
     const r = s.r, from = member(r, memberId, true)
     check(!r.archived && !r.dissolved && !r.dissolving, '群聊已归档或已解散')
     check(!from.removed && from.generation === generation && from.sessionId === sessionId, '此私聊已不再绑定当前群成员')
@@ -2060,7 +2064,7 @@ export function createEngine(store, native, ensure, options = {}) {
     check(!r.dissolved, '此群已解散')
     if (b.action === 'memberSessions') {
       const m = member(r, b.id, true)
-      const ids = await native.memberOwnedSessions?.({ roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
+      const ids = await native.memberOwnedSessions?.({ workspaceId: ws, roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
       return { ids, rev: r.rev, busy: ids.some(id => native.busy?.(id)) }
     }
     if (b.action === 'dissolvePreview' || b.action === 'dissolveStart' || b.action === 'dissolveFinish') return handleDissolve(s, r, ws, b)
@@ -2223,7 +2227,7 @@ export function createEngine(store, native, ensure, options = {}) {
       check(m.removed, '仅可删除已移出的历史成员')
       const mode = b.sessionAction ?? 'none'
       check(['none', 'delete', 'show', 'archive'].includes(mode), '无效的私聊处理方式')
-      deleteSessionIds = await native.memberOwnedSessions?.({ roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
+      deleteSessionIds = await native.memberOwnedSessions?.({ workspaceId: ws, roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
       check(!closed && rooms.get(r.id) === s && !r.dissolving && !r.dissolved && b.rev === r.rev, '群聊已更新，请刷新后重试')
       if (mode === 'none') check(!deleteSessionIds.length, '该历史成员仍有未处理的私聊会话，请刷新后重试')
       if (mode === 'delete') check(!deleteSessionIds.some(id => native.busy?.(id)), '该成员私聊正在运行或排队中，请先停止后再删除')
@@ -2250,7 +2254,7 @@ export function createEngine(store, native, ensure, options = {}) {
     let handledSessions = []
     if (b.action === 'member' && b.patch?.removed && ['show', 'archive'].includes(b.patch.sessionAction)) {
       const m = member(r, b.id, true)
-      const ids = await native.memberOwnedSessions?.({ roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
+      const ids = await native.memberOwnedSessions?.({ workspaceId: ws, roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
       if (ids.length) {
         const titles = { [m.sessionId]: `${m.name}（原「${r.name}」成员）` }
         const released = await native.releaseSessions?.({ workspaceId: ws, cwd: store.cwd(ws), sessionIds: ids, titles }) ?? ids

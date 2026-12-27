@@ -1,7 +1,7 @@
 // A native Workspace row is backed by a real Session, not by a participant.
 // rc.2's sessionListMetadata only clears `blank` on turn/start. The native
 // driver explicitly supports completing a first turn with zero entered steps.
-import { PRESET, anchorId, isAnchorId, isUuid } from './protocol.js'
+import { PRESET, anchorId, isAnchorId, isUuid, workspaceDirectory, checkSessionOwner } from './protocol.js'
 
 const isAnchor = session => session.header.agentPreset === PRESET &&
   isAnchorId(session.id) && !session.header.parentSession && !session.header.isSeeded
@@ -21,8 +21,13 @@ export function createAnchor(ctx) {
   })
 
   async function upsert(room, cwd, sessionId) {
-    const workspace = ctx.workspaceRegistry.get(room.workspaceId)
-    if (!workspace || workspace.path !== cwd) throw Error('群聊导航工作区不匹配')
+    const checkWorkspace = () => {
+      const current = ctx.workspaceRegistry.get(room.workspaceId)
+      if (!current || workspaceDirectory(ctx.workspaceRegistry, current) !== cwd) throw Error('群聊导航工作区不匹配')
+      checkSessionOwner(ctx.workspaceRegistry, room.workspaceId, sessionId)
+      return current
+    }
+    checkWorkspace()
     if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) throw Error('群聊导航已归档，请先在 DSH 恢复该条目')
     const check = agent => {
       if (!isAnchor(agent.session) || agent.id !== sessionId || agent.session.header.cwd !== cwd ||
@@ -59,9 +64,10 @@ export function createAnchor(ctx) {
         await agent.whenIdle()
         if (starters.has(agent) || ctx.sessionQuery.getListMetadata(session).blank || session.requestHeader()) throw Error('未能初始化无模型群聊导航')
       }
+      const current = checkWorkspace()
       const title='👥 群聊 · '+room.name
       if (ctx.sessionTitle.get(session)?.title !== title) ctx.sessionTitle.rename(session,title)
-      if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
+      if (!current.sessionIds.includes(sessionId)) await current.attachSession(sessionId)
       return sessionId
     } finally {
       starters.delete(agent)

@@ -25,6 +25,28 @@ test('only concurrent public participants receive the original Session composer,
   assert.deepEqual(api.memberRequests(room,map),[])
 })
 
+test('public ask renders options without an embedded transcript and submits only to its live carrier',async()=>{
+  const m=member('A'),sent=[],states=[];let cursor=0,current
+  const p=current={sessionId:m.sessionId,key:'ask1',kind:'question',questions:[
+    {id:'a',question:'导出吗？',options:[{label:'导出（推荐）',description:'生成成片'}]},
+    {id:'b',question:'格式',multiSelect:true,options:[{label:'MP4'},{label:'MOV'}]},
+    {id:'c',question:'备注'}],subscribe(){},snapshot:()=>({channel:'waterfall'}),answer:async a=>sent.push(a)}
+  const seat={useSessionStatus:fn=>fn(new Map([[m.sessionId,{pendingInteraction:current}]]))}
+  const h=(type,props,...children)=>({type,props,children})
+  const state=value=>{const i=cursor++;if(!(i in states))states[i]=value;return [states[i],v=>{states[i]=typeof v==='function'?v(states[i]):v}]}
+  const React={useSyncExternalStore:(_,snapshot)=>snapshot(),useRef:v=>state({current:v})[0]}
+  const render=new Function('register','h','state','effect','React',source+'\nreturn PendingMember')(()=>{},h,state,()=>{},React)
+  const node=render({member:m,seat,pending:p}).children[1]
+  function tree(){cursor=1;return node.type(node.props)}
+  function button(label){const walk=n=>n?.type==='button'&&JSON.stringify(n.children).includes(label)?n:n?.children?.map(walk).find(Boolean);return walk(tree()).props}
+  assert.match(JSON.stringify(tree()),/生成成片/);assert.equal(button('提交回答').disabled,true)
+  for(const label of ['导出（推荐）','MP4','MOV'])button(label).onClick()
+  tree().children[2].children.at(-1).children[0].props.onChange({target:{value:'  字幕  '}})
+  const submit=button('提交回答');assert.equal(submit.disabled,false)
+  await Promise.all([submit.onClick(),submit.onClick()]);assert.deepEqual(sent,[{answers:[{id:'a',selected:['导出']},{id:'b',selected:['MP4','MOV']},{id:'c',selected:[],custom:'字幕'}]}])
+  current=undefined;assert.equal(tree(),null)
+})
+
 test('member resource uses native sidebar, retains and releases exactly its Session',async()=>{
   const m=member('A');let cleanup,released=0,address,binding
   const handle={sessionId:m.sessionId,ready:Promise.resolve(),release(){released++}}

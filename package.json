@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-relay-room",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Run multi-agent group chats in DeepSeek Harness with independent answers, shared history and peer review.",
   "author": "zl0125",
   "license": "MIT",
@@ -25,7 +25,7 @@
   },
   "type": "module",
   "engines": {
-    "dsh": "0.3.0-rc.2 || ^0.3.0-rc.4"
+    "dsh": "0.3.0-rc.2 || ^0.3.0-rc.4 || ^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

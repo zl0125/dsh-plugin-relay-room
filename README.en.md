@@ -6,7 +6,7 @@ Run autonomous multi-agent group chats inside a DeepSeek Harness (DSH) workspace
 
 ## Install
 
-Open a workspace and configure at least one model in DSH. Declared compatibility: `0.3.0-rc.2 || ^0.3.0-rc.4` (verified on Windows DSH Desktop `0.3.0-rc.5`). Models and provider credits are supplied by DSH.
+Open a workspace and configure at least one model in DSH. Declared compatibility: `0.3.0-rc.2 || ^0.3.0-rc.4 || ^0.4.0-rc.1`. On DSH 0.4, rooms use the main directory of the workspace's default environment. Changing it does not migrate rooms; restore the original main directory to access them again. Models and provider credits are supplied by DSH.
 
 ```sh
 # Install from GitHub
