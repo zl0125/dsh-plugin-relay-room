@@ -26,25 +26,60 @@ test('only concurrent public participants receive the original Session composer,
 })
 
 test('public ask renders options without an embedded transcript and submits only to its live carrier',async()=>{
-  const m=member('A'),sent=[],states=[];let cursor=0,current
+  const m=member('A'),m2=member('B'),sent=[],states=[];let cursor=0,current
   const p=current={sessionId:m.sessionId,key:'ask1',kind:'question',questions:[
-    {id:'a',question:'导出吗？',options:[{label:'导出（推荐）',description:'生成成片'}]},
+    {id:'a',header:'导出确认',question:'导出吗？',options:[{label:'导出（推荐）',description:'生成成片'}]},
     {id:'b',question:'格式',multiSelect:true,options:[{label:'MP4'},{label:'MOV'}]},
     {id:'c',question:'备注'}],subscribe(){},snapshot:()=>({channel:'waterfall'}),answer:async a=>sent.push(a)}
   const seat={useSessionStatus:fn=>fn(new Map([[m.sessionId,{pendingInteraction:current}]]))}
   const h=(type,props,...children)=>({type,props,children})
   const state=value=>{const i=cursor++;if(!(i in states))states[i]=value;return [states[i],v=>{states[i]=typeof v==='function'?v(states[i]):v}]}
   const React={useSyncExternalStore:(_,snapshot)=>snapshot(),useRef:v=>state({current:v})[0]}
-  const render=new Function('register','h','state','effect','React',source+'\nreturn PendingMember')(()=>{},h,state,()=>{},React)
-  const node=render({member:m,seat,pending:p}).children[1]
+  const render=new Function('register','h','state','effect','React',source+'\nreturn {PendingMember,MemberInteractions}')(()=>{},h,state,()=>{},React)
+  const node=render.PendingMember({member:m,seat,pending:p})
   function tree(){cursor=1;return node.type(node.props)}
-  function button(label){const walk=n=>n?.type==='button'&&JSON.stringify(n.children).includes(label)?n:n?.children?.map(walk).find(Boolean);return walk(tree()).props}
-  assert.match(JSON.stringify(tree()),/生成成片/);assert.equal(button('提交回答').disabled,true)
-  for(const label of ['导出（推荐）','MP4','MOV'])button(label).onClick()
-  tree().children[2].children.at(-1).children[0].props.onChange({target:{value:'  字幕  '}})
+  function findNode(root,pred){if(!root||typeof root!=='object')return null;if(pred(root))return root;return root.children?.map(c=>findNode(c,pred)).find(Boolean)||null}
+  function button(label){return findNode(tree(),n=>n.type==='button'&&JSON.stringify(n.children).includes(label)).props}
+  // Step 1: shows one question per page like DSH QuestionComposer, with pager 1 / 3
+  assert.equal(tree().props.className,'rrAskCard')
+  assert.ok(findNode(tree(),n=>n.props?.className==='rrAskBody'))
+  assert.ok(findNode(tree(),n=>n.props?.className==='rrAskFoot'))
+  assert.match(JSON.stringify(tree()),/1 \/ 3/)
+  assert.match(JSON.stringify(tree()),/生成成片/)
+  assert.equal(button('下一步').disabled,true)
+  button('导出（推荐）').onClick()
+  assert.equal(button('下一步').disabled,false)
+  button('下一步').onClick()
+  // Step 2: multi-select question (2 / 3)
+  assert.match(JSON.stringify(tree()),/2 \/ 3/)
+  button('MP4').onClick();button('MOV').onClick()
+  button('下一步').onClick()
+  // Step 3: custom text question (3 / 3)
+  assert.match(JSON.stringify(tree()),/3 \/ 3/)
+  findNode(tree(),n=>n.type==='input'&&n.props?.['aria-label']==='备注').props.onChange({target:{value:'  字幕  '}})
   const submit=button('提交回答');assert.equal(submit.disabled,false)
   await Promise.all([submit.onClick(),submit.onClick()]);assert.deepEqual(sent,[{answers:[{id:'a',selected:['导出']},{id:'b',selected:['MP4','MOV']},{id:'c',selected:[],custom:'字幕'}]}])
   current=undefined;assert.equal(tree(),null)
+
+  // MemberInteractions matches DSH minimize toggle and switches between multiple pending members via tabs
+  const p2={sessionId:m2.sessionId,key:'ask2',kind:'question',questions:[{id:'x',question:'确认配色？',options:[{label:'深色'}]}],subscribe(){},snapshot:()=>({channel:'waterfall'}),answer:async()=>{}}
+  const multiSeat={useSessionStatus:fn=>fn(new Map([[m.sessionId,{pendingInteraction:p}],[m2.sessionId,{pendingInteraction:p2}]]))}
+  const room={id,members:[m,m2],live:[{id:m.id,channel:'public'},{id:m2.id,channel:'public'}]}
+  current=p;cursor=0;states.length=0
+  const host1=render.MemberInteractions({room,seat:multiSeat})
+  assert.equal(host1.props.className,'rrAskHost')
+  assert.equal(host1.props.style,undefined)
+  assert.equal(host1.children[0].props.className,'rrAskTabs')
+  assert.equal(host1.children[1].props.member.name,'A')
+  // Toggle minimize -> rrAskMinimized (restores composer, collapses card to header bar)
+  host1.children[1].props.toggleMinimize();cursor=0
+  const hostMin=render.MemberInteractions({room,seat:multiSeat})
+  assert.equal(hostMin.props.className,'rrAskHost rrAskMinimized')
+  assert.equal(hostMin.children[1].props.minimized,true)
+  // Switch active tab to member B
+  hostMin.children[0].children[1].props.onClick();cursor=0
+  const hostB=render.MemberInteractions({room,seat:multiSeat})
+  assert.equal(hostB.children[1].props.member.name,'B')
 })
 
 test('member resource uses native sidebar, retains and releases exactly its Session',async()=>{
