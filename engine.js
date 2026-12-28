@@ -1,7 +1,7 @@
 import { randomUUID as uuid } from 'node:crypto'
 import path from 'node:path'
 import {
-  check, str, number, member, resolve, resolveDelivery, visible, context, broadcast, settings, memberBoolKeys, manageKeys, management,
+  check, str, number, member, resolve, resolveDelivery, visible, context, broadcast, buildWakeDisplay, settings, memberBoolKeys, manageKeys, management,
   createRoom, addMember, uniqueMemberName, updateMember, deleteMember, ranges, fileMode,
   directory, rosterPrompt, currentGoal, goalView, setGoal, roomLimit, recordSync, syncLimits,
   readable, frozen, privateAddress, addresses, extractMemberMentions, minPolicy, policyLevels,
@@ -927,11 +927,11 @@ export function createEngine(store, native, ensure, options = {}) {
       const sessionId = await bind(s, m)
       if (!valid()) return
       const triggerSummary = (events || []).map(({ kind, seq, text }) => ({ kind, seq, text: String(text || '').slice(0, 320) }))
-      const data = { ...context(r, m, q, cut, estimate, {}, { events: triggerSummary, access: effectiveAccess, nativeTools: canNativeTools() }), cut, isolated: frozen(q) }
+      const data = { ...context(r, m, q, cut, estimate, {}, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }), cut, isolated: frozen(q) }
       const liveCan = readable(r, m, q)
       const images = []
       const reqRow = r.messages[q.seq - 1]
-      const imageIds = new Set(reqRow?.fileIds || [])
+      const imageIds = new Set(data.currentRequestDelivered ? [] : (reqRow?.fileIds || []))
       for (const event of events || []) {
         const row = r.messages[event.seq - 1]
         if (row?.author === 'user' && liveCan(row) && row.seq <= cut) for (const fid of row.fileIds || []) imageIds.add(fid)
@@ -1009,11 +1009,11 @@ export function createEngine(store, native, ensure, options = {}) {
           turnState.registeredJobWatch || (q.channel === 'public' && (nativeToolCalls > 0 || hasSideEffects || tools.length > 0)),
         prepareContext: capacity => {
           check(valid(), '本次群聊请求已取消')
-          if (q.channel === 'public') Object.assign(data, context(r, m, q, cut, estimate, capacity, { events: triggerSummary, access: effectiveAccess, nativeTools: canNativeTools() }))
+          if (q.channel === 'public') Object.assign(data, context(r, m, q, cut, estimate, capacity, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }))
           return data.prompt
         },
         onActivity(names) { if (valid()) { handle.activity = [...new Set(names)].slice(0, 5).join('、'); s.version++ } },
-        display: { from: reqRow?.name || '你', text: reqRow?.text || '', channel: q.channel },
+        display: buildWakeDisplay(r, q, events, data.can),
         nativeTools: canNativeTools, canAsk:()=>valid()&&q.status==='running'&&!m.muted, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q),
         onDelta(text) { if (valid()) { handle.text = turnState.silent ? '' : text; s.version++ } },
         supplements: after => {

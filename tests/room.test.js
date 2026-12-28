@@ -246,10 +246,24 @@ async function setup(t,fn,extra={}){
   async function end(){await new Promise(resolve=>setImmediate(resolve));await req('get');return r.run.status}
   return {runs,r,req,end}
 }
-test('route at start only, remove duplicates, honor escaped @ and ACL',()=>{
+test('route @ anywhere in human message, remove duplicates, ignore code/quotes/emails/escaped @, and honor ACL',()=>{
   const r=createRoom('w',initial)
-  assert.deepEqual(route(r,{text:'@B @B 你问 @A'}).ids,[r.members[1].id])
+  // Anywhere @ wakes only mentioned members and deduplicates
+  assert.deepEqual(route(r,{text:'帮我看看 @A'}).ids,[r.members[0].id])
+  assert.equal(route(r,{text:'帮我看看 @A'}).text,'帮我看看 @A')
+  assert.deepEqual(route(r,{text:'@B @B 你问 @A'}).ids,[r.members[1].id,r.members[0].id])
+  assert.deepEqual(route(r,{text:'帮我看看 @A 和 @A 的方案'}).ids,[r.members[0].id])
+  assert.deepEqual(route(r,{text:'大家一起看下 @all'}).ids,[r.members[0].id,r.members[1].id])
+  // Code blocks, inline code, blockquotes, email/identifiers, unknown @pkg, and escaped \@ do not trigger targeted routing
+  assert.deepEqual(route(r,{text:'检查 `@A` 这段代码'}).ids,[r.members[0].id,r.members[1].id])
+  assert.equal(route(r,{text:'检查 `@A` 这段代码'}).explicit,false)
+  assert.equal(route(r,{text:'```\n@A\n```\n请大家看下'}).explicit,false)
+  assert.equal(route(r,{text:'> @A 上次说的\n大家怎么看'}).explicit,false)
+  assert.equal(route(r,{text:'发给 test@A.com 和 @deepseek-ai/dsh-workspace'}).explicit,false)
+  assert.equal(route(r,{text:'帮我看看 \\@A'}).explicit,false)
+  assert.equal(route(r,{text:'帮我看看 \\@A'}).text,'帮我看看 @A')
   assert.equal(route(r,{text:'\\@A',targets:['B']}).text,'@A')
+  // Unknown leading @ still errors immediately
   assert.throws(()=>route(r,{text:'@Z 1'}))
   for(const channel of ['public','direct','public'])broadcast(r,'x',{channel})
   addMember(r,{member:{name:'C'},history:'selected',ranges:'1-2'})

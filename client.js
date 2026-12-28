@@ -2127,13 +2127,30 @@ window.__ModuleLoader__.load({
             else rest=rest.replace(/^[\s,，:：、]+/u,'').replace(/^[和与及跟]\s*(?=[@＠])/u,'');
           }
           const parsed=picked.length?head.slice(0,head.length-rest.length):'';
-          const handles=[...new Set(picked)];
+          const bodyPicked=[];
+          const cleanedBody=rest.replace(/```[\s\S]*?```/g,'\n').replace(/~~~[\s\S]*?~~~/g,'\n').replace(/`[^`\n]*`/g,' ');
+          for(const rawLine of cleanedBody.split(/\r?\n/)){
+            if(rawLine.trimStart().startsWith('>'))continue;
+            for(let i=0;i<rawLine.length;i++){
+              const ch=rawLine[i];
+              if(ch!=='@'&&ch!=='＠')continue;
+              if(i>0&&(rawLine[i-1]==='\\'||/[a-zA-Z0-9._-]/.test(rawLine[i-1])))continue;
+              const subRest=rawLine.slice(i+1);
+              const hit=names.find(n=>subRest.toLowerCase().startsWith(n.toLowerCase())&&!/[a-z0-9_-]/i.test(subRest[n.length]||''));
+              if(!hit)continue;
+              bodyPicked.push(hit.toLowerCase());
+              i+=hit.length;
+            }
+          }
+          const leadingHandles=[...new Set(picked)];
+          const handles=[...new Set([...picked,...bodyPicked])];
           const change=v=>{setSendError('');edit(v);if(v)drafts.set(key,v);else drafts.delete(key)};
           const inAll=m=>!m.muted;
           function pickHandle(handle){
             const keyH=handle.toLowerCase();
-            const selected=[...new Set(handles.flatMap(n=>n==='all'?members.filter(inAll).map(m=>m.handle.toLowerCase()):[n]))];
-            const next=!keyH?[]:keyH==='all'?(handles.includes('all')?[]:['all']):toggle(selected,keyH);
+            if(keyH&&keyH!=='all'&&!leadingHandles.includes(keyH)&&bodyPicked.includes(keyH)){box.current?.focus();return}
+            const selected=[...new Set(leadingHandles.flatMap(n=>n==='all'?members.filter(inAll).map(m=>m.handle.toLowerCase()):[n]))];
+            const next=!keyH?[]:keyH==='all'?(leadingHandles.includes('all')?[]:['all']):toggle(selected,keyH);
             if(opinionOnly)setOpinionOnly(false);
             const rawTail=text.trimStart().slice(parsed?.length||0);
             const tail=/^[@＠]\s*$/u.test(rawTail)?'':rawTail;
@@ -2302,16 +2319,16 @@ window.__ModuleLoader__.load({
           const query=(suggestions?.[1]??'').toLowerCase();
           const activeParticipants=members.filter(m=>!m.muted&&m.participate!==false);
           const pendingInboxIds=Object.entries(r.inboxes||{}).filter(([,v])=>v?.length>0).map(([k])=>k);
-          const hasMidMention=!parsed&&members.some(m=>new RegExp('[@＠]'+m.handle.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?![a-z0-9_-])','i').test(text));
+          const mutedMentions=handles.filter(x=>x!=='all').map(x=>members.find(m=>m.handle.toLowerCase()===x)).filter(m=>m?.muted);
           const downgradeNote=textDowngraded?` 已因消息内容自动收紧为「${levels[effective]}」。`:'';
           const routeHint=isPrivateCmd?'请点击成员头像进入私聊'
             :opinionOnly?'仅记录到群聊，不通知任何成员。'
             :collecting?'暂存文字或文件资料，暂不召集成员；完成后点「开始讨论」。'
             :awaitingHumanIsolated?'成员正在等待你拍板（独立作答隔离仍保持中）：可直接发送回复，不会提前向其他未答成员公开同批答案。'
             :isolatedRunning?'当前独立作答尚未结束，请等待完成或先停止。'
+            :mutedMentions.length?`点名包含已静音成员（${mutedMentions.map(m=>'@'+m.name).join('、')}），请先取消静音或调整点名。`
             :handles.includes('all')?`送达全部未静音成员（${members.filter(inAll).length} 位），各自决定是否发言${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
-            :parsed?`送达 ${handles.map(x=>'@'+(members.find(m=>m.handle.toLowerCase()===x)?.name||x)).join('、')}${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
-            :hasMidMention?`未在句首写 @：将送达全部参与成员（${activeParticipants.length} 位）；若只想定向发送，请将 @ 放在开头。${downgradeNote}`
+            :handles.length?`送达 ${handles.map(x=>'@'+(members.find(m=>m.handle.toLowerCase()===x)?.name||x)).join('、')}${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
             :`未写 @：送达全部参与成员（${activeParticipants.length} 位），各自判断是否发言${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`;
           const optChip=opinionOnly?'仅记录':collecting?'暂存资料':isolated?'独立作答':'群聊选项';
           const policyPanel=picking==='policy'&&pub&&!locked&&!opinionOnly&&div('rrChoices',
@@ -2341,7 +2358,7 @@ window.__ModuleLoader__.load({
               h('div',{className:'scroll',ref:scroll,onScroll:e=>{const n=e.currentTarget;bottom.current=n.scrollHeight-n.clientHeight-n.scrollTop<55;if(bottom.current)more(false)}},
                 div('flow',list.length>limit&&btn('加载更早记录',e=>{const n=scroll.current;const old=n.scrollHeight;show(limit+100);requestAnimationFrame(()=>{n.scrollTop+=n.scrollHeight-old})}),
                   !list.length&&!streams.length&&div('center',div('stack groupEmpty',h('h2',null,pub?r.name:`与 ${name(id)} 交流`),
-                    sub(pub?'直接发消息即可由全体参与成员自主判断回应；句首写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),
+                    sub(pub?'直接发消息即可由全体参与成员自主判断回应；消息中写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),
                     pub&&div('hint row',div('grow',effective==='project'?h(Fragment,null,'当前工具权限为「',h('strong',{className:'accent'},'允许执行'),'」（可读写工作区并调用成员原生工具）；若仅讨论或粘贴外部材料，可先切换为只读检查。'):`当前工具权限：${levels[effective]||'受限'}`),effective==='project'&&btn('切为只读检查',()=>setPolicy('inspect'),'bare accent',busy),btn('切换权限',()=>expand('policy'),'bare',busy)),
                      pub&&div('row emptyPeople',...members.map(m=>h('div',{className:'tile',key:m.id},face(r,m,fail,view),btn('@'+m.name,()=>pickHandle(m.handle),'caption',false,{title:'@ '+m.name}))),div('tile',btn('＋',()=>view('add'),'tileAdd',false,{'aria-label':'添加成员'}),sub('添加'))))),
                   ...list.slice(-limit).map(message),...streams.map(x=>h('article',{key:'live'+x.id,className:'msg'},by(x.id)&&face(r,by(x.id),fail,view),div('grow',row(title(name(x.id)),sub(x.activity?'正在调用 '+x.activity:'思考中…'),x.activity&&isDmId(by(x.id)?.sessionId)&&btn('查看原生工具',()=>openMemberTools(by(x.id).sessionId),'bare accent')),markdown(x.text,true)))))),
@@ -2369,9 +2386,9 @@ window.__ModuleLoader__.load({
                     ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
                   queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>{if(!sending.current){setSendError('');queue(queued.filter((_,j)=>i!==j))}}})),queued.some(isImageFile)&&sub('图片随群聊加密保存 · 合计最多 8 MiB')),
                   area(text,change,collecting?'输入要暂存的资料段…':live?'随时补充消息，或 @ 指定成员…':pub?'输入消息（不写 @ 由全员接收并自主判断）…':'输入单聊消息…',{ref:box,rows:2,className:'draft',disabled:!pub&&cannot,onKeyDown:dropdown,maxLength:64000,'aria-label':'消息',onPaste:e=>{if(pub&&!cannot&&!opinionOnly&&e.clipboardData.files.length){e.preventDefault();stage(e.clipboardData.files)}},onDragOver:e=>{if(pub&&!cannot&&!opinionOnly)e.preventDefault()},onDrop:e=>{if(pub&&!cannot&&!opinionOnly&&e.dataTransfer.files.length){e.preventDefault();stage(e.dataTransfer.files)}}}),
-                  pub&&picking==='members'&&div('sendOptions',btn('全体参与成员',()=>pickHandle(''),!parsed?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
+                  pub&&picking==='members'&&div('sendOptions',btn('全体参与成员',()=>pickHandle(''),!handles.length?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
                     ...members.map(m=>{const on=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn('@'+m.name+(m.muted?' · 静音':m.participate===false?' · 仅@':''),()=>pickHandle(m.handle),on?'sel':'',cannot||(!on&&m.muted),{key:m.id,'aria-pressed':on})}),
-                    reply&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');expand(false);box.current?.focus()},'bare accent',cannot||!parsed,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
+                    reply&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');expand(false);box.current?.focus()},'bare accent',cannot||!handles.length,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
                   staging&&sub(staging),!staging&&sendError&&sub(sendError),
                   policyPanel,optionsPanel,
                   pub&&hasInput&&!staging&&!sendError&&!policyPanel&&!optionsPanel&&h('div',{className:'routeHint',role:'status'},routeHint),
