@@ -1788,16 +1788,33 @@ export function createEngine(store, native, ensure, options = {}) {
     }
   }
 
+  function roomActivity(listed) {
+    const active = new Set(), anchors = []
+    for (const { r, live } of rooms.values()) {
+      if (!r.anchorId || r.dissolved || r.archived) continue
+      anchors.push(r.anchorId)
+      if (live.size || r.jobWatches?.some(w => w.status === 'active') ||
+          native.memberJobs?.(r, { firstLive: true }).some(j => j.status === 'running' || j.status === 'stopping')) {
+        active.add(r.anchorId)
+      }
+    }
+    // Persisted watches can be active before the first scheduler sweep after restart.
+    for (const ws of listed) if (ws.enabled) for (const item of ws.rooms || []) {
+      if (!rooms.has(item.id) && item.anchorId && !item.archived && !item.dissolved && item.activeJobWatches > 0) {
+        active.add(item.anchorId)
+      }
+    }
+    return { active: [...active], anchors }
+  }
+
   const globalActions = {
     activeRooms() {
-      return [...rooms.values()].filter(s => s.r.anchorId && !s.r.dissolved && !s.r.archived && s.live.size).map(s => s.r.anchorId)
+      return roomActivity(store.list?.() || []).active
     },
     roomIndex() {
-      const linked = [...rooms.values()].filter(s => s.r.anchorId && !s.r.dissolved && !s.r.archived)
-      const active = linked.filter(s => s.live.size).map(s => s.r.anchorId)
       const listed = store.list?.() || []
       const stamp = listed.map(w => `${w.id}:${w.enabled ? 1 : 0}:${(w.rooms || []).map(x => `${x.id}=${x.name}@${x.archived ? 1 : 0}`).join(',')}`).join('|') + `#r${releasedSet.size}`
-      return { active, anchors: linked.map(s => s.r.anchorId), stamp }
+      return { ...roomActivity(listed), stamp }
     },
     async importCandidates(b, ws) {
       const rows = await native.importCandidates?.() || []

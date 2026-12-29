@@ -365,7 +365,7 @@
           async function upload(file,copy=false){
             if(!file)return;
             load(true);try{
-              if(copy){
+              if(copy||documentCopy(file)){
                 if(await confirm('公开分享文档副本？',file.name+' · 加密保存，含隐藏工作表及现有公式缓存。'))await act('shareReference',{document:await readImageFile(file,'document')},'已分享文档');
                 return;
               }

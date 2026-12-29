@@ -226,7 +226,7 @@ export function addresses(r,raw){
   const names=['all',...r.members.map(m=>m.handle)].sort((a,b)=>b.length-a.length)
   const bodyNames=['all',...r.members.filter(m=>!m.removed).map(m=>m.handle)].sort((a,b)=>b.length-a.length)
   const tokens=[]
-  while(/^[@＠]/u.test(text)){
+  while(/^[@＠]/u.test(text)&&!/^@"(?:[a-z]:[\\/]|\/|\\\\)/i.test(text)){
     const rest=text.slice(1),name=names.find(n=>rest.toLowerCase().startsWith(n.toLowerCase())&&!/[a-z0-9_-]/i.test(rest[n.length]||''))
     check(name,`未找到成员 ${rest.split(/[\s，,。？?、]/u)[0]}，请检查点名`)
     if(name!=='all')resolve(r,name)
@@ -236,7 +236,7 @@ export function addresses(r,raw){
     if(/^\s*、/u.test(text)){text='@'+text.replace(/^\s*、\s*/u,'');continue}
     text=text.replace(/^[\s,，:：]+/u,'');break
   }
-  const cleaned=text.replace(/```[\s\S]*?```/g,'\n').replace(/~~~[\s\S]*?~~~/g,'\n').replace(/`[^`\n]*`/g,' ')
+  const cleaned=text.replace(/@"(?:[a-z]:[\\/]|\/|\\\\)[^"\r\n]*"/gi,' ').replace(/```[\s\S]*?```/g,'\n').replace(/~~~[\s\S]*?~~~/g,'\n').replace(/`[^`\n]*`/g,' ')
   for(const rawLine of cleaned.split(/\r?\n/)){
     if(rawLine.trimStart().startsWith('>'))continue
     for(let i=0;i<rawLine.length;i++){
@@ -363,7 +363,7 @@ export function resolveDelivery(r,b){
   check(channel==='public'||(!fileIds.length&&!b.replyTo),'私聊不能自动携带群资料或引用')
   return {
     ids, channel, access, paths:access==='chat'?[]:paths,
-    text:text.replace(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\\([@＠])/g,(m,code,at)=>code??at),
+    text:text.replace(/(@"(?:[a-zA-Z]:[\\/]|\/|\\\\)[^"\r\n]*"|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\\([@＠])/g,(m,code,at)=>code??at),
     isolated:Boolean(group&&b.isolated),
     explicit, fileIds,
   }

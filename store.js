@@ -512,8 +512,19 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
         }
       }
       return paths.map((p,i)=>{
-        const found=matches.get(p)
-        check(!found||found.length===1,'文件未找到或存在同名文件，请用户指定工作区相对路径（根目录用 ./文件名）')
+        let found=matches.get(p)
+        if(found){
+          check(found.length,`工作区未找到「${p}」。请将文件放入当前工作区，再从群文件分享相对路径；上传副本仅支持图片和 PDF、XLSX、CSV、TXT、MD（最多 8 MiB）。`)
+          if(selected&&found.length>1){
+            const item=selected[i]
+            found=found.filter(relative=>{
+              const info=stat(path.join(b.root,relative))
+              return info?.size===item.size&&Math.abs(info.mtimeMs-item.lastModified)<2
+            })
+            check(found.length,`工作区内的「${p}」与所选文件大小或修改时间不符，请重新选择或在群文件中填写相对路径。`)
+          }
+          check(found.length===1,`「${p}」存在多个同名匹配，请在群文件中填写相对路径，例如 ${found[0].includes(path.sep)?found[0]:'./'+p}。`)
+        }
         const file=original(b.root,found?found[0]:p.replace(/^\.[\\/]/,''))
         if(selected){
           const info=stat(file),item=selected[i]

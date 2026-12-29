@@ -566,6 +566,15 @@ test('clipboard images bypass workspace scans and survive collect, encryption an
   const op=(action,b={})=>api.rpc({workspaceId:'w',roomId:r.id,rev:r.rev,opId:crypto.randomUUID(),action,...b})
   const image={kind:'image',name:'image.png',base64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='}
   assert.throws(()=>store.references('w',['image.png'],true),/未找到/)
+  const locations=['one','two'].map(folder=>{
+    fs.mkdirSync(path.join(ws.path,folder));return path.join(ws.path,folder,'同名.js')
+  })
+  fs.writeFileSync(locations[0],'a');fs.writeFileSync(locations[1],'bb')
+  const selected=[{size:2,lastModified:Math.floor(fs.statSync(locations[1]).mtimeMs)}]
+  assert.equal(store.references('w',['同名.js'],true,selected)[0].path,'two/同名.js')
+  fs.copyFileSync(locations[1],locations[0])
+  for(const file of locations)fs.utimesSync(file,1700000000,1700000000)
+  assert.throws(()=>store.references('w',['同名.js'],true,[{size:2,lastModified:1700000000000}]),/同名匹配/)
   store.references=()=>{throw Error('unexpected workspace scan')}
   await assert.rejects(op('send',{attachments:[{...image,base64:'AAAA'}]}),/有效/)
   await assert.rejects(op('send',{channel:'private',attachments:[image]}),/私聊/)

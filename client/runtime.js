@@ -44,8 +44,29 @@
           }
         }
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
-        const referenceNotice='选择图片会保存加密副本；其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
+        const referenceNotice='图片和支持的文档（PDF、XLSX、CSV、TXT、MD，合计最多 8 MiB）可加密保存副本。其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
         const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
+        const documentCopy=f=>!isImageFile(f)&&f.size<=8*1024*1024&&/\.(pdf|xlsx|csv|txt|md)$/i.test(f.name);
+        // Resolve while the native drop still owns the File objects. Never infer a host path from a filename.
+        function draftFiles(files,items){
+          const entries=Array.from(items||[]).filter(item=>item.kind==='file');
+          return Array.from(files,(file,i)=>{
+            const directory=entries[i]?.webkitGetAsEntry?.()?.isDirectory===true;
+            if(!directory&&(/^(image\/(png|jpeg|webp|gif))$/i.test(file.type)||/\.(png|jpe?g|webp|gif)$/i.test(file.name)))return file;
+            const path=globalThis.__DSH_HOST_PATHS__?.pathFor?.(file);
+            if(!path){
+              if(directory)throw Error('无法获取文件夹路径，请在 DSH 桌面端拖入本地文件夹。');
+              if(!documentCopy(file))throw Error(`无法取得「${file.name}」的本机路径，请在桌面端拖入，或从群文件分享工作区相对路径。`);
+              return file;
+            }
+            if(!/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path)||/["\r\n\0]/.test(path))throw Error('无法引用此路径，请检查文件名。');
+            return {hostPath:path,name:file.name,directory};
+          });
+        }
+        function withDraftPaths(text,queued){
+          const refs=queued.filter(f=>f.hostPath).map(f=>'@"'+f.hostPath+'"');
+          return refs.length?[text,refs.join(' ')].filter(Boolean).join('\n'):text;
+        }
         function readImageFile(file,kind='image'){
           return new Promise((resolve,reject)=>{
             if(!file.size||file.size>8*1024*1024)return reject(Error('附件为空或超过 8 MiB'));

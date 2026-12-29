@@ -1573,7 +1573,7 @@ export function createNative(ctx) {
   function jobsService(){
     return ctx.get?.('jobs') ?? ctx.jobs ?? null
   }
-  function memberJobs(room){
+  function memberJobs(room,{firstLive=false}={}){
     const svc=jobsService()
     if(!svc||typeof svc.list!=='function'||!room?.members?.length)return []
     const out=[],seen=new Set()
@@ -1585,6 +1585,11 @@ export function createNative(ctx) {
         for(const j of rows){
           if(!j||j.owner!==sid||seen.has(j.id))continue
           seen.add(j.id)
+          // Sidebar only needs a presence check, not job details or sorted history.
+          if(firstLive){
+            if(j.status==='running'||j.status==='stopping')return [{status:j.status}]
+            continue
+          }
           out.push({
             id:String(j.id),
             kind:String(j.kind||'job'),

@@ -246,6 +246,7 @@ test('persisted active jobWatch automatically recovers after host restart via sw
     const cur = await api1.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
     if (cur.run?.status === 'waiting') break
   }
+  assert.deepEqual((await api1.rpc({ action: 'roomIndex' })).active, [created.anchorId])
   await api1.dispose()
   store1.dispose()
 
@@ -267,6 +268,7 @@ test('persisted active jobWatch automatically recovers after host restart via sw
   const api2 = createEngine(store2, native2, async r => 'relay-room-nav-' + r.id, { autoWatch: false })
   t.after(async () => { await api2.dispose(); store2.dispose(); fs.rmSync(base, { recursive: true, force: true }) })
 
+  assert.deepEqual((await api2.rpc({ action: 'roomIndex' })).active, [created.anchorId])
   await api2.sweepJobWatches()
   for (let i = 0; i < 40; i++) {
     await new Promise(ok => setTimeout(ok, 15))
@@ -601,6 +603,10 @@ test('memberJobs aggregates per-member DSH background jobs with owner fence, non
   assert.equal(v1.memberJobs[0].memberName, '音画制作师')
   assert.equal(v1.memberJobs[1].id, 'pwsh-done-2')
   assert.equal(v1.memberJobs[1].memberName, '总导演')
+  assert.deepEqual((await api.rpc({ action: 'roomIndex' })).active, [created.anchorId])
+  jobsById.get('pwsh-live-1').status = 'stopping'
+  assert.deepEqual(await api.rpc({ action: 'activeRooms' }), [created.anchorId])
+  jobsById.get('pwsh-live-1').status = 'running'
   // Etag stays unchanged when jobs are unchanged
   assert.equal(await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id, since: v1.etag }), null)
 
@@ -626,4 +632,5 @@ test('memberJobs aggregates per-member DSH background jobs with owner fence, non
   const v2 = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id, since: v1.etag })
   assert.ok(v2)
   assert.equal(v2.memberJobs.find(x => x.id === 'pwsh-live-1').status, 'killed')
+  assert.deepEqual((await api.rpc({ action: 'roomIndex' })).active, [])
 })
