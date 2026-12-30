@@ -218,7 +218,6 @@
         function replyBody(text,props){
           return h(ReplyMarkdown,{text,...props});
         }
-        let preferredWidth, widthWrite=Promise.resolve();
         function HistoryRail({list,scroll,find,limit}){
           const turns=list.filter(m=>m.author==='user');
           const [current,setCurrent]=state(0),[expanded,expand]=state(false),menu=ref(null);
@@ -249,39 +248,8 @@
             btn(Array.from({length:size},(_,i)=>h('i',{key:i,className:i===index?'current':''})),()=>expand(true),'ticks',false,{'aria-label':`对话历史，第 ${selected+1} / ${count} 条`,'aria-expanded':expanded}),
             expanded&&h('div',{className:'historyList',ref:menu},sub(`对话历史 · ${count} 条提问与补充`),...turns.map((x,i)=>btn(h(Fragment,null,h('small',null,`#${x.seq} · ${time(x.at)}`),h('span',null,x.text||'附件')),()=>{expand(false);find(x.seq)},'bare',false,{key:x.seq,'aria-current':i===selected,title:x.text.slice(0,300)}))));
         }
-        function ChatColumn({children,fail}){
-          const [width,setWidth]=state(preferredWidth??820),drag=ref(null),column=ref(null);
-          effect(()=>{
-            let mounted=true;
-            if(preferredWidth==null)rpc({action:'chatWidth'}).then(n=>{
-              if(mounted&&!drag.current&&preferredWidth==null){preferredWidth=n;setWidth(n)}
-            }).catch(e=>{if(mounted)fail(e.message)});
-            return ()=>{mounted=false};
-          },[]);
-          const fit=()=>Math.min(8192,Math.max(360,column.current.clientWidth-48));
-          const clamp=n=>Math.max(360,Math.min(fit(),Math.round(n)));
-          function save(n){
-            preferredWidth=n;setWidth(n);
-            widthWrite=widthWrite.then(()=>rpc({action:'chatWidth',width:n})).catch(e=>fail('群聊宽度未保存：'+e.message));
-          }
-          const grip=(edge,sign)=>h('div',{className:'rrGrip',role:'separator',tabIndex:0,key:edge,
-            'aria-label':`调整群聊宽度（${sign<0?'左':'右'}）`,'aria-orientation':'vertical','aria-valuemin':360,'aria-valuemax':8192,'aria-valuenow':width,'aria-valuetext':width+' px',
-            title:'拖动调整群聊宽度 · 双击恢复默认 · 方向键微调',style:{[edge]:`max(${sign<0?20:0}px,calc((100% - var(--rr-fit)) / 2 - 12px))`},
-            onPointerDown:e=>{
-              if(e.button!==0||drag.current)return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              drag.current={id:e.pointerId,x:e.clientX,start:Math.min(width,fit()),before:width};
-            },
-            onPointerMove:e=>{const d=drag.current;if(d?.id===e.pointerId)setWidth(clamp(d.start+2*sign*(e.clientX-d.x)))},
-            onPointerUp:e=>{const d=drag.current;if(d?.id!==e.pointerId)return;drag.current=null;
-              if(e.clientX!==d.x)save(clamp(d.start+2*sign*(e.clientX-d.x)));else setWidth(d.before)},
-            onLostPointerCapture:e=>{if(drag.current?.id===e.pointerId){setWidth(drag.current.before);drag.current=null}},
-            onDoubleClick:()=>save(820),onKeyDown:e=>{
-              if(!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(e.key))return;
-              e.preventDefault();e.stopPropagation();
-              save(e.key==='Enter'?820:e.key==='Home'?360:e.key==='End'?fit():clamp(Math.min(width,fit())+sign*(e.key==='ArrowLeft'?-1:1)*(e.shiftKey?64:16)));
-            }});
-          return h('div',{ref:column,className:'column rrSized',style:{'--rr-width':width+'px'}},children,grip('left',-1),grip('right',1));
+        function ChatColumn({children}){
+          return h('div',{className:'column rrSized'},children);
         }
         // The native right dock only exists for the foreground Conversation.
         const managerKind='relay-room-manager', managerId=panel+'/manager';

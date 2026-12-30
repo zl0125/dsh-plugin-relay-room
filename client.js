@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
 .rr7 .rrDiffRow code{display:flex;font:inherit}.rr7 .rrDiffRow code+code{border-left:1px solid var(--line)}
 .rr7 .rrDiffRow code span{min-width:4em;flex:none;text-align:right;user-select:none;padding-right:1em;color:var(--dim)}
 .rr7 .rrDiffRow [data-sign="+"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 13%,var(--bg))}.rr7 .rrDiffRow [data-sign="-"]{background:color-mix(in srgb,var(--warn) 13%,var(--bg))}
-.rr7 .column.rrSized{position:relative;--rr-fit:min(var(--rr-width),calc(100% - 48px))}
+.rr7 .column.rrSized{position:relative}
 .rr7 .permissionNav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:2px 0 12px}
 .rr7 .permissionNav button{justify-content:flex-start;min-height:35px;padding:7px 10px;border-radius:9px;background:var(--tint)}
 .rr7 .permissionNav button.sel{background:var(--wash);color:var(--accent);border-color:color-mix(in srgb,var(--accent) 24%,var(--line))}
@@ -51,11 +51,13 @@ window.__ModuleLoader__.load({
 .rr7 .permissionCard>.line{gap:7px}.rr7 .permissionSwitches{display:grid;grid-template-columns:1fr 1fr;gap:5px 8px}
 .rr7 .permissionSwitches .check{font-size:12px;gap:6px;color:var(--dim)}
 .rr7 .permissionCard details{border-top:1px solid var(--line);padding-top:6px}
-.rr7 .rrSized>.scroll,.rr7 .rrSized>.dock{padding-inline:24px}
-.rr7 .rrSized>.scroll>.flow,.rr7 .rrSized>.dock>.flow{width:100%;max-width:var(--rr-width);margin-inline:auto}
-.rr7 .rrSized .rrGrip{position:absolute;top:15%;width:12px;height:70%;display:grid;place-items:center;z-index:2;cursor:ew-resize;touch-action:none;user-select:none;opacity:0}
-.rr7 .rrGrip:is(:focus-visible,:active){opacity:1;color:var(--accent)}
-.rr7 .rrGrip:is(:focus-visible,:active)::before{content:'';width:2px;height:48px;background:currentColor;border-radius:2px}
+.rr7 .rrSized>.scroll,.rr7 .rrSized>.dock{padding-inline-start:0;padding-inline-end:var(--dsh-chat-end-inset,0px)}
+.rr7 .rrSized>.scroll>.flow{width:calc(100% - 48px);max-width:var(--dsh-chat-content-width,820px);margin-inline:auto}
+.rr7 .rrSized>.dock>.flow{width:calc(100% - 32px);max-width:var(--dsh-composer-card-max-width,calc(var(--dsh-chat-content-width,820px) + 32px));margin-inline:auto}
+[data-conversation-content]:has(.rr7.rrCentral .rrSized)>[data-width-handle]{top:58px}
+[data-conversation-content]:has(.rr7.rrCentral .rrSized>details.hint)>[data-width-handle]{top:102px}
+[data-conversation-content]:has(.rr7.rrCentral:not(:has(.rrSized)),.rr7.rrCentral .rrSplit.hasPanel)>[data-width-handle]{display:none}
+[data-conversation-content]:has(.rr7.rrCentral .historyList)>[data-width-handle]{pointer-events:none}
 .rr7 .rrHistory{position:absolute;left:0;top:46%;transform:translateY(-50%);z-index:4;display:flex;align-items:center}
 .rr7 .rrHistory .ticks{width:20px;display:flex;flex-direction:column;align-items:flex-start;padding:0 0 0 5px;border:0;gap:0;background:transparent;cursor:pointer}
 .rr7 .rrHistory+.scroll{min-width:0}.rr7 .rrHistory .historyList{left:19px}
@@ -67,8 +69,7 @@ window.__ModuleLoader__.load({
 .rr7 .historyList small{display:block;font-size:11px;color:var(--dim)}.rr7 .historyList span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rr7 .contextPresets{display:flex;flex-wrap:wrap;gap:6px}.rr7 .contextPresets button{flex:1;white-space:nowrap}
 @container rrChat (max-width:640px){.rr7 .rrHistory{display:none}}
-.rr7 .rrGrip:active::after{content:attr(aria-valuetext);position:absolute;top:-28px;white-space:nowrap;border-radius:6px;padding:2px 6px;background:var(--tint);color:var(--ink);font-size:12px}
-@container rr (max-width:408px){.rr7 .rrSized>.scroll,.rr7 .rrSized>.dock{padding-inline:10px}.rr7 .rrSized .rrGrip{display:none}}
+@container rr (max-width:408px){.rr7 .rrSized>.scroll>.flow,.rr7 .rrSized>.dock>.flow{width:calc(100% - 20px)}}
 .rr7{--bg:var(--dsw-alias-bg-base);--tint:var(--dsw-alias-bg-layer-1);--line:var(--dsw-alias-border-l1);--ink:var(--dsw-alias-label-primary);--dim:var(--dsw-alias-label-secondary);--accent:var(--dsw-alias-button-primary-fill);--warn:var(--dsw-alias-state-error-primary);--wash:color-mix(in srgb,var(--accent) 10%,var(--bg));position:relative;display:flex;flex:1;padding:0;height:100%;width:100%;min-width:0;min-height:0;overflow:hidden;color:var(--ink);background:var(--bg);font:inherit;font-size:14px;line-height:1.55;container:rr / inline-size;overflow-wrap:anywhere;padding-inline-start:var(--dsh-frame-leading-clearance,0px)}
 .rr7 .rrMarkdown{min-width:0;max-width:100%;overflow-x:auto;white-space:normal;margin-block:6px}.rr7 .rrMarkdown img{display:block;max-width:100%;max-height:min(55vh,440px);border-radius:10px;cursor:zoom-in;object-fit:contain}.rr7 .rrMarkdown td img{max-height:min(45vh,360px)}
 .rr7 .sendOptions{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:6px 0;max-height:19vh;overflow:auto;border-top:1px solid var(--line)}
@@ -90,7 +91,7 @@ window.__ModuleLoader__.load({
 .rr7 .rrSplit>.side{width:100%;min-height:0;padding:0 16px 16px;gap:12px;scrollbar-gutter:stable;z-index:auto}
 .rr7 .rrPanelTitle{position:sticky;top:0;z-index:1;background:var(--bg);min-height:58px;border-bottom:1px solid var(--line);padding:6px 0}
 @container rr (max-width:739px){.rr7 .rrSplit.hasPanel{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) 38%}.rr7 .rrSplit>.side{border-left:0;border-top:1px solid var(--line);padding:0 12px 12px}.rr7 .rrPanelTitle{min-height:42px}}
-@container rrChat (max-width:480px){.rr7 .rrSized>.scroll,.rr7 .rrSized>.dock{padding-inline:10px}.rr7 .rrSized .rrGrip{display:none}}
+@container rrChat (max-width:480px){.rr7 .rrSized>.scroll>.flow,.rr7 .rrSized>.dock>.flow{width:calc(100% - 20px)}}
 @container rr (max-width:760px){.rr7 .rail{position:absolute;inset:0 auto 0 0;width:min(310px,100%);box-shadow:8px 0 30px color-mix(in srgb,var(--ink) 8%,transparent)}.rr7 .fold{display:inline-flex}.rr7 .wide{display:none}.rr7 .bar{padding:8px;gap:2px}.rr7 .scroll{padding:16px 10px}.rr7 .dock{padding:6px 8px 10px}.rr7 .compose{padding:8px}.rr7 .msg{gap:7px}.rr7 .copy{font-size:14px}.rr7 .ava{width:27px;height:27px}.rr7 .compose select{max-width:110px}}
 .rr7 .roster{display:grid;grid-template-columns:repeat(auto-fill,minmax(66px,1fr));gap:14px 6px;padding:14px 0}.rr7 .tile{display:flex;align-items:center;flex-direction:column;gap:3px;overflow:hidden}.rr7 button.face{padding:0;border:none;border-radius:12px}.rr7 .face .ava,.rr7 button.tileAdd{height:46px;width:46px;border-radius:12px;font-size:20px;font-weight:600}.rr7 button.tileAdd{border:1px dashed var(--line);font-weight:400;color:var(--dim)}.rr7 .tile .caption{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;border:0;text-align:center;padding:1px 3px;color:var(--dim);font-size:12px}.rr7 .groupBlock{padding:10px 0;border-top:1px solid var(--line)}.rr7 .settingRow{justify-content:space-between;width:100%;padding:11px 3px;border:none;gap:10px;border-radius:6px}.rr7 .settingRow>span:first-child{flex:none}.rr7 .settingRow small{max-width:65%}.rr7 .gridWrap{max-width:640px;margin:0 auto}.rr7 .memberSearch{background:var(--tint);border:1px solid var(--line);font-size:13px}.rr7 .compose .draft{min-height:54px;max-height:28vh;field-sizing:content;resize:none;line-height:1.65;font-size:15px}.rr7 .compose:focus-within{border-color:color-mix(in srgb,var(--ink) 25%,var(--line))}.rr7 .compose .toolbar{display:flex;align-items:center;gap:5px;flex-wrap:wrap}.rr7 .toolbar select{width:auto;max-width:155px;border:0;padding:5px;font-size:13px}.rr7 .toolbar .modelName{max-width:180px}.rr7 .emptyPeople{justify-content:center;gap:12px}.rr7 .emptyPeople .tile{width:68px}.rr7 .groupEmpty{text-align:center;align-items:center}.rr7 .groupEmpty .row{justify-content:center}.rr7 .flow .msg .face{align-self:flex-start}.rr7 .flow .msg .face .ava{width:34px;height:34px;font-size:15px}.rr7 .staged{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px}.rr7 .staged img{height:54px;width:54px;object-fit:cover;border-radius:9px}.rr7 .staged button{max-width:180px}.rr7 .staged span{max-width:118px}
 .rr7 .fold{display:inline-flex}
@@ -554,7 +555,6 @@ window.__ModuleLoader__.load({
         function replyBody(text,props){
           return h(ReplyMarkdown,{text,...props});
         }
-        let preferredWidth, widthWrite=Promise.resolve();
         function HistoryRail({list,scroll,find,limit}){
           const turns=list.filter(m=>m.author==='user');
           const [current,setCurrent]=state(0),[expanded,expand]=state(false),menu=ref(null);
@@ -585,39 +585,8 @@ window.__ModuleLoader__.load({
             btn(Array.from({length:size},(_,i)=>h('i',{key:i,className:i===index?'current':''})),()=>expand(true),'ticks',false,{'aria-label':`对话历史，第 ${selected+1} / ${count} 条`,'aria-expanded':expanded}),
             expanded&&h('div',{className:'historyList',ref:menu},sub(`对话历史 · ${count} 条提问与补充`),...turns.map((x,i)=>btn(h(Fragment,null,h('small',null,`#${x.seq} · ${time(x.at)}`),h('span',null,x.text||'附件')),()=>{expand(false);find(x.seq)},'bare',false,{key:x.seq,'aria-current':i===selected,title:x.text.slice(0,300)}))));
         }
-        function ChatColumn({children,fail}){
-          const [width,setWidth]=state(preferredWidth??820),drag=ref(null),column=ref(null);
-          effect(()=>{
-            let mounted=true;
-            if(preferredWidth==null)rpc({action:'chatWidth'}).then(n=>{
-              if(mounted&&!drag.current&&preferredWidth==null){preferredWidth=n;setWidth(n)}
-            }).catch(e=>{if(mounted)fail(e.message)});
-            return ()=>{mounted=false};
-          },[]);
-          const fit=()=>Math.min(8192,Math.max(360,column.current.clientWidth-48));
-          const clamp=n=>Math.max(360,Math.min(fit(),Math.round(n)));
-          function save(n){
-            preferredWidth=n;setWidth(n);
-            widthWrite=widthWrite.then(()=>rpc({action:'chatWidth',width:n})).catch(e=>fail('群聊宽度未保存：'+e.message));
-          }
-          const grip=(edge,sign)=>h('div',{className:'rrGrip',role:'separator',tabIndex:0,key:edge,
-            'aria-label':`调整群聊宽度（${sign<0?'左':'右'}）`,'aria-orientation':'vertical','aria-valuemin':360,'aria-valuemax':8192,'aria-valuenow':width,'aria-valuetext':width+' px',
-            title:'拖动调整群聊宽度 · 双击恢复默认 · 方向键微调',style:{[edge]:`max(${sign<0?20:0}px,calc((100% - var(--rr-fit)) / 2 - 12px))`},
-            onPointerDown:e=>{
-              if(e.button!==0||drag.current)return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              drag.current={id:e.pointerId,x:e.clientX,start:Math.min(width,fit()),before:width};
-            },
-            onPointerMove:e=>{const d=drag.current;if(d?.id===e.pointerId)setWidth(clamp(d.start+2*sign*(e.clientX-d.x)))},
-            onPointerUp:e=>{const d=drag.current;if(d?.id!==e.pointerId)return;drag.current=null;
-              if(e.clientX!==d.x)save(clamp(d.start+2*sign*(e.clientX-d.x)));else setWidth(d.before)},
-            onLostPointerCapture:e=>{if(drag.current?.id===e.pointerId){setWidth(drag.current.before);drag.current=null}},
-            onDoubleClick:()=>save(820),onKeyDown:e=>{
-              if(!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(e.key))return;
-              e.preventDefault();e.stopPropagation();
-              save(e.key==='Enter'?820:e.key==='Home'?360:e.key==='End'?fit():clamp(Math.min(width,fit())+sign*(e.key==='ArrowLeft'?-1:1)*(e.shiftKey?64:16)));
-            }});
-          return h('div',{ref:column,className:'column rrSized',style:{'--rr-width':width+'px'}},children,grip('left',-1),grip('right',1));
+        function ChatColumn({children}){
+          return h('div',{className:'column rrSized'},children);
         }
         // The native right dock only exists for the foreground Conversation.
         const managerKind='relay-room-manager', managerId=panel+'/manager';
@@ -1830,7 +1799,7 @@ window.__ModuleLoader__.load({
                   ...ordered(ws).map(r=>row(btn(r.name,()=>enter(r,source?.quote?{quote:source.quote}:null).catch(warn),'nav grow',busy,{key:r.id}),btn('管理',()=>navigate(ws.id,r.id),'bare',busy))),
                   ws.rooms.some(r=>r.archived)&&h('details',null,h('summary',null,'已归档'),...ws.rooms.filter(r=>r.archived).map(r=>btn(r.name,()=>navigate(ws.id,r.id),'nav',busy,{key:r.id}))))
                   :btn('开启工作区群聊',()=>act('enable',{enabled:true}),'solid',busy)));
-          return h('section',{className:'rr7','aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
+          return h('section',{className:'rr7'+(central?' rrCentral':''),'aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
             div('column',(error||note)&&h('div',{className:'note line '+(error?'danger':'accent'),role:error?'alert':'status'},div('grow',error||note),ib('close','关闭提示',()=>{fail('');notify('')})),
               repairTarget&&div('hint',sub(`群聊迁移未完成：${ws?.title} → ${all.find(w=>w.id===repairTarget)?.title||repairTarget}`),row(btn('继续迁移',()=>moveGroup(repairTarget),'accent',busy),btn('恢复原工作区',()=>moveGroup(repairTarget,true),'bare',busy))),
               room&&ws?.enabled&&!room.anchorId&&btn('在工作区显示此群聊',()=>act('link'),'bare accent',busy),
@@ -2519,7 +2488,7 @@ window.__ModuleLoader__.load({
           return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog'))picking?expand(false):open('')},
             onDragOver:e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()},
             onDrop:e=>{if(e.defaultPrevented||!e.dataTransfer.files.length)return;e.preventDefault();stage(e.dataTransfer.files,e.dataTransfer.items)}},
-            h(ChatColumn,{fail},div('bar',!pub&&ib('back','回到群聊',()=>talk('public')),
+            h(ChatColumn,null,div('bar',!pub&&ib('back','回到群聊',()=>talk('public')),
               div('grow',h('h3',{className:'cut'},pub?`${r.name} (${members.length})`:`${name(id)} · ${channels[channel]}`),h('div',{className:'sub cut',title:ws.path},ws.title+' / '+(r.archived?'已归档':pub?['群内公开',r.settings.subject].filter(Boolean).join(' · '):r.name))),
               pub&&(memberJobs.length>0||activeJobs.length>0)&&btn(h(Fragment,null,h('span',{className:'rrJobDot '+(runningMemberJobs.length||activeJobs.length?'running':'completed')}),h('span',null,(runningMemberJobs.length||activeJobs.length)?`后台任务 ${runningMemberJobs.length+activeJobs.length}`:`后台任务 ${memberJobs.length}`)),()=>open('run'),'bare'+(runningMemberJobs.length||activeJobs.length?' accent':''),false,{title:'查看成员后台任务与自动监听详情'}),
               ib('search','查找聊天记录',()=>open('search')),pub&&ib('files','群文件',upload),ib('group','群成员与群聊信息',toggleRail)),
@@ -2528,7 +2497,7 @@ window.__ModuleLoader__.load({
               pub&&h(HistoryRail,{list,scroll,find,limit}),
               !pub&&div('hint',channel==='direct'?'沿用原会话，内容可能影响未来的公开回答。':'单独使用模型会话，不自动公开。临时会话不等于删除聊天记录。'),
               pub&&source?.quote&&div('row hint','已选中原生会话文本',btn('插入公开草稿',()=>{change(text+'\n'+source.quote.split('\n').map(s=>'> '+s).join('\n')+'\n');clearSource()},'bare'),ib('close','放弃',clearSource)),
-              h('div',{className:'scroll',ref:scroll,onScroll:e=>{const n=e.currentTarget;bottom.current=n.scrollHeight-n.clientHeight-n.scrollTop<55;if(bottom.current)more(false)}},
+              h('div',{className:'scroll','data-conversation-scroll':'',ref:scroll,onScroll:e=>{const n=e.currentTarget;bottom.current=n.scrollHeight-n.clientHeight-n.scrollTop<55;if(bottom.current)more(false)}},
                 div('flow',list.length>limit&&btn('加载更早记录',e=>{const n=scroll.current;const old=n.scrollHeight;show(limit+100);requestAnimationFrame(()=>{n.scrollTop+=n.scrollHeight-old})}),
                   !list.length&&!streams.length&&div('center',div('stack groupEmpty',h('h2',null,pub?r.name:`与 ${name(id)} 交流`),
                     sub(pub?'直接发消息即可由全体参与成员自主判断回应；消息中写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),

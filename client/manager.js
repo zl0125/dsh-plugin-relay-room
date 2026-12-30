@@ -387,7 +387,7 @@
                   ...ordered(ws).map(r=>row(btn(r.name,()=>enter(r,source?.quote?{quote:source.quote}:null).catch(warn),'nav grow',busy,{key:r.id}),btn('管理',()=>navigate(ws.id,r.id),'bare',busy))),
                   ws.rooms.some(r=>r.archived)&&h('details',null,h('summary',null,'已归档'),...ws.rooms.filter(r=>r.archived).map(r=>btn(r.name,()=>navigate(ws.id,r.id),'nav',busy,{key:r.id}))))
                   :btn('开启工作区群聊',()=>act('enable',{enabled:true}),'solid',busy)));
-          return h('section',{className:'rr7','aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
+          return h('section',{className:'rr7'+(central?' rrCentral':''),'aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
             div('column',(error||note)&&h('div',{className:'note line '+(error?'danger':'accent'),role:error?'alert':'status'},div('grow',error||note),ib('close','关闭提示',()=>{fail('');notify('')})),
               repairTarget&&div('hint',sub(`群聊迁移未完成：${ws?.title} → ${all.find(w=>w.id===repairTarget)?.title||repairTarget}`),row(btn('继续迁移',()=>moveGroup(repairTarget),'accent',busy),btn('恢复原工作区',()=>moveGroup(repairTarget,true),'bare',busy))),
               room&&ws?.enabled&&!room.anchorId&&btn('在工作区显示此群聊',()=>act('link'),'bare accent',busy),
