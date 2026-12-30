@@ -60,7 +60,7 @@
 .rr7 .rrGrip:active::after{content:attr(aria-valuetext);position:absolute;top:-28px;white-space:nowrap;border-radius:6px;padding:2px 6px;background:var(--tint);color:var(--ink);font-size:12px}
 @container rr (max-width:408px){.rr7 .rrSized>.scroll,.rr7 .rrSized>.dock{padding-inline:10px}.rr7 .rrSized .rrGrip{display:none}}
 .rr7{--bg:var(--dsw-alias-bg-base);--tint:var(--dsw-alias-bg-layer-1);--line:var(--dsw-alias-border-l1);--ink:var(--dsw-alias-label-primary);--dim:var(--dsw-alias-label-secondary);--accent:var(--dsw-alias-button-primary-fill);--warn:var(--dsw-alias-state-error-primary);--wash:color-mix(in srgb,var(--accent) 10%,var(--bg));position:relative;display:flex;flex:1;padding:0;height:100%;width:100%;min-width:0;min-height:0;overflow:hidden;color:var(--ink);background:var(--bg);font:inherit;font-size:14px;line-height:1.55;container:rr / inline-size;overflow-wrap:anywhere;padding-inline-start:var(--dsh-frame-leading-clearance,0px)}
-.rr7 .rrMarkdown{min-width:0;max-width:100%;overflow-x:auto;white-space:normal;margin-block:6px}
+.rr7 .rrMarkdown{min-width:0;max-width:100%;overflow-x:auto;white-space:normal;margin-block:6px}.rr7 .rrMarkdown img{display:block;max-width:100%;max-height:min(55vh,440px);border-radius:10px;cursor:zoom-in;object-fit:contain}.rr7 .rrMarkdown td img{max-height:min(45vh,360px)}
 .rr7 .sendOptions{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:6px 0;max-height:19vh;overflow:auto;border-top:1px solid var(--line)}
 .rr7 .sendOptions button,.rr7 .toolbar .modeChip{font-size:13px;padding:4px 7px;border-color:transparent}
 .rr7 .compose .modeChip{min-width:0;background:var(--tint);border-radius:16px}

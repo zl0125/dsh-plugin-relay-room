@@ -2258,3 +2258,73 @@ test('ordinary session group operations work across MCP/AGY bridges, contextual 
     /群聊结果通知轮次禁止自动操作群聊/,
   )
 })
+
+test('generatedImage previews workspace images in markdown tables (absolute, file://, relative) while blocking outside and sensitive paths', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-ws-img-'))
+  let store = null, api = null
+  t.after(() => {
+    api?.dispose()
+    store?.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const wsDir = path.join(root, '病名为你')
+  const imgDir = path.join(wsDir, 'tasks', '2026-12-29_修复对照')
+  const secretDir = path.join(wsDir, '.dsh')
+  const outsideFile = path.join(root, 'outside.png')
+  fs.mkdirSync(imgDir, { recursive: true })
+  fs.mkdirSync(secretDir, { recursive: true })
+  // Valid 1x1 PNG bytes
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const beforePath = path.join(imgDir, '修复前.png')
+  const afterPath = path.join(imgDir, '修复后 C版.png')
+  fs.writeFileSync(beforePath, png)
+  fs.writeFileSync(afterPath, png)
+  fs.writeFileSync(path.join(secretDir, 'secret.png'), png)
+  fs.writeFileSync(outsideFile, png)
+
+  const privDir = path.join(root, 'priv')
+  fs.mkdirSync(privDir, { recursive: true })
+  store = createStore({
+    workspaceRegistry: {
+      get: id => id === 'ws' ? { id: 'ws', path: wsDir } : null,
+      list: () => [{ id: 'ws', title: '病名为你', path: wsDir }],
+    },
+  }, privDir)
+  store.enable('ws', true)
+
+  const fileUri = 'file:///' + beforePath.replace(/\\/g, '/').split('/').map((s, i) => i === 0 && /^[a-z]:$/i.test(s) ? s : encodeURIComponent(s)).join('/')
+  const replyText = [
+    '| 修复前 | 修复后·C版 | 相对路径 |',
+    '|---|---|---|',
+    `| ![修复前](${fileUri}) | ![修复后](<${afterPath}>) | ![相对](tasks/2026-12-29_修复对照/修复前.png) |`,
+  ].join('\n')
+
+  api = createEngine(store, {
+    async run() { return { text: replyText, turn: 1 } },
+    dispose() {},
+  })
+  const room = await api.rpc({ action: 'create', workspaceId: 'ws', opId: 'c-img', name: '图片对照测试', members: [{ name: '剪映师', provider: 'p', model: 'm' }] })
+  await api.rpc({ action: 'send', workspaceId: 'ws', roomId: room.id, rev: room.rev, opId: 's-img', text: '@剪映师 输出修复对照图' })
+  for (let i = 0; i < 40; i++) {
+    const cur = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: room.id })
+    if (cur.run?.status === 'done') break
+    await new Promise(r => setTimeout(r, 15))
+  }
+  const cur = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: room.id })
+  const memberMsg = cur.messages.find(m => m.author !== 'user' && m.turn != null)
+  assert.ok(memberMsg)
+
+  const off1 = memberMsg.text.indexOf('![修复前]')
+  const off2 = memberMsg.text.indexOf('![修复后]')
+  const off3 = memberMsg.text.indexOf('![相对]')
+  for (const offset of [off1, off2, off3]) {
+    const res = await api.rpc({ action: 'generatedImage', workspaceId: 'ws', roomId: room.id, seq: memberMsg.seq, offset })
+    assert.equal(res.mediaType, 'image/png')
+    assert.equal(res.base64, png.toString('base64'))
+  }
+
+  // Outside workspace and sensitive directories stay strictly blocked
+  assert.throws(() => store.generatedImage('ws', `![out](${outsideFile})`, 0), /仅预览当前工作区或生图目录/)
+  assert.throws(() => store.generatedImage('ws', '![sec](.dsh/secret.png)', 0), /仅预览当前工作区或生图目录/)
+  assert.throws(() => store.generatedImage('ws', '![esc](../outside.png)', 0), /仅预览当前工作区或生图目录/)
+})

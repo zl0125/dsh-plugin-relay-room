@@ -70,7 +70,7 @@ window.__ModuleLoader__.load({
 .rr7 .rrGrip:active::after{content:attr(aria-valuetext);position:absolute;top:-28px;white-space:nowrap;border-radius:6px;padding:2px 6px;background:var(--tint);color:var(--ink);font-size:12px}
 @container rr (max-width:408px){.rr7 .rrSized>.scroll,.rr7 .rrSized>.dock{padding-inline:10px}.rr7 .rrSized .rrGrip{display:none}}
 .rr7{--bg:var(--dsw-alias-bg-base);--tint:var(--dsw-alias-bg-layer-1);--line:var(--dsw-alias-border-l1);--ink:var(--dsw-alias-label-primary);--dim:var(--dsw-alias-label-secondary);--accent:var(--dsw-alias-button-primary-fill);--warn:var(--dsw-alias-state-error-primary);--wash:color-mix(in srgb,var(--accent) 10%,var(--bg));position:relative;display:flex;flex:1;padding:0;height:100%;width:100%;min-width:0;min-height:0;overflow:hidden;color:var(--ink);background:var(--bg);font:inherit;font-size:14px;line-height:1.55;container:rr / inline-size;overflow-wrap:anywhere;padding-inline-start:var(--dsh-frame-leading-clearance,0px)}
-.rr7 .rrMarkdown{min-width:0;max-width:100%;overflow-x:auto;white-space:normal;margin-block:6px}
+.rr7 .rrMarkdown{min-width:0;max-width:100%;overflow-x:auto;white-space:normal;margin-block:6px}.rr7 .rrMarkdown img{display:block;max-width:100%;max-height:min(55vh,440px);border-radius:10px;cursor:zoom-in;object-fit:contain}.rr7 .rrMarkdown td img{max-height:min(45vh,360px)}
 .rr7 .sendOptions{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:6px 0;max-height:19vh;overflow:auto;border-top:1px solid var(--line)}
 .rr7 .sendOptions button,.rr7 .toolbar .modeChip{font-size:13px;padding:4px 7px;border-color:transparent}
 .rr7 .compose .modeChip{min-width:0;background:var(--tint);border-radius:16px}
@@ -338,9 +338,9 @@ window.__ModuleLoader__.load({
           zh:{code:{copyLabel:'复制',copiedLabel:'已复制',toolbarLabels:{codeLabel:'代码',wrapLabel:'自动换行',unwrapLabel:'取消换行'}},footnotes:'脚注'},
           en:{code:{copyLabel:'Copy',copiedLabel:'Copied',toolbarLabels:{codeLabel:'Code',wrapLabel:'Wrap lines',unwrapLabel:'Unwrap lines'}},footnotes:'Footnotes'}
         };
-        function markdown(text,streaming=false){
+        function markdown(text,streaming=false,pathImages){
           const labels=labelsByLanguage[ctx.locale.resolveText({zh:'zh',en:'en'})]||labelsByLanguage.en;
-          return div('rrMarkdown',h(MarkdownText,{text:String(text??''),streaming,labels}));
+          return div('rrMarkdown',h(MarkdownText,{text:String(text??''),streaming,labels,...(pathImages?{pathImages}:{})}));
         }
         async function rpc(body,signal) {
           const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
@@ -375,10 +375,15 @@ window.__ModuleLoader__.load({
               row(sub(alt),grow(),share&&!id&&btn('分享至群文件',()=>{dialog.current.close();share(image.name,image.src.split(',')[1])},'bare accent'),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
         }
         function* localImages(text){
-          for(const match of text.matchAll(/```[\s\S]*?(?:```|$)|`[^`\n]*`|!\[([^\]\n]*)\]\(<?(?:file:\/\/\/|[a-z]:[\\/]|\/)[^<>\r\n]*?\.(?:png|jpe?g|webp|gif)>?\)/gi)){
+          for(const match of text.matchAll(/```[\s\S]*?(?:```|$)|`[^`\n]*`|!\[([^\]\n]*)\]\((?:<([^<>\r\n]+?\.(?:png|jpe?g|webp|gif))>|((?!https?:|data:|blob:)[^\s()\r\n]+?\.(?:png|jpe?g|webp|gif)))\)/gi)){
             if(match[1]!==undefined)yield match;
           }
         }
+        const normImageUrl=u=>{
+          let s=String(u||'').trim().replace(/^<|>$/g,'');
+          try{s=decodeURIComponent(s)}catch{}
+          return s.replace(/^file:\/\/\/?/i,'').replace(/\\/g,'/').replace(/^(?:\.\/)+/,'').toLowerCase();
+        };
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
         const referenceNotice='图片按 DSH 限制校验；加密文档副本单份最多 8 MiB。工作区路径仅引用原件，移动或删除后链接失效。';
         const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
@@ -491,14 +496,63 @@ window.__ModuleLoader__.load({
             files.length>4&&btn(expanded?lang('收起','Collapse'):lang(`全部 ${files.length} 个文件`,`All ${files.length} files`),()=>expand(!expanded),'bare'),
             error&&h('small',{role:'status',className:'danger'},error));
         }
+        function ReplyMarkdown({text,workspaceId,roomId,seq,share}){
+          const found=[...localImages(String(text??''))].map(m=>({offset:m.index,alt:m[1]||'图片',url:(m[2]??m[3]??'').trim()}));
+          const sig=found.map(x=>`${x.offset}:${x.url}`).join('|');
+          const [loaded,setLoaded]=state(() => ({byUrl:new Map(),bySrc:new Map(),failed:[],pending:found.length>0}));
+          const [attempt,retry]=state(0),[zoom,setZoom]=state(null),dialog=ref(null);
+          effect(()=>{
+            if(!found.length){setLoaded({byUrl:new Map(),bySrc:new Map(),failed:[],pending:false});return}
+            let active=true;
+            setLoaded(old=>({...old,pending:true,failed:[]}));
+            Promise.all(found.map(async item=>{
+              try{
+                const res=await rpc({workspaceId,roomId,seq,offset:item.offset,action:'generatedImage'});
+                const type=res.mediaType||'image/'+res.name.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg');
+                if(!/^image\/(png|jpeg|webp|gif)$/.test(type))throw Error('图片类型不可用');
+                return {ok:true,item,src:`data:${type};base64,${res.base64}`,name:res.name};
+              }catch{
+                return {ok:false,item};
+              }
+            })).then(results=>{
+              if(!active)return;
+              const byUrl=new Map(),bySrc=new Map(),failed=[];
+              for(const r of results){
+                if(r.ok){
+                  const entry={src:r.src,name:r.name,alt:r.item.alt};
+                  const unescaped=r.item.url.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g,'$1');
+                  byUrl.set(r.item.url,entry);
+                  byUrl.set(normImageUrl(r.item.url),entry);
+                  byUrl.set(unescaped,entry);
+                  byUrl.set(normImageUrl(unescaped),entry);
+                  bySrc.set(r.src,entry);
+                }else failed.push(r.item.alt);
+              }
+              setLoaded({byUrl,bySrc,failed,pending:false});
+            });
+            return ()=>{active=false};
+          },[workspaceId,roomId,seq,sig,attempt]);
+          effect(()=>{
+            if(zoom&&dialog.current&&!dialog.current.open)dialog.current.showModal();
+          },[zoom]);
+          const pathImages=found.length?{resolve:url=>(loaded.byUrl.get(url)||loaded.byUrl.get(normImageUrl(url)))?.src}:undefined;
+          const labels=labelsByLanguage[ctx.locale.resolveText({zh:'zh',en:'en'})]||labelsByLanguage.en;
+          return h(Fragment,null,
+            h('div',{className:'rrMarkdown',onClick:e=>{
+              const img=e.target?.closest?.('img');
+              if(!img||img.closest('button'))return;
+              const src=img.getAttribute('src');
+              const entry=src&&loaded.bySrc.get(src);
+              if(entry){e.preventDefault();setZoom(entry)}
+            }},h(MarkdownText,{text:String(text??''),streaming:false,labels,...(pathImages?{pathImages}:{})})),
+            loaded.pending&&found.length>0&&sub('加载图片中…'),
+            !loaded.pending&&loaded.failed.length>0&&row(sub(`${loaded.failed.join('、')} · 图片不可用或已移动`),btn('重试',()=>retry(n=>n+1),'bare')),
+            zoom&&h('dialog',{ref:dialog,'aria-label':zoom.alt,style:{width:'fit-content',maxWidth:'94vw',maxHeight:'94vh',padding:12},onClose:()=>setZoom(null),onClick:e=>{if(e.target===dialog.current)dialog.current.close()}},
+              h('img',{src:zoom.src,alt:zoom.alt,style:{display:'block',maxWidth:'88vw',maxHeight:'78vh',objectFit:'contain'}}),
+              row(sub(zoom.alt),grow(),share&&btn('分享至群文件',()=>{dialog.current?.close();share(zoom.name,zoom.src.split(',')[1])},'bare accent'),h('a',{href:zoom.src,download:zoom.name},'保存原图'),btn('关闭',()=>dialog.current?.close(),'bare'))));
+        }
         function replyBody(text,props){
-          const parts=[];let start=0;
-          for(const match of localImages(text)){
-            if(match.index>start)parts.push(h(Fragment,{key:'text'+start},markdown(text.slice(start,match.index))));
-            parts.push(h(ChatImage,{...props,key:props.roomId+':'+match.index,offset:match.index,alt:match[1]||'生成图片'}));
-            start=match.index+match[0].length;
-          }
-          return start?h(Fragment,null,...parts,start<text.length&&markdown(text.slice(start))):markdown(text);
+          return h(ReplyMarkdown,{text,...props});
         }
         let preferredWidth, widthWrite=Promise.resolve();
         function HistoryRail({list,scroll,find,limit}){

@@ -2096,7 +2096,7 @@ export function createEngine(store, native, ensure, options = {}) {
     generatedImage(s, r, ws, b) {
       const row = shared(r, b.seq)
       check(row.author !== 'user' && row.author !== 'system' && row.turn != null, '仅预览成员已发布的图片')
-      return store.generatedImage(row.text, b.offset)
+      return store.generatedImage(ws, row.text, b.offset)
     },
     resolveReferences(s, r, ws, b) {
       check(Array.isArray(b.items), '文件列表无效')

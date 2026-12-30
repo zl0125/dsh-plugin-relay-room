@@ -51,20 +51,54 @@ function read(file, max) {
     return data
   } finally { fs.closeSync(fd) }
 }
-// Owner-only preview of a generated image referenced in a saved reply.
+// Owner-only preview of a workspace or generated image referenced in a saved reply.
 // Do not expose a general-purpose local file reader to the web client.
-export function generatedImage(text,offset){
+const LOCAL_IMAGE_RE = /^!\[[^\]\n]*\]\((?:<([^<>\r\n]+?\.(?:png|jpe?g|webp|gif))>|((?!https?:|data:|blob:)[^\s()\r\n]+?\.(?:png|jpe?g|webp|gif)))\)/i
+const normWinDrive = p => process.platform === 'win32' && /^[a-z]:/i.test(p) ? p[0].toUpperCase() + p.slice(1) : p
+export function generatedImage(text,offset,workspaceRoot){
   check(Number.isSafeInteger(offset)&&offset>=0&&offset<text.length,'无效的图片位置')
-  const match=/^!\[[^\]\n]*\]\(<?((?:file:\/\/\/|[a-z]:[\\/]|\/)[^<>\r\n]*?\.(?:png|jpe?g|webp|gif))>?\)/i.exec(text.slice(offset))
+  const match=LOCAL_IMAGE_RE.exec(text.slice(offset))
   check(match,'没有可预览的本地图片')
-  const file=path.resolve(/^file:/i.test(match[1])?fileURLToPath(match[1]):match[1])
-  const root=path.join(homedir(),'.gemini','antigravity-cli','brain')
-  const parts=path.relative(root,file).split(path.sep)
-  check(under(root,file)&&parts.length===2&&/^[a-f0-9-]{36}$/i.test(parts[0]),'仅预览生图目录中的图片')
-  const name=component(parts[1]),bytes=read(file,20*MiB)
+  const rawDest=(match[1]??match[2]??'').trim()
+  check(rawDest,'没有可预览的本地图片')
+  const decodeCandidate=raw=>{
+    if(/^file:/i.test(raw)){try{return fileURLToPath(raw)}catch{return ''}}
+    return raw
+  }
+  const primary=decodeCandidate(rawDest)
+  const candidates=primary?[primary]:[]
+  if(!/^file:/i.test(rawDest)&&/%[0-9a-f]{2}/i.test(rawDest)){
+    try{const dec=decodeURIComponent(rawDest);if(dec!==primary)candidates.push(dec)}catch{}
+  }
+  const brainRoot=normWinDrive(path.resolve(path.join(homedir(),'.gemini','antigravity-cli','brain')))
+  const wsRoot=workspaceRoot?normWinDrive(path.resolve(workspaceRoot)):''
+  let resolvedFile='',resolvedName=''
+  for(const candidate of candidates){
+    const isAbs=/^[a-z]:[\\/]/i.test(candidate)||path.isAbsolute(candidate)
+    if(isAbs){
+      const file=normWinDrive(path.resolve(candidate))
+      const brainParts=path.relative(brainRoot,file).split(path.sep)
+      if(under(brainRoot,file)&&brainParts.length===2&&/^[a-f0-9-]{36}$/i.test(brainParts[0])){
+        resolvedFile=file;resolvedName=component(brainParts[1]);break
+      }
+      if(wsRoot&&under(wsRoot,file)){
+        const rel=path.relative(wsRoot,file)
+        if(rel){
+          try{resolvedFile=projectPath(wsRoot,rel,false);resolvedName=path.basename(resolvedFile);break}catch{}
+        }
+      }
+    }else if(wsRoot){
+      const rel=candidate.replace(/^(?:\.[\\/])+/,'')
+      if(rel){
+        try{resolvedFile=projectPath(wsRoot,rel,false);resolvedName=path.basename(resolvedFile);break}catch{}
+      }
+    }
+  }
+  check(resolvedFile,'仅预览当前工作区或生图目录中的图片')
+  const bytes=read(resolvedFile,20*MiB)
   const type=imageType(bytes)
   check(type,'不是支持的图片格式')
-  return {name,mediaType:'image/'+type,base64:bytes.toString('base64')}
+  return {name:resolvedName||component(path.basename(resolvedFile)),mediaType:'image/'+type,base64:bytes.toString('base64')}
 }
 function imageType(bytes) {
   const sig=bytes.subarray(0,12).toString('hex')
@@ -760,5 +794,9 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return resolved
   }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { get imageLimits(){return ctx.attachments?.imageLimits}, list, enable, load, save, moveRoom, cwd, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
+  function roomGeneratedImage(wid, text, offset) {
+    if (typeof text === 'number') return generatedImage(wid, text)
+    return use(wid, b => generatedImage(text, offset, b.root))
+  }
+  return { get imageLimits(){return ctx.attachments?.imageLimits}, list, enable, load, save, moveRoom, cwd, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage: roomGeneratedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }
