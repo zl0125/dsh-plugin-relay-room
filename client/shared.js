@@ -21,11 +21,11 @@
     const grow = () => div('grow'), title = text => h('h3',null,text);
     const btn = (label,onClick,className='',disabled=false,props={}) => h('button',{type:'button',className,onClick,disabled,...props},Array.isArray(label)?React.Children.toArray(label):label);
     const ib = (name,label,fn,cls='bare',disabled=false) => btn(icon(name),fn,cls,disabled,{title:label,'aria-label':label});
-    const field = (label,input) => h('label',{className:'field'},label,input);
+    const field = (label,input,hint='') => h('label',{className:'field',...(hint?{title:hint}:{})},label,input);
     const input = (value,fn,placeholder='',opts={}) => h('input',{value:value??'',placeholder,onChange:e=>fn(e.target.value),...opts});
     const area = (value,fn,placeholder='',opts={}) => h('textarea',{value:value??'',placeholder,onChange:e=>fn(e.target.value),...opts});
-    const select = (value,choices,fn,name) => h('select',{value:value??'',onChange:e=>fn(e.target.value),'aria-label':name,title:name},choices.map(([v,l])=>h('option',{key:v,value:v},l)));
-    const check = (label,value,set) => h('label',{className:'check'},h('input',{type:'checkbox',checked:!!value,onChange:e=>set(e.target.checked)}),label);
+    const select = (value,choices,fn,name,hint='') => h('select',{value:value??'',onChange:e=>fn(e.target.value),'aria-label':name,title:hint||name},choices.map(([v,l])=>h('option',{key:v,value:v},l)));
+    const check = (label,value,set,hint='') => h('label',{className:'check',...(hint?{title:hint}:{})},h('input',{type:'checkbox',checked:!!value,'aria-description':hint||undefined,onChange:e=>set(e.target.checked)}),label);
     const avatar = name => h('span',{className:'ava',style:{'--person':['var(--accent)','var(--dsw-alias-state-success-primary)','var(--dsw-alias-label-primary-bluish)'][(name?.codePointAt(0)||0)%3]}},Array.from(name||'?')[0]);
     function previewFileMode(text,r){
       text=String(text||'');
@@ -54,6 +54,38 @@
     const makeMember = (models,name,source)=>{const model=source||models.find(m=>m.default)||models[0];return {name,provider:model?.provider||'',model:model?.model||'',effort:model?.effort||'',hint:'',participate:true,canWatch:true,autoReply:true,canInvite:true,allowInvites:true,canDirect:true,allowDelegation:true,toolPolicy:'project'}};
     const memberName = list=>Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ').find(n=>!list.some(m=>m.name===n))||'AI'+(list.length+1);
     const memberRights=Object.entries({canCreateGoal:'创建群目标',canUpdateGoal:'更新群目标',canPublishNotice:'发布与修改公告',canEditInfo:'编辑主题与描述',canAddMemory:'写入群记忆'});
+    const controlHints={
+      toolPolicy:'限制该成员最多可使用的工具级别：允许执行（可读写工作区并调用原生工具）、只读检查（仅查看不修改）、仅聊天（禁用文件与原生工具）。实际取群默认、本条与个人三者最严项。',
+      participate:'开启：发消息不写 @ 时自动唤醒该成员；关闭：仅在被 @ 点名、@all 或队友邀请时出场，适合按需召唤省额度。',
+      canWatch:'允许该成员登记关注（watch）后续发言、文件共享或独立作答结束，触发后自动收到通知。',
+      autoReply:'允许该成员被非人类发消息的自动事件唤醒（如队友 @ 邀请、关注触发、成果复查或返工）；关闭后只有你亲自发消息才会唤醒它。',
+      allowDelegation:'允许其他成员给它派发正式任务（delegate）或打回返工；总导演/决策者可关闭以避免被反向派活。',
+      canInvite:'允许它在发言中 @ 其他成员或调用 invite 拉队友接力发言。',
+      allowInvites:'允许其他成员 @ 它或邀请它接力发言；关闭后只能由你亲自点名唤醒。',
+      canDirect:'允许它调用 delegate 给其他成员派发任务、要求回传成果，或复查打回返工。',
+      muted:'静音后彻底不参与发言（含 @all 与成员邀请），保留在群内与历史记录，随时可取消静音。',
+      canCreateGoal:'允许通过 relay goal_set 首次创建本群长期目标（需先开启「群管理总开关」才生效）。',
+      canUpdateGoal:'允许修改已有群目标的正文与阶段，并可管理群内后台任务监听（需先开启「群管理总开关」才生效）。',
+      canPublishNotice:'允许发布或修改顶部群公告（需先开启「群管理总开关」才生效）。',
+      canEditInfo:'允许修改当前讨论主题与群简介（需先开启「群管理总开关」才生效）。',
+      canAddMemory:'允许通过 memory_add 将关键结论、规范或待办写入共享群记忆（需先开启「群管理总开关」才生效）。',
+      defaultPolicy:'群内新消息默认允许的工具上限；实际权限取群默认、本条上限与成员个人上限三者中最严格项。',
+      auto:'控制成员之间互相 @ 或邀请接力的执行方式：自动放行、每次由你确认，或仅限人类亲自召集。',
+      allowWatch:'群总开关：是否允许成员登记 watch 关注后续发言、文件变更或独立作答结束。',
+      allowDelegate:'群总开关：是否允许成员之间派发正式任务（delegate）并追踪交付。',
+      allowReview:'群总开关：是否允许成员提交具名成果（outcome）并进行复查（review）与返工流转。',
+      allowMemberManage:'群管理总开关：开启后，成员权限中勾选的群目标、公告、主题与群记忆能力才会生效。',
+      background:'开启后，切换到其他会话或离开本群页面时，群内讨论与自动接力仍继续在后台推进。',
+      syncMode:'控制每次唤醒成员时如何带入群历史：智能增量跳过已送达记录，最近消息按条数重发，深度回顾按预算尽量回溯。',
+      autoRecall:'唤醒成员时自动检索与当前话题相关的早期要求与历史节选，不额外消耗模型调用。',
+      autoKnowledge:'唤醒成员时自动附上系统提取的长期结论、决定与冲突待核实项。',
+      autoBriefing:'唤醒成员时自动附上该成员上次参与之后的新变化与待办简报。',
+      historyIndex:'预算放不下全部历史时，向成员提供未同步消息的编号索引，方便按需查阅原文。',
+      liveUpdates:'成员正在长任务执行过程中，同步提示其他成员新发布的公开回复。',
+      privateLookup:'允许成员在头像私聊中按权限查询已授权的群记录与群文件。',
+      adaptive:'根据成员模型剩余上下文窗口自动缩减每次同步的历史预算，避免超出上下文上限。',
+      hidePrivateSessions:'默认隐藏成员私聊会话，避免左侧工作区列表杂乱；取消勾选后可在工作区直接看到全部成员私聊。',
+    };
     const pickRights=m=>Object.fromEntries(memberRights.map(([k])=>[k,m[k]!==false]));
     const pickMember = m=>({...pickRights(m),name:m.name.trim(),provider:m.provider,model:m.model,effort:m.effort||'',hint:m.hint||'',agentPreset:m.agentPreset||'',participate:m.participate!==false,canWatch:m.canWatch!==false,autoReply:m.autoReply!==false,canInvite:m.canInvite!==false,allowInvites:m.allowInvites!==false,canDirect:m.canDirect!==false,allowDelegation:m.allowDelegation!==false,toolPolicy:m.toolPolicy||'project'});
     const presetCopy=new Map([

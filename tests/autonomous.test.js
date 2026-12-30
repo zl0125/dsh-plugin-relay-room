@@ -1375,3 +1375,98 @@ test('anywhere-@ multi-scenario simulation: routing, prefix overlap, participate
     assert.deepEqual(parseFrontend(sample, feMembers).handles, expected.map(x => x.toLowerCase()), `frontend parity failed for: ${sample}`)
   }
 })
+
+test('persistent sendMode keeps isolated/opinion/collect checked until manually cancelled and freezes member history across rounds until isolation is turned off', async t => {
+  const trace = []
+  let seqReply = 0, roomRef = null
+  const env = await setup(t, async (opts) => {
+    const memberId = opts.ownerId.split(':')[1]
+    const who = roomRef.members.find(m => m.id === memberId)?.name
+    const payload = JSON.parse(opts.prompt.split('\n').at(-1))
+    const search = opts.onTool('history_search', { limit: 30 })
+    const brief = opts.onTool('briefing', {})
+    trace.push({ who, payload, searchSeqs: search.items.map(x => x.seq), brief })
+    return { text: `${who} 的第 ${++seqReply} 次回复` }
+  }, {}, { name: 'iso-persist', members: [{ name: 'A' }, { name: 'B' }] })
+  roomRef = env.r
+  const { req, drain, r } = env
+  const room = () => r
+
+  // Pre-isolation baseline: #1 human + #2 A + #3 B
+  await req('send', { text: '开场讨论基线问题' })
+  assert.equal(await drain(), 'done')
+  const preCut = room().messages.length
+  assert.equal(preCut, 3)
+
+  // 1. Enable persistent 独立作答 -> freezes history at #3
+  await req('setSendMode', { mode: 'isolated' })
+  assert.equal(room().sendMode, 'isolated')
+  assert.equal(room().isolation?.active, true)
+  assert.equal(room().isolation?.cut, preCut)
+
+  // Round 1 while isolated: #4 human -> #5 A, #6 B
+  await req('send', { text: '独立问题第一轮' })
+  assert.equal(await drain(), 'done')
+  // Persistent isolation stays ON after round 1 completes!
+  assert.equal(room().sendMode, 'isolated')
+  assert.equal(room().isolation?.active, true)
+  assert.equal(room().isolation?.cut, preCut)
+
+  // Round 2 while isolated: #7 human -> #8 A, #9 B
+  await req('send', { text: '独立问题第二轮' })
+  assert.equal(await drain(), 'done')
+  assert.equal(room().sendMode, 'isolated')
+  assert.equal(room().isolation?.active, true)
+  assert.equal(room().isolation?.cut, preCut)
+
+  // Verify during Round 2, neither A nor B can see #4, #5, #6 (created while isolated)
+  const r2Calls = trace.slice(-2)
+  assert.equal(r2Calls.length, 2)
+  for (const call of r2Calls) {
+    assert.equal(call.payload.isolated, true)
+    assert.equal(call.payload.currentRequest.seq, 7)
+    assert.ok(call.payload.history.every(h => h.seq <= preCut), `expected no isolated-period history for ${call.who}, got ${call.payload.history.map(h => h.seq)}`)
+    assert.ok(call.searchSeqs.every(seq => seq <= preCut || seq === 7), `expected search frozen at <=${preCut} + current(7) for ${call.who}, got ${call.searchSeqs}`)
+  }
+
+  // 2. Manually turn OFF 独立作答 -> history unlocks on next round!
+  await req('setSendMode', { mode: '' })
+  assert.equal(room().sendMode, '')
+  assert.equal(room().isolation, null)
+
+  // Round 3 after cancelling isolation: #10 human -> A & B now see missed isolated-period messages!
+  await req('send', { text: '现在取消隔离，汇总前面所有人的观点' })
+  assert.equal(await drain(), 'done')
+  const r3A = trace.slice(-2).find(x => x.who === 'A')
+  const r3B = trace.slice(-2).find(x => x.who === 'B')
+  assert.ok(r3A && r3B)
+  assert.equal(r3A.payload.isolated, undefined)
+  // A missed B's replies during isolation (#6, #9) and now receives them in history AND sees #4..#9 in search!
+  const aHistSeqs = r3A.payload.history.map(h => h.seq)
+  const bHistSeqs = r3B.payload.history.map(h => h.seq)
+  assert.ok(aHistSeqs.some(s => s > preCut && s < 10), `A should catch up missed isolated-period history, got ${aHistSeqs}`)
+  assert.ok(bHistSeqs.some(s => s > preCut && s < 10), `B should catch up missed isolated-period history, got ${bHistSeqs}`)
+  assert.ok(r3A.searchSeqs.includes(4) && r3A.searchSeqs.includes(5) && r3A.searchSeqs.includes(6) && r3A.searchSeqs.includes(7))
+  assert.ok(r3B.searchSeqs.includes(4) && r3B.searchSeqs.includes(5) && r3B.searchSeqs.includes(6) && r3B.searchSeqs.includes(7))
+
+  // 3. Persistent 仅记录 stays checked across multiple opinion posts until manually cancelled
+  await req('setSendMode', { mode: 'opinion' })
+  await req('opinion', { text: '备注一' })
+  await req('opinion', { text: '备注二' })
+  assert.equal(room().sendMode, 'opinion')
+
+  // 4. Persistent 暂存多段资料 stays checked across multiple collects AND even after clicking start (开始讨论)
+  await req('setSendMode', { mode: 'collect' })
+  await req('collect', { text: '资料段一' })
+  await req('collect', { text: '资料段二' })
+  assert.equal(room().sendMode, 'collect')
+  assert.equal(room().collecting.seqs.length, 2)
+  await req('start', { text: '基于上述资料开始讨论' })
+  assert.equal(await drain(), 'done')
+  assert.equal(room().collecting, null)
+  assert.equal(room().sendMode, 'collect')
+
+  // Only manual uncheck clears sendMode
+  await req('setSendMode', { mode: '' })
+  assert.equal(room().sendMode, '')
+})

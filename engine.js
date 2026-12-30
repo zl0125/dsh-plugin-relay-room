@@ -28,6 +28,7 @@ function hasActivePendingInbox(r) {
   return Object.entries(r.inboxes || {}).some(([id, items]) => items?.length > 0 && r.members.some(m => m.id === id && !m.removed && !m.muted))
 }
 function releaseIsolatedIfDone(r, q) {
+  if (q.persistentIsolation || r.isolation?.active) return false
   if (q.isolated && !hasActivePendingInbox(r) && !(q.failures?.length)) {
     q.isolated = false
     delete q.isolatedCut
@@ -927,7 +928,7 @@ export function createEngine(store, native, ensure, options = {}) {
       const sessionId = await bind(s, m)
       if (!valid()) return
       const triggerSummary = (events || []).map(({ kind, seq, text }) => ({ kind, seq, text: String(text || '').slice(0, 320) }))
-      const data = { ...context(r, m, q, cut, estimate, {}, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }), cut, isolated: frozen(q) }
+      const data = { ...context(r, m, q, cut, estimate, {}, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }), cut, isolated: frozen(q, r) }
       const liveCan = readable(r, m, q)
       const images = []
       const reqRow = r.messages[q.seq - 1]
@@ -1024,13 +1025,13 @@ export function createEngine(store, native, ensure, options = {}) {
           if (m.agentPreset !== nextPreset) { m.agentPreset = nextPreset; s.version++ }
         },
         display: buildWakeDisplay(r, q, events, data.can),
-        nativeTools: canNativeTools, canAsk:()=>valid()&&q.status==='running'&&!m.muted, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q),
+        nativeTools: canNativeTools, canAsk:()=>valid()&&q.status==='running'&&!m.muted, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q,r),
         onDelta(text) { if (valid()) { handle.text = turnState.silent ? '' : text; s.version++ } },
         supplements: after => {
           if (!valid() || q.channel !== 'public') return []
           const since = Math.max(cut, after)
           const notes = (q.notes || []).filter(n => n.id === id && n.seq > since && n.supplement && liveCan(r.messages[n.seq - 1]))
-          if (!frozen(q) && r.settings.liveUpdates !== false) {
+          if (!frozen(q, r) && r.settings.liveUpdates !== false) {
             const added = r.messages.filter(x => x.seq > since && x.author !== id && x.author !== 'user' && x.author !== 'system' && liveCan(x))
             if (added.length) {
               const summary = added.slice(-5).map(x => `#${x.seq} ${x.name}：${x.text.slice(0, 80)}`).join('；')
@@ -1089,7 +1090,7 @@ export function createEngine(store, native, ensure, options = {}) {
           if (q.channel === 'public') publishTurn(r, m, requests, msg, turnState, versions, output, cut)
           // Empty-prose tool-only turn during an active delegation without a job watch:
           // nudge the member ONCE to emit a concise handoff status so downstream isn't left hanging.
-          if (q.channel === 'public' && !rawText && !turnState.registeredJobWatch && assigned.length > 0 && !(events || []).some(e => e.handoffNudge) && !frozen(q)) {
+          if (q.channel === 'public' && !rawText && !turnState.registeredJobWatch && assigned.length > 0 && !(events || []).some(e => e.handoffNudge) && !frozen(q, r)) {
             enqueue(r, m.id, {
               kind: 'handoff_nudge', seq: msg.seq, from: 'system', auto: true, handoffNudge: true,
               text: '你刚才执行了工具但未输出公开进度说明。请简短向群内/委派方说明当前进展、产出路径，或若后台进程仍在运行，请立即调用 relay watch_job 登记自动监听后结束发言。',
@@ -1205,9 +1206,12 @@ export function createEngine(store, native, ensure, options = {}) {
     clearInboxes(r)
     releaseClaims(r)
     const seq = r.messages.length + 1
+    const persistentIsolation = Boolean(channel === 'public' && r.isolation?.active)
+    const runIsolated = persistentIsolation || isolated
     const q = r.run = {
-      id: uuid(), channel, access, paths, isolated,
-      isolatedCut: isolated ? seq : undefined,
+      id: uuid(), channel, access, paths, isolated: runIsolated,
+      isolatedCut: persistentIsolation ? r.isolation.cut : (runIsolated ? seq : undefined),
+      ...(persistentIsolation ? { persistentIsolation: true } : {}),
       participants: [...ids], initial: [...ids], used: 0, autoUsed: 0, autoLimit: r.settings.autoLimit ?? 50,
       status: 'running', reason: '', started: Date.now(), notes: [], tickets: [], tools: 0, failures: [], inflight: [],
       notify: b[notifyMeta] || null, notifySent: false,
@@ -1236,7 +1240,7 @@ export function createEngine(store, native, ensure, options = {}) {
     ensureEventState(r)
     const plan = resolveDelivery(r, { ...b, hasAttachments: attached.size > 0 })
     check(plan.channel === 'public' && q.channel === 'public' && !q.legacyFiles, '当前讨论不支持补充消息')
-    check(!q.isolated || (q.status === 'paused' && q.awaitingHuman && !s.live.size), '当前独立作答尚未结束，请等待完成或先停止')
+    check(!q.isolated || (q.status === 'paused' && q.awaitingHuman && !s.live.size) || (q.persistentIsolation && q.status === 'waiting' && !s.live.size), '当前独立作答尚未结束，请等待完成或先停止')
     for (const id of plan.ids) {
       const m = member(r, id)
       if (b.replyTo) check(visible(m, shared(r, b.replyTo)), `${m.name} 无权查看引用，请先授权`)
@@ -1259,7 +1263,8 @@ export function createEngine(store, native, ensure, options = {}) {
       q.access = minPolicy(b.toolPolicy, restriction, roomLimit(r))
       q.nativeTools = q.access === 'project'
     }
-    if (plan.isolated && !s.live.size && !q.isolated) { q.isolated = true; q.isolatedCut = row.seq }
+    if (r.isolation?.active && !s.live.size && !q.isolated) { q.isolated = true; q.isolatedCut = r.isolation.cut; q.persistentIsolation = true }
+    else if (plan.isolated && !s.live.size && !q.isolated) { q.isolated = true; q.isolatedCut = row.seq }
     for (const id of plan.ids) {
       if (!q.participants.includes(id)) q.participants.push(id)
       if (q.failures?.some(f => f.memberId === id)) {
@@ -1613,6 +1618,27 @@ export function createEngine(store, native, ensure, options = {}) {
     },
     runGoal(s, r, ws, b) {
       return mutateHandlers.goalStart(s, r, ws, { revision: r.goal?.revision, confirmed: true, ...b })
+    },
+    setSendMode(s, r, ws, b) {
+      const mode = b.mode ?? ''
+      check(['', 'isolated', 'opinion', 'collect'].includes(mode), '无效的发送模式')
+      if (mode === 'opinion') check(!r.collecting, '请先开始讨论或取消暂存')
+      const wasIsolated = Boolean(r.isolation?.active)
+      r.sendMode = mode
+      if (mode === 'isolated') {
+        if (!r.isolation?.active) r.isolation = { active: true, cut: r.messages.length, at: Date.now() }
+      } else {
+        r.isolation = null
+        if (mode !== 'collect' && r.collecting) r.collecting = null
+        if (wasIsolated && r.run?.isolated && r.run?.persistentIsolation) {
+          r.run.isolated = false
+          delete r.run.isolatedCut
+          delete r.run.persistentIsolation
+          if (['running', 'waiting'].includes(r.run.status)) {
+            fanOut(r, r.run, { kind: 'batch_done', seq: r.messages.length, summary: '已取消独立作答隔离，期间历史已恢复可见' })
+          }
+        }
+      }
     },
     opinion(s, r, ws, b) {
       const text = str(b.text, 64000)

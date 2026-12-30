@@ -113,17 +113,19 @@
           const privateMatches=m=>m.channel===channel&&(pub||m.target===id||m.author===id);
           const list=r.messages.filter(privateMatches),streams=(r.live||[]).filter(x=>x.channel===channel&&(pub||x.id===id));
           const previews=streams.map(x=>x.text?.length||0).join(',');
-          const [isolated,setIsolated]=state(false),[opinionOnly,setOpinionOnly]=state(false),[collectMode,setCollectMode]=state(false);
+          const sendMode=r.sendMode||(r.isolation?.active?'isolated':r.collecting?'collect':'');
+          const isolated=sendMode==='isolated',opinionOnly=sendMode==='opinion',collectChecked=sendMode==='collect'||Boolean(r.collecting);
           const [tool,setPolicy]=state(null),[picking,expand]=state(false);
           const policy=tool??r.settings.defaultPolicy??'project';
           const [memorySource,rememberFrom]=state(null);
           const [dismissed,dismiss]=state(null);
           const completed=pub&&!r.archived&&!activeJobs.length&&!runningMemberJobs.length&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
-          const collecting=Boolean(pub&&!live&&(collectMode||r.collecting));
+          const collecting=Boolean(pub&&!live&&collectChecked);
           const [queued,queue]=state([]);
           const [goalSource,setGoalSource]=state(null);
           const goalDraft=tab==='goal'?goalSource:null;
-          function resetOptions(){setIsolated(false);setOpinionOnly(false);setCollectMode(false);setPolicy(null);expand(false)}
+          function resetOptions(){setPolicy(null);expand(false)}
+          const setSendMode=mode=>act('setSendMode',{mode});
           const head=text.trimStart(),names=['all',...members.map(m=>m.handle)].sort((a,b)=>b.length-a.length);
           const picked=[];
           let rest=head.replace(/^(?:请|麻烦|请让|让|这次只让|麻烦你)\s*(?=[@＠])/u,'');
@@ -159,7 +161,6 @@
             if(keyH&&keyH!=='all'&&!leadingHandles.includes(keyH)&&bodyPicked.includes(keyH)){box.current?.focus();return}
             const selected=[...new Set(leadingHandles.flatMap(n=>n==='all'?members.filter(inAll).map(m=>m.handle.toLowerCase()):[n]))];
             const next=!keyH?[]:keyH==='all'?(leadingHandles.includes('all')?[]:['all']):toggle(selected,keyH);
-            if(opinionOnly)setOpinionOnly(false);
             const rawTail=text.trimStart().slice(parsed?.length||0);
             const tail=/^[@＠]\s*$/u.test(rawTail)?'':rawTail;
             change(next.map(n=>'@'+(members.find(m=>m.handle.toLowerCase()===n)?.handle||n)+' ').join('')+tail);
@@ -169,9 +170,9 @@
           effect(()=>{expand(false)},[key]);
           const hasInput=!!(text.trim()||files.length||queued.length);
           const isPrivateCmd=pub&&!r.archived&&text.trimStart().startsWith('/private');
-          const awaitingHumanIsolated=Boolean(live&&run?.isolated&&run.status==='paused'&&run.awaitingHuman&&!(r.live?.length>0));
+          const awaitingHumanIsolated=Boolean(live&&run?.isolated&&((run.status==='paused'&&run.awaitingHuman)||(run.persistentIsolation&&run.status==='waiting'))&&!(r.live?.length>0));
           const isolatedRunning=Boolean(live&&run?.isolated&&!awaitingHumanIsolated);
-          const locked=Boolean(live&&(!pub||run.legacyFiles||run.channel!=='public'||run.status==='stopping'||isolatedRunning));
+          const locked=Boolean(live&&!opinionOnly&&(!pub||run.legacyFiles||run.channel!=='public'||run.status==='stopping'||isolatedRunning));
           const cannot=busy||!!staging||r.archived||(!pub&&by(id)?.removed)||!members.length||locked;
           const rank=k=>['chat','inspect','project'].indexOf(k);
           const ceiling=r.toolCeiling??'project';
@@ -275,7 +276,6 @@
             }catch(err){setSendError(err.message)}finally{sending.current=false;setStaging(false);requestAnimationFrame(()=>box.current?.focus())}
             if(!value)return;
             if(!collecting)resetOptions();
-            else setCollectMode(false);
             queue([]);
             if(drafts.get(key)===prior)change('');
             bottom.current=true;quote(null);attach([]);
@@ -329,15 +329,16 @@
           const pendingInboxIds=Object.entries(r.inboxes||{}).filter(([,v])=>v?.length>0).map(([k])=>k);
           const mutedMentions=handles.filter(x=>x!=='all').map(x=>members.find(m=>m.handle.toLowerCase()===x)).filter(m=>m?.muted);
           const downgradeNote=textDowngraded?` 已因消息内容自动收紧为「${levels[effective]}」。`:'';
+          const isolatedCutText=r.isolation?.active?`（历史停留在 #${r.isolation.cut}，取消后恢复读取期间历史）`:'（独立作答，互不可见）';
           const routeHint=isPrivateCmd?'请点击成员头像进入私聊'
-            :opinionOnly?'仅记录到群聊，不通知任何成员。'
-            :collecting?'暂存文字或文件资料，暂不召集成员；完成后点「开始讨论」。'
-            :awaitingHumanIsolated?'成员正在等待你拍板（独立作答隔离仍保持中）：可直接发送回复，不会提前向其他未答成员公开同批答案。'
+            :opinionOnly?'仅记录到群聊，不通知任何成员（手动取消后恢复正常发送）。'
+            :collecting?'暂存文字或文件资料，暂不召集成员；完成后点「开始讨论」（手动取消后退出暂存模式）。'
+            :awaitingHumanIsolated?'独立作答持续隔离中：可直接发送新消息，成员历史仍停留在开启前。'
             :isolatedRunning?'当前独立作答尚未结束，请等待完成或先停止。'
             :mutedMentions.length?`点名包含已静音成员（${mutedMentions.map(m=>'@'+m.name).join('、')}），请先取消静音或调整点名。`
-            :handles.includes('all')?`送达全部未静音成员（${members.filter(inAll).length} 位），各自决定是否发言${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
-            :handles.length?`送达 ${handles.map(x=>'@'+(members.find(m=>m.handle.toLowerCase()===x)?.name||x)).join('、')}${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
-            :`未写 @：送达全部参与成员（${activeParticipants.length} 位），各自判断是否发言${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`;
+            :handles.includes('all')?`送达全部未静音成员（${members.filter(inAll).length} 位），各自决定是否发言${isolated?isolatedCutText:''}。${downgradeNote}`
+            :handles.length?`送达 ${handles.map(x=>'@'+(members.find(m=>m.handle.toLowerCase()===x)?.name||x)).join('、')}${isolated?isolatedCutText:''}。${downgradeNote}`
+            :`未写 @：送达全部参与成员（${activeParticipants.length} 位），各自判断是否发言${isolated?isolatedCutText:''}。${downgradeNote}`;
           const policyPanel=picking==='policy'&&pub&&!locked&&!opinionOnly&&div('rrChoices',
             row(title(live&&r.live?.length?'当前讨论的工具权限':'本条工具权限上限'),grow(),ib('close','关闭权限',()=>expand(false))),
             live&&r.live?.length?sub('当前范围：'+(levels[effective]||'受限')+'。成员发言中不可扩大权限。'):row(...Object.entries(levels).map(([k,label])=>{
@@ -345,12 +346,12 @@
               return btn(reason?label+' · '+reason:label,()=>{setPolicy(k);expand(false)},effective===k?'sel':'bare',!!reason,{key:k,'aria-pressed':effective===k});
             })),sub(policyTips[effective]||'工具受限'),textDowngraded&&sub('当前输入内容触发只读/仅聊天保护，发送时将按「'+levels[effective]+'」执行。'),!(live&&r.live?.length)&&sub('只限制本次交流，不改变群默认权限或成员个人上限。'));
           function sendChoice(label,hint,selected,update,disabled=false){
-            return h('label',{title:hint},h('input',{type:'checkbox',checked:!!selected,disabled:cannot||disabled,'aria-description':hint,onChange:e=>{expand(false);update(e.target.checked)}}),label);
+            return h('label',{title:hint},h('input',{type:'checkbox',checked:!!selected,disabled:busy||!!staging||r.archived||disabled,'aria-description':hint,onChange:e=>{expand(false);update(e.target.checked)}}),label);
           }
-          const sendChoices=pub&&!locked&&!r.archived&&h('div',{className:'rrSendChoices',role:'group','aria-label':'本条发送选项'},
-            sendChoice('独立作答','本批成员互相不可见，完成后自动公开',isolated,v=>{setIsolated(v);if(v){setOpinionOnly(false);setCollectMode(false)}}),
-            sendChoice('仅记录',r.collecting?'请先开始讨论或取消暂存':'写入群聊，不通知任何成员',opinionOnly,v=>{setOpinionOnly(v);if(v){setIsolated(false);setCollectMode(false)}},!!r.collecting),
-            !live&&sendChoice('暂存多段资料','先保存资料，稍后统一开始讨论',collecting,v=>{if(!v&&r.collecting)act('cancelCollect');setCollectMode(v);if(v){setIsolated(false);setOpinionOnly(false)}}));
+          const sendChoices=pub&&!r.archived&&h('div',{className:'rrSendChoices',role:'group','aria-label':'发送模式选项'},
+            sendChoice(r.isolation?.active?`独立作答（#${r.isolation.cut} 前）`:'独立作答',r.isolation?.active?`历史已冻结在 #${r.isolation.cut} 之前；期间不读新历史，手动取消后恢复读取`:'开启后成员历史停留在开启之前，不读开启期间历史，直到手动取消',isolated,v=>setSendMode(v?'isolated':'')),
+            sendChoice('仅记录',r.collecting?'请先开始讨论或取消暂存':'写入群聊，不通知任何成员；保持勾选直到手动取消',opinionOnly,v=>setSendMode(v?'opinion':''),!!r.collecting),
+            sendChoice('暂存多段资料',live?'讨论进行中；保持勾选，讨论结束后继续暂存资料':'先保存多段资料，点「开始讨论」统一发出；保持勾选直到手动取消',collectChecked,v=>setSendMode(v?'collect':'')));
           return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog'))picking?expand(false):open('')},
             onDragOver:e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()},
             onDrop:e=>{if(e.defaultPrevented||!e.dataTransfer.files.length)return;e.preventDefault();stage(e.dataTransfer.files,e.dataTransfer.items)}},
@@ -386,7 +387,7 @@
                 pub&&r.collecting&&div('row rrRecap',
                   h('span',{className:'grow'},`已暂存 ${r.collecting.seqs?.length||0} 段资料（未召集成员）`),
                   btn('开始讨论',startCollected,'solid',busy||live),
-                  btn('取消暂存',()=>{setCollectMode(false);act('cancelCollect')},'bare danger',busy)),
+                  btn('取消暂存',()=>act('cancelCollect'),'bare danger',busy)),
                 r.archived?btn('解除归档',()=>act('settings',{patch:{archived:false}}),'',busy):div('compose',
                   reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null))),
                   pub&&div('chips',...files.map(k=>btn((r.files.find(f=>f.id===k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
