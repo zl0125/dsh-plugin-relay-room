@@ -106,6 +106,9 @@ export function classifyFailure(code, message, meta = {}) {
   } else if (upper === 'MAX_TOKENS' || /max-tokens|max_tokens/i.test(text)) {
     kind = 'network'; title = '单次输出达到上限'
     summary = `当前模型${label ? `（${label}）` : ''}单次回答达到输出长度上限，可点击重试继续，或切换其他模型。`
+  } else if (upper === 'STATE_CONFLICT') {
+    kind = 'conflict'; title = '会话状态冲突'
+    summary = raw || '成员会话出现状态冲突，已停止发布；请核对会话状态后重试或跳过该成员。'
   } else if (/正忙|已被占用|待处理输入/u.test(raw)) {
     kind = 'busy'; title = '成员私聊正忙'
     summary = '该成员私聊会话正忙或存在待发送输入，请等待空闲或处理完私聊输入后点击重试。'
@@ -248,7 +251,7 @@ const relayOutput = Object.freeze({ schema: relayOutputSchema, render: renderRel
 function imageFailure(reason, message, images) {
   return JSON.stringify({ ok: false, reason, message, ...(images ? { images } : {}) })
 }
-function imageSaveFailureMessage(error, limits, mediaType) {
+export function imageSaveFailureMessage(error, limits, mediaType) {
   const code = typeof error?.code === 'string' ? error.code : ''
   switch (code) {
     case 'TOO_MANY_IMAGES':
@@ -455,11 +458,17 @@ async function checkHistory(session, ownerId, requestId) {
   }
 }
 
-function scopeDelivery(ctx, agent, options, state, route, valid) {
+function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   const { mode, channel='public', onTool, onDelta, signal } = options
   const scoped = agent.ctx
   const programs = new Map()
   const dispatched = new Map()
+  const valid = () => !bindingIssue()
+  const markInvalid = reason => {
+    state.invalid = true
+    if (!state.invalidReason && reason) state.invalidReason = reason
+  }
+  const sourceTag = msg => msg?.source?.kind ? `（来源：${msg.source.kind}${msg.source.form ? '/' + msg.source.form : ''}）` : ''
   const isRelayCallName = name => typeof name === 'string' && (name === 'relay' || /(?:^|[_:])relay$/.test(name))
   const isBridgeCallName = name => name === 'agy_tool'
   const recordBridgedCall = (id, rawArgs) => {
@@ -484,8 +493,9 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   const relayDenyReason = exec => {
     if (!state.started || state.reason || signal.aborted) return '群工具授权已失效（当前成员发言轮次已结束或已取消）[RELAY_DELIVERY_ENDED]'
     if (!state.committed) return '群工具授权已失效（当前轮次投递尚未提交）[RELAY_INPUT_NOT_COMMITTED]'
-    if (state.invalid) return '群工具授权已失效（当前会话收到外部输入或状态冲突）[RELAY_EXTERNAL_INPUT_CONFLICT]'
-    if (!valid()) return '群工具授权已失效（成员会话绑定或工作区已变化）[RELAY_SESSION_REBOUND]'
+    if (state.invalid) return `群工具授权已失效（${state.invalidReason || '当前会话收到未知外部输入或状态冲突'}）[RELAY_EXTERNAL_INPUT_CONFLICT]`
+    const bindErr = bindingIssue()
+    if (bindErr) return `群工具授权已失效（${bindErr}）[RELAY_SESSION_REBOUND]`
     if (exec.agent !== agent || exec.name !== 'relay') return '群工具授权已失效（调用主体与当前成员会话不匹配）[RELAY_AGENT_MISMATCH]'
     if (!(exec.definition === tool || exec.definition?.origin === tool)) return '群工具授权已失效（工具定义与当前轮次不匹配）[RELAY_TOOL_DEFINITION_MISMATCH]'
     if (exec.parent) {
@@ -588,34 +598,92 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
   keep(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:canAsk?[ask]:[]}))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
-    if (!entries.length&&ctx.agentPresets.presetForSession(agent.session)==='chat')return
+    const activePreset = ctx.agentPresets?.composedPreset?.(agent.ctx) ?? ctx.agentPresets.presetForSession(agent.session)
+    if (!entries.length && activePreset === 'chat') return
     if (!entries.includes(tool)&&!entries.some(t=>t.name==='run_code')) throw new Error('当前预设不支持群聊工具')
   }
   const ours = msg => msg.source?.kind === PRESET && msg.source.ownerId === state.ownerId &&
     msg.source.requestId === options.requestId && state.sent.has(msg.id)
   const isRoster = msg => msg.source?.kind === 'relay-room-roster' && state.rosterIds.has(msg.id)
+  const isHumanInput = msg => msg?.source?.kind === 'user'
+  const allowedMessage = msg => ours(msg) || contextOnly(msg) || isRoster(msg) || isHumanInput(msg)
   on('agent/inbox/inserted', ({ message }) => {
-    if (!ours(message) && !contextOnly(message) && !isRoster(message)) state.invalid = true
+    if (isHumanInput(message)) { state.humanInterjected = true; return }
+    if (!ours(message) && !contextOnly(message) && !isRoster(message)) {
+      markInvalid(`检测到未知外部输入${sourceTag(message)}`)
+    }
   })
   let lastRoster=options.roster,lastSupplement=0
   on('agent/pre-step', async (event, next) => {
     const { messages, turn, modelSelection } = event
-    if (!state.started || state.invalid || !valid() || !messages.every(m=>ours(m)||contextOnly(m)||isRoster(m)) ||
-        (state.turn == null ? !messages.some(m => m.id === state.id) : state.turn !== turn) ||
-        modelSelection.provider !== route.provider || modelSelection.model !== route.model ||
-        modelSelection.reasoningEffort !== route.reasoningEffort) {
-      state.invalid = true
+    if (!state.started || state.invalid) {
+      markInvalid('群聊投递尚未开始或已失效')
       return { kind: 'reject' }
+    }
+    const bindErr = bindingIssue()
+    if (bindErr) {
+      markInvalid(bindErr)
+      return { kind: 'reject' }
+    }
+    const badInput = messages.find(m => !allowedMessage(m))
+    if (badInput) {
+      markInvalid(`当前步骤包含未知外部输入${sourceTag(badInput)}`)
+      return { kind: 'reject' }
+    }
+    if (state.turn == null) {
+      if (!messages.some(m => m.id === state.id)) {
+        markInvalid('首轮投递未命中本次群聊消息')
+        return { kind: 'reject' }
+      }
+    } else if (state.turn !== turn) {
+      const humanContinuation = state.committed && state.reason?.kind === 'completed' && turn > state.turn && messages.some(isHumanInput)
+      if (humanContinuation) {
+        if (state.final && !state.final.content.some(b => b.type === 'tool-call')) {
+          const prevRaw = textOf(state.final)
+          const prevText = (channel === 'public' ? publicText(prevRaw) : prevRaw).trim()
+          if (prevText && !/^\[(?:SILENT|PASS)\]$/.test(prevRaw.trim())) state.turnTexts.push(prevText)
+        }
+        state.turn = turn
+        state.reason = null
+        state.final = null
+        state.humanInterjected = true
+      } else {
+        markInvalid(`会话轮次发生非预期跳转（预期 #${state.turn}，实际 #${turn}）`)
+        return { kind: 'reject' }
+      }
+    }
+    if (!modelSelection?.provider || !modelSelection?.model) {
+      markInvalid('成员当前模型配置为空或无效（缺少 provider/model）')
+      return { kind: 'reject' }
+    }
+    if (modelSelection.provider !== route.provider || modelSelection.model !== route.model ||
+        modelSelection.reasoningEffort !== route.reasoningEffort) {
+      route.provider = modelSelection.provider
+      route.model = modelSelection.model
+      if (modelSelection.reasoningEffort) route.reasoningEffort = modelSelection.reasoningEffort
+      else delete route.reasoningEffort
+      options.onModelChange?.({ provider: route.provider, model: route.model, effort: route.reasoningEffort || '' })
     }
     state.steps++
     state.turn = turn
     checkTools()
     const decision = await next()
-    if (decision.kind === 'enter' && (state.invalid || !valid() ||
-        !decision.messages.every(m => ours(m) || contextOnly(m) || isRoster(m)) ||
-        !messages.every(m => decision.messages.some(x => x.id === m.id)))) {
-      state.invalid = true
-      return { kind: 'reject' }
+    if (decision.kind === 'enter') {
+      if (state.invalid) return { kind: 'reject' }
+      const afterBindErr = bindingIssue()
+      if (afterBindErr) {
+        markInvalid(afterBindErr)
+        return { kind: 'reject' }
+      }
+      const badDecisionMsg = decision.messages.find(m => !allowedMessage(m))
+      if (badDecisionMsg) {
+        markInvalid(`步骤前置钩子注入了未知外部消息${sourceTag(badDecisionMsg)}`)
+        return { kind: 'reject' }
+      }
+      if (!messages.every(m => decision.messages.some(x => x.id === m.id))) {
+        markInvalid('步骤前置钩子移除了本轮已提交的输入消息')
+        return { kind: 'reject' }
+      }
     }
     if(decision.kind==='enter'&&options.currentRoster){
       const roster=options.currentRoster()
@@ -634,7 +702,8 @@ function scopeDelivery(ctx, agent, options, state, route, valid) {
     if (session !== agent.session || !state.started || state.invalid) return
     if (type === 'user/message') {
       if (contextOnly(data) || isRoster(data)) return
-      if (!ours(data)) state.invalid = true
+      if (isHumanInput(data)) { state.humanInterjected = true; return }
+      if (!ours(data)) markInvalid(`会话日志写入了未知外部消息${sourceTag(data)}`)
       else if (data.id === state.id) {state.committed = true;state.inputSeq=seq}
       return
     }
@@ -839,9 +908,54 @@ export function createNative(ctx) {
     const header=agent.session?.header
     const isReleasedDm=agent.id.startsWith(DM_PREFIX)&&releasedChecker(agent.id)
     if(!isOrdinarySessionHeader(agent.id,header,isReleasedDm)||sessionPreset(agent)===PRESET||privateTools.has(agent.id))return
-    let claim
-    // Only accept SDK children of the live run_code invocation for this human turn.
+    let claim,lastUserClaim=null,fallbackTurn=0
+    // Accept SDK children of run_code and external MCP bridge parents (agy_tool).
     const programs=new Map()
+    const isAllowedDefinition=(def,toolRef)=>!def||def===toolRef||def.origin===toolRef||def.name===toolRef.name
+    async function resolveClaim(){
+      if(resultTurns.has(agent))throw Error('群聊结果通知轮次禁止自动操作群聊')
+      if(claim)return claim
+      let latestUser=null,latestIsResult=false
+      const surface=agent.session?.surface
+      if(surface?.nodes?.length&&typeof agent.session.eventAt==='function'){
+        for(let i=surface.nodes.length-1;i>=0;i--){
+          const ev=agent.session.eventAt(surface.nodes[i])
+          if(ev?.type==='user/message'){
+            if(ev.data?.source?.kind===resultSource){latestIsResult=true;break}
+            if(ev.data?.source?.kind==='user'){
+              latestUser={text:textOf(ev.data),turn:Math.max(++fallbackTurn,Number.isSafeInteger(ev.seq)?ev.seq:fallbackTurn)}
+              break
+            }
+          }
+        }
+      }else if(typeof agent.session?.readEvents==='function'){
+        try{
+          const evs=await agent.session.readEvents()
+          for(let i=(evs?.length||0)-1;i>=0;i--){
+            const ev=evs[i]
+            if(ev?.type==='user/message'){
+              if(ev.data?.source?.kind===resultSource){latestIsResult=true;break}
+              if(ev.data?.source?.kind==='user'){
+                latestUser={text:textOf(ev.data),turn:Math.max(++fallbackTurn,Number.isSafeInteger(ev.seq)?ev.seq:i+1)}
+                break
+              }
+            }
+          }
+        }catch{}
+      }
+      if(latestIsResult)throw Error('群聊结果通知轮次禁止自动操作群聊')
+      if(latestUser){
+        if(lastUserClaim&&lastUserClaim.text===latestUser.text&&lastUserClaim.turn>=latestUser.turn)return lastUserClaim
+        lastUserClaim=latestUser
+        return latestUser
+      }
+      if(agent.status==='running'){
+        if(lastUserClaim)return lastUserClaim
+        lastUserClaim={text:'',turn:++fallbackTurn}
+        return lastUserClaim
+      }
+      return null
+    }
     const string={type:'string'},bool={type:'boolean'},integer={type:'integer'}
     const policySpec={type:'string',enum:['project','inspect','chat'],description:'项目操作、只读检查或仅聊天。不得突破群规则、成员权限及本轮用户授权。'}
     const deliverySpec={isolated:{type:'boolean',description:'明确要求独立分析时开启，成员不提前看到同批其他人的结果。'},notify:{type:'boolean',description:'仅用户明确要求回传本次群聊结果时开启；无法投递可用 results 查询。'},toolPolicy:policySpec}
@@ -851,18 +965,18 @@ export function createNative(ctx) {
       source:{type:'string',enum:['new','current','session'],description:'current 为本对话的原生分支；session 需 sourceSessionId；分支默认继承模型。'},sourceSessionId:string,
       replace:{type:'string',description:'替换模板或复用群中的同名位置；未指定时追加。'}}}
     const settingsSpec={type:'object',additionalProperties:false,properties:{name:string,description:string,notice:string,subject:string,background:bool,hidePrivateSessions:bool,privateLookup:bool,liveUpdates:bool,historyIndex:bool,adaptive:bool,syncTokens:integer,recent:integer,reserve:integer,syncMode:string,auto:{type:'string',enum:['manual','confirm','auto']},allowWatch:bool,allowDelegate:bool,allowReview:bool,allowMemberManage:bool,autoLimit:integer,pinned:bool,muted:bool,defaultPolicy:policySpec,autoRecall:bool,autoKnowledge:bool,autoBriefing:bool}}
-    const guardOrdinary=(toolRef,input,exec)=>{
-      const current=claim
+    const guardOrdinary=async(toolRef,input,exec)=>{
+      const current=await resolveClaim()
       const parent=exec.parent&&programs.get(exec.parent.token)
-      if(exec.parent&&(!parent||parent.claim!==current||parent.root!==exec.rootCallId||parent.step!==exec.toolStep))throw Error('群聊工具只允许本轮直接调用或通过本会话 run_code SDK 调用')
-      if(!current||!launchHandler||exec.agent!==agent||(exec.definition!==toolRef&&exec.definition?.origin!==toolRef)||exec.name!==toolRef.name||!isObject(input))throw Error('仅允许普通会话本轮用户直接操作群聊')
+      if(exec.parent&&(!parent||parent.root!==exec.rootCallId||parent.step!==exec.toolStep))throw Error('群聊工具只允许本轮直接调用或通过本会话 run_code / MCP 桥接 SDK 调用')
+      if(!current||!launchHandler||exec.agent!==agent||!isAllowedDefinition(exec.definition,toolRef)||exec.name!==toolRef.name||!isObject(input))throw Error('仅允许普通会话本轮用户直接操作群聊')
       const workspace=()=>ctx.workspaceRegistry.list().filter(w=>ctx.workspaceRegistry.get(w.id)?.sessionIds?.includes(agent.id))
       const found=workspace()
       if(found.length!==1)throw Error('无法唯一确定当前工作区，请先将会话放入工作区')
       const validate=()=>{
         exec.signal.throwIfAborted()
         const now=workspace()
-        if(closed||claim!==current||ctx.agents.get(agent.id)!==agent||now.length!==1||now[0].id!==found[0].id)throw Error('本轮建群授权或工作区已改变，请重新确认')
+        if(closed||resultTurns.has(agent)||ctx.agents.get(agent.id)!==agent||now.length!==1||now[0].id!==found[0].id)throw Error('当前会话或工作区状态已改变，请重试')
       }
       validate()
       return {current,workspaceId:found[0].id,validate}
@@ -870,7 +984,7 @@ export function createNative(ctx) {
     async function launch(current,workspaceId,validate,input,exec){
       const result=await launchHandler({text:current.text,turn:current.turn,callId:exec.callId,input,workspaceId,sessionId:agent.id,validate})
       if(result?.notify===true&&result.roomId&&result.runId&&result.workspaceId===workspaceId&&
-          (input.action==='confirm'||input.action==='send'&&input.notify===true)&&record.active&&claim===current&&!exec.signal.aborted){
+          (input.action==='confirm'||input.action==='send'&&input.notify===true)&&record.active&&!resultTurns.has(agent)&&!exec.signal.aborted){
         record.subscriptions.add(JSON.stringify([workspaceId,result.roomId,result.runId]))
         if(record.subscriptions.size>128)record.subscriptions.delete(record.subscriptions.values().next().value)
       }
@@ -889,14 +1003,19 @@ export function createNative(ctx) {
       }},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec){
-        const {current,workspaceId,validate}=guardOrdinary(tool,input,exec)
+        const {current,workspaceId,validate}=await guardOrdinary(tool,input,exec)
         const call=()=>launch(current,workspaceId,validate,input,exec)
         if(['catalog','sessions','inspect_session','room_info','results','send'].includes(input.action))return JSON.stringify(await call())
         const pending=current.promise??=call()
-        const result=await pending
-        // A clarification is not a mutation. Allow catalog → create in this same turn.
-        if(current.promise===pending&&(result.unresolved||result.needsTopic))current.promise=null
-        return JSON.stringify(result)
+        try{
+          const result=await pending
+          // A clarification is not a mutation. Allow catalog → create in this same turn.
+          if(current.promise===pending&&(result.unresolved||result.needsTopic))current.promise=null
+          return JSON.stringify(result)
+        }catch(err){
+          if(current.promise===pending)current.promise=null
+          throw err
+        }
       },
     })
     const sendTool=Object.freeze({
@@ -911,7 +1030,7 @@ export function createNative(ctx) {
       }},
       output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
       async execute(input,exec){
-        const {current,workspaceId,validate}=guardOrdinary(sendTool,input,exec)
+        const {current,workspaceId,validate}=await guardOrdinary(sendTool,input,exec)
         const payload={action:'send',roomId:input.roomId,text:input.text,isolated:input.isolated,notify:input.notify,targets:input.targets,toolPolicy:input.toolPolicy,workspaceId:input.workspaceId}
         return JSON.stringify(await launch(current,workspaceId,validate,payload,exec))
       },
@@ -922,18 +1041,32 @@ export function createNative(ctx) {
       const offSend=agent.ctx.tools.register(sendTool)
       const unguard=agent.ctx.tools.guard?.(exec=>exec.agent===agent&&resultTurns.has(agent)?'群聊结果通知没有工具执行授权':undefined)
       const dispatch=agent.ctx.on('tools/execute',async(exec,next)=>{
-        if(exec.agent!==agent||exec.parent||exec.name!=='run_code'||!claim||typeof exec.token!=='symbol'||!exec.toolStep?.declares(exec.definition))return next()
-        programs.set(exec.token,{claim,root:exec.rootCallId,step:exec.toolStep})
+        if(exec.agent!==agent||exec.parent||!['run_code','agy_tool'].includes(exec.name)||typeof exec.token!=='symbol'||!exec.toolStep?.declares(exec.definition))return next()
+        programs.set(exec.token,{root:exec.rootCallId,step:exec.toolStep})
         try{return await next()}finally{programs.delete(exec.token)}
       })
-      const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
+      const onSessionEvent=agent.ctx.on('session/event',(session,{type,data,seq})=>{
+        if(session!==agent.session||type!=='user/message')return
+        if(data?.source?.kind===resultSource){lastUserClaim=null;return}
+        if(data?.source?.kind==='user'){
+          const nextTurn=Number.isSafeInteger(seq)?Math.max(++fallbackTurn,seq):++fallbackTurn
+          lastUserClaim={text:textOf(data),turn:nextTurn}
+        }
+      })
+      const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{
+        claim=v
+        if(v){
+          if(Number.isSafeInteger(v.turn))fallbackTurn=Math.max(fallbackTurn,v.turn)
+          lastUserClaim=v
+        }
+      },{
         shouldGuide:cur=>Boolean(launchHandler)&&(
           /(?:建|创建|建立|开启|开|组|拉|邀请).{0,32}群|群聊.{0,24}(?:邀请|拉|讨论)|^确认群聊操作 /u.test(cur.text)||
           /(?:在|到|给|向|往).{0,8}群(?:聊)?(?:里|中)?(?:发|发送|下达|布置|通知|说|指令|启动|开工|催|安排)|(?:发|发送|转发|下达|布置).{0,16}(?:到|给|进)群|群(?:聊)?(?:里|中).{0,12}(?:发|发送|开工|启动|指令|通知|继续|开始)/u.test(cur.text)
         ),
         buildHint:()=>`Relay Room 操作提示（非用户授权）：建群/查群/管理用 ${toolRouteHint(agent,tool)}；向已有群发消息用 ${toolRouteHint(agent,sendTool)}，仅本人明确要求回传结果时用 notify。先 catalog 查群和模型。把你自己拉入群用 source:current，其他分支用 sessions 查 ID，成员可写 hint、effort、agentPreset（从 presets 选会话模式）。create 不填 topic 仅建群，建群/成员变更须展示完整计划并用 confirm 确认。不可改用 HTTP 或桌面。`,
       })
-      return ()=>{record.subscriptions.clear();programs.clear();dispatch();unbindGuide();unguard?.();offSend();offCreate()}
+      return ()=>{record.subscriptions.clear();programs.clear();onSessionEvent?.();dispatch();unbindGuide();unguard?.();offSend();offCreate()}
     },'relay-room: ordinary Session group launcher')
     privateTools.set(agent.id,record)
   }
@@ -949,6 +1082,16 @@ export function createNative(ctx) {
     if(!owner)return attachLauncher(agent)
     if(privateTools.has(agent.id))return
     let record
+    const privatePrograms=new Map()
+    const isAllowedPrivate=exec=>{
+      if(exec.agent!==agent||exec.name!=='relay_room_private')return false
+      if(exec.definition&&exec.definition!==tool&&exec.definition.origin!==tool&&exec.definition.name!==tool.name)return false
+      if(exec.parent){
+        const parent=privatePrograms.get(exec.parent.token)
+        if(!parent||parent.root!==exec.rootCallId||parent.step!==exec.toolStep)return false
+      }
+      return true
+    }
     const tool=Object.freeze({
       name:'relay_room_private',host:'independent',
       description:'成员私聊：可只读查询获授权资料。公开操作须本轮用户明确要求。publish_files {} 从用户指令提取文件名，仅公开工作区文件路径引用，跟随原件变化，不保存副本，不召集成员。未点名或不明确时列出候选，请用户回复“把 文件名1、文件名2 发到群里”。其他参数放 args：'+privateActions.map(k=>k+' '+actions[k]).join('；'),
@@ -958,7 +1101,7 @@ export function createNative(ctx) {
       }},
       output:relayOutput,
       async execute(input,exec){
-        const authorized=record?.active&&exec.agent===agent&&exec.name==='relay_room_private'&&exec.definition===tool&&!exec.parent
+        const authorized=record?.active&&isAllowedPrivate(exec)
         if(!authorized)throw Error('Relay Room 私聊工具授权已失效')
         if(!isObject(input)||!avatarActions.includes(input.action)||!isObject(input.args))throw Error('请提供有效的 action 与 args 对象')
         exec.signal.throwIfAborted()
@@ -974,8 +1117,13 @@ export function createNative(ctx) {
       if(!record.active||record.dispose||ctx.agents.get(agent.id)!==agent)return
       record.dispose=agent.ctx.effect(()=>{
         const unregister=agent.ctx.tools.register(tool)
+        const dispatch=agent.ctx.on('tools/execute',async(exec,next)=>{
+          if(exec.agent!==agent||exec.parent||!['run_code','agy_tool'].includes(exec.name)||typeof exec.token!=='symbol'||!exec.toolStep?.declares(exec.definition))return next()
+          privatePrograms.set(exec.token,{root:exec.rootCallId,step:exec.toolStep})
+          try{return await next()}finally{privatePrograms.delete(exec.token)}
+        })
         const unguard=agent.ctx.tools.guard(exec=>exec.name==='relay_room_private'&&
-          !(exec.agent===agent&&exec.definition===tool&&!exec.parent)?'仅允许当前成员私聊中的 Relay Room 转达工具':undefined)
+          !isAllowedPrivate(exec)?'仅允许当前成员私聊中的 Relay Room 转达工具':undefined)
         const claimed=agent.ctx.on('agent/inbox/claimed',({agent:owner,message,turn})=>{
           if(owner===agent&&message.source?.kind==='user'){record.humanRequest=textOf(message);record.humanTurn=turn}
         })
@@ -992,7 +1140,7 @@ export function createNative(ctx) {
           if(roster===null)return withRoster(decision,'当前群成员目录不可用。不要根据旧名单操作群聊或使用 relay_room_private 转达。')
           return withRoster(decision,roster+' 当前是私聊。relay_room_private：查名单用 members，定向传话用 tell_member，发文件到本群用 publish_files，不需要指定接收成员。仅按本轮用户明确要求公开。')
         })
-        return ()=>{preStep();stopping();claimed();unguard();unregister()}
+        return ()=>{privatePrograms.clear();dispatch?.();preStep();stopping();claimed();unguard();unregister()}
       },'relay-room: member private relay tool')
     }
     record.suspend=()=>{
@@ -1031,7 +1179,7 @@ export function createNative(ctx) {
       async execute(input,exec){
         if(closed||!record?.active||!templateHandler)throw Error('Relay Room 模板服务暂不可用')
         if(resultTurns.has(agent)||active.has(agent.id)||opening.has(agent.id))throw Error('群聊讨论或通知轮次中不可操作群聊模板')
-        if(exec.agent!==agent||exec.name!==tool.name||(exec.definition!==tool&&exec.definition?.origin!==tool)||!isObject(input))throw Error('Relay Room 模板工具授权已失效')
+        if(exec.agent!==agent||exec.name!==tool.name||(exec.definition&&exec.definition!==tool&&exec.definition.origin!==tool&&exec.definition.name!==tool.name)||!isObject(input))throw Error('Relay Room 模板工具授权已失效')
         exec.signal.throwIfAborted()
         const result=await templateHandler({sessionId:agent.id,input})
         exec.signal.throwIfAborted()
@@ -1304,15 +1452,44 @@ export function createNative(ctx) {
       throw new Error('不允许接管其他会话，或群成员的原生会话已失效')
     }
     const catalog = await ctx.modelController.catalog()
-    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), rosterIds: new Set(), calls: new Set(), bridgedCalls: new Set(), nativeCalls:new Map(), mutatedTools: new Set(), nativeToolCalls: 0, evidence:new Map(),presented:new Map(),steps: 0, usage: null, cleanup:[] }
+    const state = { id: crypto.randomUUID(), ownerId, sent: new Set(), rosterIds: new Set(), calls: new Set(), bridgedCalls: new Set(), nativeCalls:new Map(), mutatedTools: new Set(), nativeToolCalls: 0, evidence:new Map(),presented:new Map(),steps: 0, usage: null, turnTexts: [], invalidReason: '', cleanup:[] }
     function input(id, content) {
       state.sent.add(id)
       return { id, role: 'user', content, source: { kind: PRESET, requestId, ownerId, form: 'relay', ...(id===state.id&&options.display?{display:options.display}:{}) } }
     }
-    const bound = agent => available() && agent.session.header.cwd === cwd &&
-      ctx.workingDirectory.get(agent.session) === cwd && !ctx.workingDirectory.host(agent.session) &&
-      agent.session.id===sessionId && memberHeader(sessionId,agent.session.header,parentSession) &&
-      ctx.agentPresets.presetForSession(agent.session) === preset && sessionPreset(agent)===preset && ctx.agents.get(sessionId)===agent
+    function syncPreset(agent) {
+      const recorded = ctx.agentPresets.presetForSession(agent.session)
+      const composed = ctx.agentPresets?.composedPreset?.(agent.ctx)
+      const next = composed ?? recorded ?? agent.session.header.agentPreset
+      if (!next || next === PRESET || recorded === PRESET) {
+        return `成员会话模式不可用（${next || '空'}）`
+      }
+      if (preset && next !== preset) {
+        preset = next
+        options.onPresetChange?.(preset)
+      } else if (!preset) {
+        preset = next
+      }
+      return ''
+    }
+    const bindingIssue = agent => {
+      if (signal.aborted) return '群聊发言已取消'
+      const current = ctx.workspaceRegistry.get(workspaceId)
+      if (!current) return '所属工作区已关闭或不存在'
+      if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) return '成员会话已被归档'
+      if (!current.sessionIds.includes(parentSession)) return '群聊入口会话已移出当前工作区'
+      if (!current.sessionIds.includes(sessionId)) return '成员会话已移出当前工作区'
+      if (directory(current) !== cwd || agent.session.header.cwd !== cwd ||
+          ctx.workingDirectory.get(agent.session) !== cwd || ctx.workingDirectory.host(agent.session)) {
+        return '工作区或成员会话目录已变更'
+      }
+      if (agent.session.id !== sessionId || !memberHeader(sessionId, agent.session.header, parentSession)) {
+        return '成员原生会话标识或绑定头已变化'
+      }
+      if (ctx.agents.get(sessionId) !== agent) return '成员底层原生会话实例已被替换或释放'
+      return syncPreset(agent)
+    }
+    const bound = agent => !bindingIssue(agent)
     function effective(session){
       const id=ctx.agentPresets.presetForSession(session)??session.header.agentPreset
       if(!id||id===PRESET)throw Error('成员会话当前模式不可用，请在私聊中检查预设')
@@ -1338,19 +1515,21 @@ export function createNative(ctx) {
       if(!bound(agent)||state.invalid)throw Error('成员会话绑定或模式已变化，请等待切换完成后重试')
       restorePrivateTool=privateTools.get(agent.id)?.suspend?.()
       restoreTemplateTool=templateTools.get(agent.id)?.suspend?.()
-      const route=agent.model.current()
-      const {provider,model,reasoningEffort:effort}=route||{}
+      const initialRoute=agent.model.current()
+      const {provider,model,reasoningEffort:effort}=initialRoute||{}
       if(provider)activeProvider=provider
       if(model)activeModel=model
       if(effort!==undefined)activeEffort=effort||''
       const selection=flatten(catalog).find(m=>m.provider===provider&&m.model===model)
       if(!selection || (effort&&!selection.efforts.includes(effort)))throw Error('请在成员原生会话选择可用模型及推理强度')
+      const route={provider,model,...(effort?{reasoningEffort:effort}:{})}
+      state.route=route
       const content=await ctx.attachments.admitPromptContent([
         {type:'text',text:options.prepareContext?.(capacityHint(agent.session,route))??prompt},
         ...images.map(({name,mediaType,base64})=>({type:'image',mediaType,data:base64,...(name?{name}:{})})),
       ])
       if(!bound(agent)||agent.status!=='idle'||hasPending(agent))throw Error('准备上下文时原生会话已被占用')
-      const checkTools=scopeDelivery(ctx,agent,options,state,route,()=>bound(agent))
+      const checkTools=scopeDelivery(ctx,agent,options,state,route,()=>bindingIssue(agent))
       checkTools()
       signal.addEventListener('abort', stop, { once: true })
       signal.throwIfAborted()
@@ -1370,13 +1549,22 @@ export function createNative(ctx) {
       const hasSideEffects=state.mutatedTools.size>0||state.presented.size>0||state.changeSeq!=null
       const retryInfo=state.lastRetry?`已自动重试 ${state.lastRetry.retry}/${state.lastRetry.maxRetries} 次`:''
       const partial=state.invalid?'':publicText(state.partial||'',true).trim().slice(-240)
+      const finalProvider=route.provider,finalModel=route.model,finalEffort=route.reasoningEffort||''
+      const latest=agent.model?.current?.()
+      const outProvider=latest?.provider&&latest?.model?latest.provider:finalProvider
+      const outModel=latest?.provider&&latest?.model?latest.model:finalModel
+      const outEffort=latest?.provider&&latest?.model?(latest.reasoningEffort||''):finalEffort
       const failWith=(code,message)=>{
         const err=new Error(message)
-        err.detail=classifyFailure(code,message,{provider,model,effort:effort||'',steps:state.steps,lastActivity:state.lastActivity||'',partial,retryInfo,evidence,output,hasSideEffects,nativeToolCalls:state.nativeToolCalls})
+        err.detail=classifyFailure(code,message,{provider:finalProvider,model:finalModel,effort:finalEffort,steps:state.steps,lastActivity:state.lastActivity||'',partial,retryInfo,evidence,output,hasSideEffects,nativeToolCalls:state.nativeToolCalls})
         return err
       }
       // The owned handle closes and flushes only this Session in finally.
-      if (state.invalid || !bound(agent) || hasPending(agent)) throw failWith('STATE_CONFLICT','群聊会话出现外部输入或状态不一致，已停止发布')
+      const conflictReason = state.invalidReason
+        || bindingIssue(agent)
+        || (hasPending(agent) ? `原生会话仍有未处理的排队输入（下轮 ${agent.inbox.nextTurn.length} 条，下步 ${agent.inbox.nextStep.length} 条）` : '')
+        || (state.invalid ? '会话内部状态不一致' : '')
+      if (conflictReason) throw failWith('STATE_CONFLICT', `群聊会话状态冲突（${conflictReason}），已停止发布`)
       if (state.reason?.kind !== 'completed') {
         const errInfo=state.reason?.error||state.lastRetry
         const code=state.reason?.kind==='max-tokens'?'MAX_TOKENS':errInfo?.code
@@ -1384,23 +1572,24 @@ export function createNative(ctx) {
       }
       const message = state.final
       const isPublic=(options.channel??'public')==='public'
-      const validFinal = Boolean(state.committed && message && message.source.provider === provider && message.source.model === model && !message.content.some(b => b.type === 'tool-call'))
+      const validFinal = Boolean(state.committed && message && message.source.provider === finalProvider && message.source.model === finalModel && !message.content.some(b => b.type === 'tool-call'))
       const raw = validFinal ? textOf(message) : ''
-      const silent = isPublic && validFinal && /^\[(?:SILENT|PASS)\]$/.test(raw.trim())
-      const text = isPublic ? publicText(raw) : raw
+      const silent = !state.turnTexts.length && isPublic && validFinal && /^\[(?:SILENT|PASS)\]$/.test(raw.trim())
+      const lastText = isPublic ? publicText(raw) : raw
+      const text = state.turnTexts.length ? [...state.turnTexts, lastText.trim()].filter(Boolean).join('\n\n') : lastText
       if (!validFinal || (!silent && !text.trim())) {
         if (isPublic && state.committed && !message?.content?.some(b => b.type === 'tool-call') && options.allowEmpty?.({ nativeToolCalls: state.nativeToolCalls, hasSideEffects })) {
-          return { text: '', emptyProse: true, turn: state.turn, usage: state.usage, provider, model, effort, agentPreset: preset, evidence, output, nativeToolCalls: state.nativeToolCalls, hasSideEffects }
+          return { text: '', emptyProse: true, turn: state.turn, usage: state.usage, provider: outProvider, model: outModel, effort: outEffort, agentPreset: preset, evidence, output, nativeToolCalls: state.nativeToolCalls, hasSideEffects }
         }
         throw failWith('EMPTY_RESPONSE','没有可发布的原生最终回答')
       }
-      return { text:silent?'':text,...(silent?{silent:true}:{}), turn: state.turn, usage: state.usage, provider, model, effort,agentPreset:preset,evidence,output,nativeToolCalls:state.nativeToolCalls,hasSideEffects }
+      return { text:silent?'':text,...(silent?{silent:true}:{}), turn: state.turn, usage: state.usage, provider: outProvider, model: outModel, effort: outEffort,agentPreset:preset,evidence,output,nativeToolCalls:state.nativeToolCalls,hasSideEffects }
     } catch (err) {
       if (err && !err.detail && !signal.aborted) {
         const retryInfo=state.lastRetry?`已自动重试 ${state.lastRetry.retry}/${state.lastRetry.maxRetries} 次`:''
         const partial=state.invalid?'':publicText(state.partial||'',true).trim().slice(-240)
         err.detail = classifyFailure(err.code, err.message, {
-          provider: activeProvider, model: activeModel, effort: activeEffort,
+          provider: state.route?.provider || activeProvider, model: state.route?.model || activeModel, effort: state.route?.reasoningEffort ?? activeEffort,
           steps: state.steps, lastActivity: state.lastActivity || '', partial, retryInfo,
           evidence: Array.from(state.evidence, ([key, count]) => `${key} × ${count}`),
           hasSideEffects: state.mutatedTools.size > 0 || state.presented.size > 0 || state.changeSeq != null,
@@ -1437,26 +1626,65 @@ export function createNative(ctx) {
     for (const item of current) item.abort.abort()
     await Promise.allSettled(current.map(item => item.done))
   }
-  async function ownedSessions(r,cwd,exclude=new Set()){
+  async function ownedSessions(r,cwd,exclude=new Set(),sideIds=new Set(),memberChildren=new Set(),move){
     const anchor=makeAnchorId(r.id)
     const legacy=new Set(r.members.flatMap(m=>[m.sessionId,...(m.legacyIds||[])]))
     const deleted=new Set(r.deletedSessions||[])
-    const ids=[]
+    const ids=[],children=new Map()
+    function verify(id,h){
+      if(move){
+        const owner=ctx.workspaceRegistry.resolveBySession?.(id)?.id
+        const atTarget=h.cwd===move.cwd&&(!owner||owner===move.id)
+        const atSource=h.cwd===cwd&&(!owner||owner===r.workspaceId)
+        if(!atTarget&&!atSource)throw Error(`会话 ${id} 不在本次迁移的两个工作区内，已停止`)
+        if(move.restore?!atSource:!atTarget){
+          if(h.origin==='side'||h.origin==='subagent')throw Error(`DSH 不支持移动 ${h.origin} 子会话 ${id}，请先处理该会话或恢复原工作区`)
+          move.pending.add(id)
+        }
+      }else checkSessionOwner(ctx.workspaceRegistry,r.workspaceId,id)
+      const a=ctx.agents.get(id)
+      if(opening.has(id)||active.has(id)||a&&(a.status!=='idle'||hasPending(a)))throw Error(`关联会话 ${id} 正在运行或排队，请先停止`)
+    }
     for(const {header:h} of await ctx.sessionPersistence.list()){
       const id=h.id,parsed=parseAnyDmId(id),sameRoom=parsed?.roomId===r.id?parsed:null
+      if(h.parentSession&&(h.origin==='side'||h.origin==='subagent')){
+        if(!children.has(h.parentSession))children.set(h.parentSession,[])
+        children.get(h.parentSession).push(h)
+      }
       if(id!==anchor&&exclude.has(id))continue
       const child=h.parentSession===anchor&&h.origin==='side'
       if(id!==anchor&&!sameRoom&&!child&&!legacy.has(id)&&!deleted.has(id))continue
       const direct=sameRoom&&(r.members.some(m=>m.id===sameRoom.memberId&&sameRoom.generation<=m.generation)||deleted.has(id))
-      const group=h.agentPreset===PRESET&&(id===anchor?!h.parentSession:child||legacy.has(id)&&!h.parentSession)
+      const group=h.agentPreset===PRESET&&(id===anchor?!h.parentSession:legacy.has(id)&&(child||!h.parentSession))
       const owned=direct&&(sameRoom.suffix==='-main'?memberHeader(id,h,anchor):child||(!h.parentSession&&!sameRoom.suffix))
-      if(h.cwd!==cwd||!(owned||group)||(h.isSeeded&&!(owned&&sameRoom?.suffix==='-main')))throw Error('存在无法确认归属的关联会话，已停止解散')
-      checkSessionOwner(ctx.workspaceRegistry,r.workspaceId,id)
-      const a=ctx.agents.get(id)
-      if(opening.has(id)||active.has(id)||a&&(a.status!=='idle'||hasPending(a)))throw Error('有成员会话正在运行或排队，请先停止')
+      // DSH creates seeded side conversations under the navigation session.
+      // They belong to the room, not to a member's private session lifecycle.
+      const side=child&&id!==anchor&&!sameRoom&&!legacy.has(id)&&!deleted.has(id)&&
+        !id.startsWith(DM_PREFIX)&&!id.startsWith(ANCHOR_PREFIX)&&h.agentPreset===PRESET&&!(h.delegationDepth>0)
+      const reason=!move&&h.cwd!==cwd?'工作目录不一致':!(owned||group||side)?'会话类型或成员绑定不匹配':
+        h.isSeeded&&!side&&!(owned&&sameRoom?.suffix==='-main')?'不是已核实的成员分支或群入口侧会话':''
+      if(reason)throw Error(`无法确认关联会话 ${id} 的归属：${reason}，已停止解散`)
+      verify(id,h)
+      if(side)sideIds.add(id)
       ids.push(id)
     }
-    return ids.sort((a,b)=>Number(a===anchor)-Number(b===anchor)||a.localeCompare(b))
+    // Mirror session-manager's recursive hidden-child preview, but never claim
+    // ordinary forks, released sessions, foreign rooms or another workspace.
+    const depths=new Map(ids.map(id=>[id,0]))
+    for(const parent of ids){
+      for(const h of children.get(parent)||[]){
+        const id=h.id
+        if(depths.has(id))continue
+        if(!id||exclude.has(id)||id.startsWith(DM_PREFIX)||id.startsWith(ANCHOR_PREFIX)||(!move&&h.cwd!==cwd))
+          throw Error(`无法核实子会话 ${id} 与父会话 ${parent} 的归属，已停止解散`)
+        verify(id,h)
+        depths.set(id,depths.get(parent)+1)
+        if(parent===anchor||sideIds.has(parent))sideIds.add(id)
+        else memberChildren.add(id)
+        ids.push(id)
+      }
+    }
+    return ids.sort((a,b)=>depths.get(b)-depths.get(a)||Number(a===anchor)-Number(b===anchor)||a.localeCompare(b))
   }
   async function memberOwnedSessions({workspaceId,roomId,memberId,generation,cwd,exclude=new Set()}){
     const anchor=makeAnchorId(roomId)

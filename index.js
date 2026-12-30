@@ -1,8 +1,8 @@
 import {createStore,decodeImage} from './store.js'
-import {createNative} from './native.js'
+import {createNative,imageSaveFailureMessage} from './native.js'
 import {createEngine} from './engine.js'
 import {createAnchor} from './anchor.js'
-import {API_VERSION} from './protocol.js'
+import {API_VERSION,checkImageBatch} from './protocol.js'
 
 export const name='relay-room'
 export const inject=['connection','fs','sandboxPolicy','agents','agentPresets','modelController','workspaceRegistry','tools','attachments','sessionPersistence','workingDirectory','sessionQuery','sessionTitle']
@@ -29,13 +29,13 @@ export function apply(ctx){
           Array.isArray(body.attachments)?body.attachments.filter(x=>x?.kind==='image'):[]
         if(uploads.length){
           const limits=ctx.attachments.imageLimits
-          if(uploads.length>Math.min(8,limits.maxImagesPerMessage))throw Error('图片数量超过上限，请分开发送')
-          let total=0
+          checkImageBatch(uploads.map(({name,base64})=>({name,bytes:typeof base64==='string'?Buffer.byteLength(base64,'base64'):0})),limits)
           for(const item of uploads){
             const image=decodeImage(item)
-            total+=image.data.length
-            if(total>Math.min(8*1024*1024,limits.maxMessageImageBytes))throw Error('图片合计超过上限，请分开发送')
-            await ctx.attachments.validateImage(image)
+            try{await ctx.attachments.validateImage(image)}catch(err){
+              const reason=ctx.attachments.isAttachmentError?.(err)?imageSaveFailureMessage(err,limits,image.mediaType):err.message
+              throw Error(`图片「${image.name}」未通过 DSH 校验：${reason}`)
+            }
           }
         }
         const value=await engine.rpc(body)

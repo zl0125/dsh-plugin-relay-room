@@ -13,7 +13,7 @@ import {
 } from './events.js'
 import { lookup, lookupActions } from './lookup.js'
 import { knowledge } from './knowledge.js'
-import { anchorId as makeAnchorId, dmId as makeDmId, parseDmId } from './protocol.js'
+import { anchorId as makeAnchorId, dmId as makeDmId, parseDmId, checkImageBatch } from './protocol.js'
 import { classifyFailure } from './native.js'
 import {
   ensureJobWatches, activeJobWatches, createJobWatchRecord,
@@ -79,7 +79,7 @@ function namedAttachments(text) {
     || input.match(/^(?:请)?(?:发送|发|分享|发布|上传)(?:到|至)?(?:当前|本)?群(?:聊)?(?:里|中)?[：:\s]+(.+?)[。！!]?$/u)
   check(match, hint)
   const paths = match[1].split(/[、,，]|\s+和\s+|(?<=\.[a-z0-9]{1,10})和/iu).map(x => x.trim().replace(/^(?:`(.+)`|"(.+)"|“(.+)”)$/u, '$1$2$3'))
-  check(paths.length <= 8 && paths.every(p => /^[\p{L}\p{N}_()（）. /\\-]+\.[a-z0-9]{1,12}$/iu.test(p)), hint)
+  check(paths.every(p => /^[\p{L}\p{N}_()（）. /\\-]+\.[a-z0-9]{1,12}$/iu.test(p)), hint)
   return [...new Set(paths)]
 }
 
@@ -765,7 +765,7 @@ export function createEngine(store, native, ensure, options = {}) {
     if (etag === since) return null
     const { ops, outcomes, jobWatches: rawJobWatches, ...rest } = r
     return {
-      ...rest, etag, syncLimits, toolCeiling: roomLimit(r), lookupEnabled: true,
+      ...rest, etag, syncLimits, imageLimits: store.imageLimits, toolCeiling: roomLimit(r), lookupEnabled: true,
       jobWatches: (rawJobWatches || []).map(w => summarizeJobWatch(w, r)),
       memberJobs,
       live: [...s.live.values()].map(({ id, text, channel, activity }) => ({ id, text, channel, activity })),
@@ -936,10 +936,9 @@ export function createEngine(store, native, ensure, options = {}) {
         const row = r.messages[event.seq - 1]
         if (row?.author === 'user' && liveCan(row) && row.seq <= cut) for (const fid of row.fileIds || []) imageIds.add(fid)
       }
-      for (const f of data.files.filter(f => imageIds.has(f.id))) {
-        if (f.kind === 'reference') continue
+      for (const f of messageImages(data.files, imageIds)) {
         const ext = f.name.split('.').pop().toLowerCase()
-        if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) images.push({ name: f.name, mediaType: 'image/' + (ext === 'jpg' ? 'jpeg' : ext), base64: store.getFile(ws, r.id, f).toString('base64') })
+        images.push({ name: f.name, mediaType: 'image/' + (ext === 'jpg' ? 'jpeg' : ext), base64: store.getFile(ws, r.id, f).toString('base64') })
       }
       function onFile(file) {
         if (!valid() || q.channel !== 'public' || effectiveAccess !== 'project' || typeof file !== 'string' || !file || changed.size >= 16) return
@@ -1013,6 +1012,17 @@ export function createEngine(store, native, ensure, options = {}) {
           return data.prompt
         },
         onActivity(names) { if (valid()) { handle.activity = [...new Set(names)].slice(0, 5).join('、'); s.version++ } },
+        onModelChange(next) {
+          if (!valid() || !next?.provider || !next?.model) return
+          if (m.provider !== next.provider || m.model !== next.model || (m.effort || '') !== (next.effort || '')) {
+            Object.assign(m, { provider: next.provider, model: next.model, effort: next.effort || '' })
+            s.version++
+          }
+        },
+        onPresetChange(nextPreset) {
+          if (!valid() || !nextPreset) return
+          if (m.agentPreset !== nextPreset) { m.agentPreset = nextPreset; s.version++ }
+        },
         display: buildWakeDisplay(r, q, events, data.can),
         nativeTools: canNativeTools, canAsk:()=>valid()&&q.status==='running'&&!m.muted, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q),
         onDelta(text) { if (valid()) { handle.text = turnState.silent ? '' : text; s.version++ } },
@@ -1173,6 +1183,12 @@ export function createEngine(store, native, ensure, options = {}) {
     return true
   }
 
+  function messageImages(files, ids) {
+    const selected = new Set(ids)
+    const images = files.filter(f => selected.has(f.id) && f.kind !== 'reference' && /\.(png|jpe?g|webp|gif)$/i.test(f.name))
+    checkImageBatch(images, store.imageLimits)
+    return images
+  }
   function startRun(r, b, attached = new Set(), attribution) {
     ensureEventState(r)
     const plan = resolveDelivery(r, { ...b, hasAttachments: attached.size > 0 })
@@ -1185,6 +1201,7 @@ export function createEngine(store, native, ensure, options = {}) {
         check(f && (attached.has(fid) || visible(m, shared(r, f.seq))), `${m.name} 无权查看此文件`)
       }
     }
+    messageImages(r.files, fileIds)
     clearInboxes(r)
     releaseClaims(r)
     const seq = r.messages.length + 1
@@ -1228,6 +1245,7 @@ export function createEngine(store, native, ensure, options = {}) {
         check(f && (attached.has(fid) || visible(m, shared(r, f.seq))), `${m.name} 无权查看此文件`)
       }
     }
+    messageImages(r.files, plan.fileIds)
     const row = broadcast(r, plan.text || '请分析附件', { ...channelOf(q), author: 'user', name: '你', replyTo: b.replyTo, fileIds: plan.fileIds })
     q.seq = row.seq
     q.readyBy = []
@@ -1517,19 +1535,16 @@ export function createEngine(store, native, ensure, options = {}) {
 
   function attachments(r, ws, b) {
     const items = b.attachments ?? [], ids = b.fileIds ?? []
-    check(Array.isArray(ids) && Array.isArray(items) && items.length + ids.length <= 8, '一次最多发送 8 个附件')
+    check(Array.isArray(ids) && Array.isArray(items), '附件列表无效')
     check(!items.length || (b.channel ?? 'public') === 'public', '私聊不能自动携带群资料')
     check(ids.every(id => r.files.some(f => f.id === id && r.messages[f.seq-1]?.channel === 'public')), '群文件不存在或未公开')
     const refs = items.filter(x => !['image','document'].includes(x?.kind))
     const paths = refs.length ? store.references(ws, refs.map(x => x?.path)) : []
-    let total = 0, index = 0
+    let index = 0
     return items.map(item => {
       if (!['image','document'].includes(item.kind)) return paths[index++]
       check(!item.path, '附件副本不能同时指定文件路径')
-      const f = item.kind==='document'?store.stageDocument(item):store.stageImage(item)
-      total += f.bytes
-      check(total <= 8 * 1024 * 1024, '每条消息上传副本合计不能超过 8 MiB')
-      return f
+      return item.kind==='document'?store.stageDocument(item):store.stageImage(item)
     })
   }
   const mutateHandlers = {
@@ -1606,11 +1621,12 @@ export function createEngine(store, native, ensure, options = {}) {
     collect(s, r, ws, b) {
       check(!pending(r), '已有进行中的讨论，请先等待或停止后再暂存资料')
       const items = b.attachments ?? []
-      check(Array.isArray(items) && items.length <= 8, '一次最多附加 8 个文件')
+      check(Array.isArray(items), '附件列表无效')
       const text = str(b.text ?? '', 64000, items.length > 0 || (b.fileIds?.length > 0))
       const added = attachments(r, ws, b)
       for (const f of added) { f.seq = r.messages.length + 1; r.files.push(f) }
       const fileIds = [...new Set([...(b.fileIds || []), ...added.map(f => f.id)])]
+      messageImages(r.files, fileIds)
       const row = broadcast(r, text || '共享资料：' + added.map(f => f.name).join('、'), { author: 'user', name: '你', intent: 'collect', fileIds })
       r.collecting = {
         seqs: [...(r.collecting?.seqs || []), row.seq],
@@ -1724,6 +1740,7 @@ export function createEngine(store, native, ensure, options = {}) {
       if (ws) { wsId = ws.id; s = open(ws.id, roomId) }
     }
     check(s && wsId, '群聊未开启或已解散')
+    check(!s.moving&&!s.r.workspaceMove,'群聊正在迁移，请先完成迁移或恢复')
     if (native.workspaceSessionIds) {
       const ids = native.workspaceSessionIds(wsId)
       check(ids.includes(expectedAnchor) && ids.includes(sessionId), '成员会话或群聊入口已移出原工作区')
@@ -1927,6 +1944,41 @@ export function createEngine(store, native, ensure, options = {}) {
     return { etag, name: m.name, room: r.name, anchorId: r.anchorId, rows: rows.slice(-50), more: rows.length > 50, legacy: true }
   }
 
+  async function moveWorkspace(s,r,ws,b){
+    const target=b.targetWorkspaceId,restore=b.restore===true
+    check(!s.moving&&!s.cleaning&&!r.dissolving&&!s.opening&&!s.live.size&&!s.driving&&!hasActiveRun(r)&&!activeJobWatches(r).length,'请先停止群讨论、后台监听和其他群操作')
+    check(!native.memberJobs?.(r,{firstLive:true}).length,'请先结束成员后台任务再迁移')
+    check(target&&target!==ws&&(!r.workspaceMove||r.workspaceMove.target===target),'请选择原迁移目标，完成或撤回后再移动')
+    check(r.anchorId===makeAnchorId(r.id)&&r.rev===b.rev,'群入口或版本已改变，请刷新后重试')
+    const cwd=store.cwd(ws),dest=store.cwd(target)
+    check(dest!==cwd,'两个工作区使用同一目录，不能确定迁移归属')
+    const move={id:target,cwd:dest,restore,pending:new Set()}
+    s.moving=true
+    try{
+      const ids=await native.ownedSessions(r,cwd,releasedSet,new Set(),new Set(),move)
+      check(!closed&&ids.includes(r.anchorId)&&b.rev===r.rev,'群入口缺失或群聊已变化，未迁移')
+      for(const m of r.members)if(!m.removed&&!m.fresh&&m.sessionId)check(ids.includes(m.sessionId),`成员 ${m.name} 的原生会话缺失，请先核对`)
+      const pendingIds=ids.filter(id=>move.pending.has(id))
+      if(b.action==='movePreview')return {ids,pendingIds,refs:r.files.filter(f=>f.kind==='reference').map(f=>f.path),destination:restore?cwd:dest}
+      check(b.confirmed===true&&JSON.stringify(ids)===JSON.stringify(b.ids),'关联会话范围变化，请重新预览')
+      if(b.action==='moveStart'){
+        if(!restore){
+          store.enable(target,true)
+          for(const file of r.files)store.getFile(ws,r.id,file)
+        }
+        const previous=r.workspaceMove
+        r.workspaceMove={target,restore,ids,token:uuid(),cwd,dest}
+        try{save(s)}catch(e){r.workspaceMove=previous;throw e}
+        return {pendingIds,rev:r.rev,token:r.workspaceMove.token}
+      }
+      const plan=r.workspaceMove
+      check(plan&&plan.token===b.token&&plan.restore===restore&&plan.cwd===cwd&&plan.dest===dest&&JSON.stringify(plan.ids)===JSON.stringify(ids),'迁移计划已变化，请重新确认')
+      check(!pendingIds.length,`还有 ${pendingIds.length} 个会话未到达目标，请继续迁移或恢复原位`)
+      if(restore){delete r.workspaceMove;try{save(s)}catch(e){r.workspaceMove=plan;throw e}}
+      else {s.r=store.moveRoom(ws,target,r);s.version++}
+      return view(s)
+    }finally{s.moving=false}
+  }
   async function handleDissolve(s, r, ws, b) {
     check(!s.cleaning, '群聊正在执行解散操作，请稍候')
     const topicActive = () => hasActiveRun(r) || s.live.size > 0 || s.driving || activeJobWatches(r).length > 0
@@ -1947,15 +1999,17 @@ export function createEngine(store, native, ensure, options = {}) {
     }
     s.cleaning = true
     try {
-      const ids = await native.ownedSessions(r, store.cwd(ws), releasedSet)
+      const sides = new Set(), memberChildren = new Set()
+      const ids = await native.ownedSessions(r, store.cwd(ws), releasedSet, sides, memberChildren)
       const anchor = makeAnchorId(r.id)
-      const memberIds = ids.filter(id => id !== anchor)
-      if (b.action === 'dissolvePreview') return b.stopActive ? { ids, anchorId: anchor, memberIds, rev: r.rev, stopped: true, room: view(s) } : { ids, anchorId: anchor, memberIds, rev: r.rev }
+      const sideIds = ids.filter(id => sides.has(id))
+      const memberIds = ids.filter(id => id !== anchor && !sides.has(id) && !memberChildren.has(id))
+      if (b.action === 'dissolvePreview') return { ids, anchorId: anchor, memberIds, sideIds, memberChildIds: [...memberChildren], rev: r.rev, ...(b.stopActive ? { stopped: true, room: view(s) } : {}) }
       check(b.rev === r.rev && !closed, '群聊已变化，请重新确认')
       if (b.action === 'dissolveStart') {
         const mode = b.mode ?? 'delete'
         check(['delete', 'show', 'archive'].includes(mode), '无效的成员私聊处理方式')
-        const expected = mode === 'delete' ? ids : ids.filter(id => id === anchor)
+        const expected = mode === 'delete' ? ids : ids.filter(id => id === anchor || sides.has(id))
         check(b.confirmed === true && JSON.stringify(expected) === JSON.stringify(b.ids), '删除范围变化，请重新确认')
         if (mode !== 'delete' && memberIds.length) {
           const titles = {}
@@ -2019,7 +2073,7 @@ export function createEngine(store, native, ensure, options = {}) {
       return store.generatedImage(row.text, b.offset)
     },
     resolveReferences(s, r, ws, b) {
-      check(Array.isArray(b.items) && b.items.length <= 8, '一次最多选择 8 个文件')
+      check(Array.isArray(b.items), '文件列表无效')
       return store.references(ws, b.items.map(x => x.name), true, b.items).map(f => f.path)
     },
     referencePath(s, r, ws, b) {
@@ -2079,6 +2133,8 @@ export function createEngine(store, native, ensure, options = {}) {
     if (Object.hasOwn(globalActions, b.action)) return globalActions[b.action](b, ws)
     const s = open(ws, b.roomId), r = s.r
     check(!r.dissolved, '此群已解散')
+    if(['movePreview','moveStart','moveFinish'].includes(b.action))return moveWorkspace(s,r,ws,b)
+    if(!['get','heartbeat'].includes(b.action))check(!s.moving&&!r.workspaceMove,'群聊迁移尚未完成，请右键「移动整个群聊」继续或恢复原位')
     if (b.action === 'memberSessions') {
       const m = member(r, b.id, true)
       const ids = await native.memberOwnedSessions?.({ workspaceId: ws, roomId: r.id, memberId: m.id, generation: m.generation, cwd: store.cwd(ws), exclude: releasedSet }) ?? []
@@ -2418,7 +2474,6 @@ export function createEngine(store, native, ensure, options = {}) {
     }
     const { action, roomId } = input
     if (['catalog', 'sessions', 'inspect_session', 'room_info'].includes(action)) {
-      check(/群|模型|成员|模板|会话|分支|对话|relay room|session|group/iu.test(text), '请明确要求查询群聊、会话、模板或模型')
       if (action === 'catalog') return {
         workspaceId, workspaces: workspaces.map(({ id, title }) => ({ id, title })), models: catalog, presets: await presetList(),
         templates: store.templates?.({ mode: 'list' }) ?? [],
@@ -2577,9 +2632,9 @@ export function createEngine(store, native, ensure, options = {}) {
       const phrase = '确认群聊操作 ' + uuid().slice(0, 8)
       for (const [k, v] of proposals) if (v.until < Date.now()) proposals.delete(k)
       const data = { ...input, workspaceId, path: store.cwd(workspaceId), name: parsed?.name, members, targets, topic, isolated: Boolean(input.isolated), notify: wantsNotify, toolPolicy: topic ? selectedPolicy : undefined, stamp: stamp() }
-      proposals.set(scope, { phrase, turn, until: Date.now() + 300000, input: structuredClone(data) })
+      proposals.set(scope, { phrase, turn, until: Date.now() + 30 * 60 * 1000, input: structuredClone(data) })
       return {
-        status: '尚未执行。展示全部配置、来源与分支点、权限及公开正文，5 分钟内本人回复确认短语。分支继承历史但不自动广播，跨模型时可能将历史发送给新提供方。',
+        status: '尚未执行。展示全部配置、来源与分支点、权限及公开正文，30 分钟内本人回复确认短语。分支继承历史但不自动广播，跨模型时可能将历史发送给新提供方。',
         action, workspaceId, workspace: targetWs.title, roomId, room: r?.name || parsed?.name, members, targets,
         publicText: topic, isolated: Boolean(input.isolated), notify: wantsNotify,
         toolPolicy: topic ? selectedPolicy : undefined, settings: input.settings, operation: r ? op : undefined, startsDiscussion: !!topic, phrase,

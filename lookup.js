@@ -3,13 +3,14 @@ import {recall,briefing} from './recall.js'
 import {knowledge} from './knowledge.js'
 import {compareFiles} from './versions.js'
 import {readDocument} from './documents.js'
+import {checkImageBatch} from './protocol.js'
 
 export const lookupActions={
   recall:'{query,limit?} 关联历史、远期要求与证据链，按 seq 查原文',
   knowledge:'{query?,kind?,includeOld?,offset?,limit?} 自动长期记录，注意来源和状态；非授权',
   briefing:'{after?} 上次参与后可见的变化和待办',
   evidence:'{seq,offset?} 公开执行摘要、文件指纹、复查与交付证据，不等于验收通过',
-  image_read:'{ids:[群文件ID]} 一次查看或对比1–4张共享历史图片',
+  image_read:'{ids:[群文件ID]} 查看或对比共享历史图片，数量及大小遵循 DSH 限制',
   document_read:'{id,page?,sheet?,range?,listOnly?,offset?,limit?} PDF 页码从1开始；XLSX/CSV 表名与 A1 范围，公式只读缓存',
   file_versions:'{id,offset?} 列出同源共享版本，动态引用不代表旧内容',
   file_compare:'{beforeId,afterId,offset?,limit?} 两份共享文件的文本差异或二进制变化',
@@ -78,13 +79,16 @@ export function lookup(r,m,can,store,action,a,data){
       versions:x.versions,files:(x.fileIds||[]).filter(id=>ids.has(id)),presented:x.output?.files?.map(f=>f.path.split(/[\\/]/).pop()),reviews,notice:'仅公开记录；工具返回和成员自述不能证明验证通过。'}
   }
   if(action==='image_read'){
-    check(Array.isArray(a.ids)&&a.ids.length>=1&&a.ids.length<=4,'请提供 1–4 个图片编号')
+    check(Array.isArray(a.ids)&&a.ids.length>=1,'请提供图片编号')
     const selected=[...new Set(a.ids)].map(resolveFile)
+    checkImageBatch(selected,store.imageLimits)
     let total=0
     const images=selected.map(f=>{
       const ext=/\.(png|jpe?g|gif|webp)$/i.exec(f.name)?.[1].toLowerCase()
       check(ext,'仅支持 PNG、JPEG、WebP、GIF 图片')
-      const payload=bytes(f);total+=payload.length;check(total<=16*1024*1024,'图片合计超过 16 MiB，请分别查看')
+      const payload=bytes(f);total+=payload.length
+      checkImageBatch([{name:f.name,bytes:payload.length}],store.imageLimits)
+      if(total>store.imageLimits?.maxMessageImageBytes)throw Error(`读取图片合计 ${total} 字节，超过 DSH 上限 ${store.imageLimits.maxMessageImageBytes} 字节，请分批读取。`)
       return {id:f.id,name:f.name,seq:f.seq,mediaType:'image/'+(ext==='jpg'?'jpeg':ext),base64:payload.toString('base64')}
     });audit(selected);return {images}
   }

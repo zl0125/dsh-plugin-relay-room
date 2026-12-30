@@ -8,7 +8,7 @@
         }
         async function rpc(body,signal) {
           const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
-          if(res.status===413)throw Error('附件超过宿主请求大小限制，请缩小图片或分开发送');
+          if(res.status===413)throw Error('本次请求（含编码后的附件）超过 DSH 网关请求体大小限制 HTTP 413，请分批发送或改用文件路径引用。');
           const out=await res.json();
           const mismatch=out.apiVersion!=null&&out.apiVersion!==CLIENT_API_VERSION;
           if(!res.ok||out.error){
@@ -44,7 +44,7 @@
           }
         }
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
-        const referenceNotice='图片和支持的文档（PDF、XLSX、CSV、TXT、MD，合计最多 8 MiB）可加密保存副本。其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
+        const referenceNotice='图片按 DSH 限制校验；加密文档副本单份最多 8 MiB。工作区路径仅引用原件，移动或删除后链接失效。';
         const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
         const documentCopy=f=>!isImageFile(f)&&f.size<=8*1024*1024&&/\.(pdf|xlsx|csv|txt|md)$/i.test(f.name);
         // Resolve while the native drop still owns the File objects. Never infer a host path from a filename.
@@ -69,7 +69,8 @@
         }
         function readImageFile(file,kind='image'){
           return new Promise((resolve,reject)=>{
-            if(!file.size||file.size>8*1024*1024)return reject(Error('附件为空或超过 8 MiB'));
+            if(!file.size&&kind==='image')return reject(Error(`图片「${file.name}」为空`));
+            if(kind==='document'&&file.size>8*1024*1024)return reject(Error(`文档「${file.name}」超过群聊单份加密副本上限 8 MiB，请改用路径引用`));
             const reader=new FileReader();
             reader.onerror=reader.onabort=()=>reject(Error('附件读取失败，请重新粘贴或选择'));
             reader.onload=()=>resolve({kind,name:file.name,base64:reader.result.split(',')[1]});
@@ -262,9 +263,13 @@
             if(openManager(id)){links.forEach(fn=>fn(id,next));return}
           }
         }
+        // Filter rows only. Never open, archive or mark a Session read to change visibility.
+        const visibility=new Map(),releasedSessions=new Set();
         // The host combines independent providers and exposes no action filter.
         // Keep the original session handler; never reuse it for a room anchor.
         const sessionDelete=item=>/^(删除会话|Delete session|Delete conversation|Удалить сессию)$/iu.test(item.textContent.trim().replace(/(?:…|\.\.\.)$/,'').trim());
+        const singleMove=item=>/^(移动到工作区|移至工作区|Move to workspace|Move session to workspace|Переместить в рабочую область)(?:…|\.\.\.)?$/iu.test(item.textContent.trim());
+        const managedSession=id=>isRoom(id)||(id?.startsWith(DM_PREFIX)&&!releasedSessions.has(id));
         const sessionTarget=()=>{
           const t=ctx.contextMenus.active.getSnapshot();
           return ['session','sessionHeader'].includes(t?.kind)?t.value?.sessionId:null;
@@ -285,7 +290,9 @@
           function sync(){
             const sid=sessionTarget(),next=new Set();
             if(sid)for(const menu of document.querySelectorAll('[data-context-menu][role="menu"]:not([aria-hidden="true"]):not([data-menu-phase="dismiss"]):not([data-menu-phase="replace"])')){
-              const rows=[...menu.querySelectorAll('button[role="menuitem"]')].filter(sessionDelete);
+              const buttons=[...menu.querySelectorAll('button[role="menuitem"]')];
+              if(managedSession(sid))for(const button of buttons.filter(singleMove))next.add(button);
+              const rows=buttons.filter(sessionDelete);
               const keep=isRoom(sid)?null:rows.find(x=>!x.matches(':disabled,[aria-disabled="true"]'))||rows[0];
               for(const item of rows)if(item!==keep){
                 next.add(item);
@@ -305,11 +312,16 @@
           const unsubscribe=ctx.contextMenus.active.subscribe(watch);watch();
           function redirect(e){
             const sid=sessionTarget();
-            if(!isRoom(sid))return;
+            if(!managedSession(sid))return;
             if(e.type==='keydown'&&(!['Enter',' '].includes(e.key)||e.isComposing))return;
             const item=e.target?.closest?.('[role="menuitem"]');
             if(!item?.closest('[data-context-menu]')||item.matches(':disabled,[aria-disabled="true"]'))return;
-            if(!sessionDelete(item))return;
+            if(singleMove(item)){
+              e.preventDefault();e.stopImmediatePropagation();ctx.contextMenus.close();
+              ctx.contextMenus.notify?.(isRoom(sid)?'请使用「移动整个群聊」迁移群聊与关联会话':'群成员私聊随群聊整体迁移，请从群聊入口选择「移动整个群聊」');
+              return;
+            }
+            if(!isRoom(sid)||!sessionDelete(item))return;
             e.preventDefault();e.stopImmediatePropagation();ctx.contextMenus.close();
             go({sessionId:sid,dissolve:true}).catch(err=>ctx.contextMenus.notify(err.message));
           }
@@ -453,7 +465,12 @@
           resolve:async({sessionId},signal)=>{
             if(!sessionId)return [];
             if(isRoom(sessionId)){
-              return [{id:'relay-room-manage',label:ctx.locale.resolveText({zh:'管理群聊',en:'Manage group chat'}),icon:{key:'relay-room.manage'},failureLabel:'无法打开群聊管理',run:()=>go({sessionId})}];
+              await ensureMenuFresh(signal);
+              const source=menuSnap.workspaces.find(w=>w.rooms.some(r=>r.anchorId===sessionId));
+              const targets=menuSnap.workspaces.filter(w=>w.id!==source?.id&&!w.error&&w.path);
+              const result=[{id:'relay-room-manage',label:ctx.locale.resolveText({zh:'管理群聊',en:'Manage group chat'}),icon:{key:'relay-room.manage'},failureLabel:'无法打开群聊管理',run:()=>go({sessionId})}];
+              if(source&&targets.length)result.push({id:'relay-room-move',label:'移动整个群聊',icon:{key:'relay-room.branch'},children:targets.map(w=>({id:'move-'+w.id,label:w.title||w.path,failureLabel:'无法打开迁移确认',run:()=>go({sessionId,moveTarget:w.id})}))});
+              return result;
             }
             if(sessionId.startsWith(DM_PREFIX)&&!releasedSessions.has(sessionId)){
               return [{id:'relay-room-manage',label:label()+' · 群聊管理',icon:{key:'relay-room.group'},failureLabel:'无法打开群聊管理',run:()=>go({sessionId})}];
@@ -565,8 +582,6 @@
           buildViewNode(c){return c.state?.images.length?{key:c.key,kind:imageKind,id:c.id,target:'chat',anchorSeq:c.state.seq+0.01,
             location:c.start.location,visibility:'visible',groupTree:'turn',data:c.state}:null}
         })));
-        // Filter rows only. Never open, archive or mark a Session read to change visibility.
-        const visibility=new Map(),releasedSessions=new Set();
         const dmStyle=document.createElement('style');
         function syncVisibility(rooms,released){
           let dirty=false;

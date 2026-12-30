@@ -112,6 +112,19 @@
 .rr7 .rrJobHead{width:100%;display:flex;align-items:center;justify-content:flex-start;gap:7px;padding:7px 9px;border:0;border-radius:0;text-align:left;min-width:0}
 .rr7 .rrJobHead .ava{width:22px;height:22px;border-radius:6px;font-size:11px;flex:none}
 .rr7 .rrJobDot{width:8px;height:8px;border-radius:999px;flex:none;background:var(--dim)}
+.rr7 .compose :is(.staged,.chips){max-height:24vh;overflow:auto}
+.rr7 .compose .rrSendChoices{display:flex;flex-wrap:wrap;gap:2px 16px;padding:2px 7px;color:var(--dim);font-size:13px}
+.rr7 .rrSendChoices label{display:inline-flex;align-items:center;gap:5px;min-height:24px;cursor:pointer;white-space:nowrap}
+.rr7 .rrSendChoices input[type=checkbox]{margin:0;padding:0;width:14px;height:14px;accent-color:var(--accent);cursor:inherit}
+.rr7 .rrSendChoices label:has(:checked){color:var(--accent)}
+.rr7 .rrSendChoices label:has(:disabled){opacity:.55;cursor:default}
+.rr7 .staged:has(>.rrPathRef){padding:2px 6px;gap:4px 8px}
+.rr7 .staged .rrPathRef{display:inline-flex;align-items:center;gap:4px;position:relative;min-width:0;box-sizing:border-box;max-width:min(100%,260px);padding-right:20px;color:var(--accent);font-size:14px;line-height:22px}
+.rr7 .staged .rrPathRef>svg{flex:none}
+.rr7 .staged .rrPathRef>.cut{min-width:0;max-width:220px}
+.rr7 .staged .rrPathRef>button.bare{position:absolute;right:0;top:50%;transform:translateY(-50%);padding:2px;background:var(--bg);color:var(--accent);opacity:0;pointer-events:none}
+.rr7 .staged .rrPathRef:is(:hover,:focus-within)>button.bare{opacity:1;pointer-events:auto}
+@media(hover:none){.rr7 .staged .rrPathRef>button.bare{position:static;transform:none;opacity:1;pointer-events:auto}}
 .rr7 .rrJobDot.running{background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
 .rr7 .rrJobDot.completed{background:var(--dsw-alias-state-success-primary)}
 .rr7 .rrJobDot.failed,.rr7 .rrJobDot.killed{background:var(--warn)}

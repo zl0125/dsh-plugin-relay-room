@@ -122,6 +122,19 @@ window.__ModuleLoader__.load({
 .rr7 .rrJobHead{width:100%;display:flex;align-items:center;justify-content:flex-start;gap:7px;padding:7px 9px;border:0;border-radius:0;text-align:left;min-width:0}
 .rr7 .rrJobHead .ava{width:22px;height:22px;border-radius:6px;font-size:11px;flex:none}
 .rr7 .rrJobDot{width:8px;height:8px;border-radius:999px;flex:none;background:var(--dim)}
+.rr7 .compose :is(.staged,.chips){max-height:24vh;overflow:auto}
+.rr7 .compose .rrSendChoices{display:flex;flex-wrap:wrap;gap:2px 16px;padding:2px 7px;color:var(--dim);font-size:13px}
+.rr7 .rrSendChoices label{display:inline-flex;align-items:center;gap:5px;min-height:24px;cursor:pointer;white-space:nowrap}
+.rr7 .rrSendChoices input[type=checkbox]{margin:0;padding:0;width:14px;height:14px;accent-color:var(--accent);cursor:inherit}
+.rr7 .rrSendChoices label:has(:checked){color:var(--accent)}
+.rr7 .rrSendChoices label:has(:disabled){opacity:.55;cursor:default}
+.rr7 .staged:has(>.rrPathRef){padding:2px 6px;gap:4px 8px}
+.rr7 .staged .rrPathRef{display:inline-flex;align-items:center;gap:4px;position:relative;min-width:0;box-sizing:border-box;max-width:min(100%,260px);padding-right:20px;color:var(--accent);font-size:14px;line-height:22px}
+.rr7 .staged .rrPathRef>svg{flex:none}
+.rr7 .staged .rrPathRef>.cut{min-width:0;max-width:220px}
+.rr7 .staged .rrPathRef>button.bare{position:absolute;right:0;top:50%;transform:translateY(-50%);padding:2px;background:var(--bg);color:var(--accent);opacity:0;pointer-events:none}
+.rr7 .staged .rrPathRef:is(:hover,:focus-within)>button.bare{opacity:1;pointer-events:auto}
+@media(hover:none){.rr7 .staged .rrPathRef>button.bare{position:static;transform:none;opacity:1;pointer-events:auto}}
 .rr7 .rrJobDot.running{background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
 .rr7 .rrJobDot.completed{background:var(--dsw-alias-state-success-primary)}
 .rr7 .rrJobDot.failed,.rr7 .rrJobDot.killed{background:var(--warn)}
@@ -299,7 +312,7 @@ window.__ModuleLoader__.load({
         }
         async function rpc(body,signal) {
           const res=await fetch('api/relay-room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
-          if(res.status===413)throw Error('附件超过宿主请求大小限制，请缩小图片或分开发送');
+          if(res.status===413)throw Error('本次请求（含编码后的附件）超过 DSH 网关请求体大小限制 HTTP 413，请分批发送或改用文件路径引用。');
           const out=await res.json();
           const mismatch=out.apiVersion!=null&&out.apiVersion!==CLIENT_API_VERSION;
           if(!res.ok||out.error){
@@ -335,7 +348,7 @@ window.__ModuleLoader__.load({
           }
         }
         const resolveFiles=(r,files)=>rpc({action:'resolveReferences',workspaceId:r.workspaceId,roomId:r.id,items:files.map(({name,size,lastModified})=>({name,size,lastModified}))});
-        const referenceNotice='图片和支持的文档（PDF、XLSX、CSV、TXT、MD，合计最多 8 MiB）可加密保存副本。其他文件或手填路径仅分享工作区位置，移动或删除原件后链接失效。';
+        const referenceNotice='图片按 DSH 限制校验；加密文档副本单份最多 8 MiB。工作区路径仅引用原件，移动或删除后链接失效。';
         const isImageFile=f=>/^image\//i.test(f.type)||/\.(png|jpe?g|webp|gif)$/i.test(f.name);
         const documentCopy=f=>!isImageFile(f)&&f.size<=8*1024*1024&&/\.(pdf|xlsx|csv|txt|md)$/i.test(f.name);
         // Resolve while the native drop still owns the File objects. Never infer a host path from a filename.
@@ -360,7 +373,8 @@ window.__ModuleLoader__.load({
         }
         function readImageFile(file,kind='image'){
           return new Promise((resolve,reject)=>{
-            if(!file.size||file.size>8*1024*1024)return reject(Error('附件为空或超过 8 MiB'));
+            if(!file.size&&kind==='image')return reject(Error(`图片「${file.name}」为空`));
+            if(kind==='document'&&file.size>8*1024*1024)return reject(Error(`文档「${file.name}」超过群聊单份加密副本上限 8 MiB，请改用路径引用`));
             const reader=new FileReader();
             reader.onerror=reader.onabort=()=>reject(Error('附件读取失败，请重新粘贴或选择'));
             reader.onload=()=>resolve({kind,name:file.name,base64:reader.result.split(',')[1]});
@@ -553,9 +567,13 @@ window.__ModuleLoader__.load({
             if(openManager(id)){links.forEach(fn=>fn(id,next));return}
           }
         }
+        // Filter rows only. Never open, archive or mark a Session read to change visibility.
+        const visibility=new Map(),releasedSessions=new Set();
         // The host combines independent providers and exposes no action filter.
         // Keep the original session handler; never reuse it for a room anchor.
         const sessionDelete=item=>/^(删除会话|Delete session|Delete conversation|Удалить сессию)$/iu.test(item.textContent.trim().replace(/(?:…|\.\.\.)$/,'').trim());
+        const singleMove=item=>/^(移动到工作区|移至工作区|Move to workspace|Move session to workspace|Переместить в рабочую область)(?:…|\.\.\.)?$/iu.test(item.textContent.trim());
+        const managedSession=id=>isRoom(id)||(id?.startsWith(DM_PREFIX)&&!releasedSessions.has(id));
         const sessionTarget=()=>{
           const t=ctx.contextMenus.active.getSnapshot();
           return ['session','sessionHeader'].includes(t?.kind)?t.value?.sessionId:null;
@@ -576,7 +594,9 @@ window.__ModuleLoader__.load({
           function sync(){
             const sid=sessionTarget(),next=new Set();
             if(sid)for(const menu of document.querySelectorAll('[data-context-menu][role="menu"]:not([aria-hidden="true"]):not([data-menu-phase="dismiss"]):not([data-menu-phase="replace"])')){
-              const rows=[...menu.querySelectorAll('button[role="menuitem"]')].filter(sessionDelete);
+              const buttons=[...menu.querySelectorAll('button[role="menuitem"]')];
+              if(managedSession(sid))for(const button of buttons.filter(singleMove))next.add(button);
+              const rows=buttons.filter(sessionDelete);
               const keep=isRoom(sid)?null:rows.find(x=>!x.matches(':disabled,[aria-disabled="true"]'))||rows[0];
               for(const item of rows)if(item!==keep){
                 next.add(item);
@@ -596,11 +616,16 @@ window.__ModuleLoader__.load({
           const unsubscribe=ctx.contextMenus.active.subscribe(watch);watch();
           function redirect(e){
             const sid=sessionTarget();
-            if(!isRoom(sid))return;
+            if(!managedSession(sid))return;
             if(e.type==='keydown'&&(!['Enter',' '].includes(e.key)||e.isComposing))return;
             const item=e.target?.closest?.('[role="menuitem"]');
             if(!item?.closest('[data-context-menu]')||item.matches(':disabled,[aria-disabled="true"]'))return;
-            if(!sessionDelete(item))return;
+            if(singleMove(item)){
+              e.preventDefault();e.stopImmediatePropagation();ctx.contextMenus.close();
+              ctx.contextMenus.notify?.(isRoom(sid)?'请使用「移动整个群聊」迁移群聊与关联会话':'群成员私聊随群聊整体迁移，请从群聊入口选择「移动整个群聊」');
+              return;
+            }
+            if(!isRoom(sid)||!sessionDelete(item))return;
             e.preventDefault();e.stopImmediatePropagation();ctx.contextMenus.close();
             go({sessionId:sid,dissolve:true}).catch(err=>ctx.contextMenus.notify(err.message));
           }
@@ -744,7 +769,12 @@ window.__ModuleLoader__.load({
           resolve:async({sessionId},signal)=>{
             if(!sessionId)return [];
             if(isRoom(sessionId)){
-              return [{id:'relay-room-manage',label:ctx.locale.resolveText({zh:'管理群聊',en:'Manage group chat'}),icon:{key:'relay-room.manage'},failureLabel:'无法打开群聊管理',run:()=>go({sessionId})}];
+              await ensureMenuFresh(signal);
+              const source=menuSnap.workspaces.find(w=>w.rooms.some(r=>r.anchorId===sessionId));
+              const targets=menuSnap.workspaces.filter(w=>w.id!==source?.id&&!w.error&&w.path);
+              const result=[{id:'relay-room-manage',label:ctx.locale.resolveText({zh:'管理群聊',en:'Manage group chat'}),icon:{key:'relay-room.manage'},failureLabel:'无法打开群聊管理',run:()=>go({sessionId})}];
+              if(source&&targets.length)result.push({id:'relay-room-move',label:'移动整个群聊',icon:{key:'relay-room.branch'},children:targets.map(w=>({id:'move-'+w.id,label:w.title||w.path,failureLabel:'无法打开迁移确认',run:()=>go({sessionId,moveTarget:w.id})}))});
+              return result;
             }
             if(sessionId.startsWith(DM_PREFIX)&&!releasedSessions.has(sessionId)){
               return [{id:'relay-room-manage',label:label()+' · 群聊管理',icon:{key:'relay-room.group'},failureLabel:'无法打开群聊管理',run:()=>go({sessionId})}];
@@ -856,8 +886,6 @@ window.__ModuleLoader__.load({
           buildViewNode(c){return c.state?.images.length?{key:c.key,kind:imageKind,id:c.id,target:'chat',anchorSeq:c.state.seq+0.01,
             location:c.start.location,visibility:'visible',groupTree:'turn',data:c.state}:null}
         })));
-        // Filter rows only. Never open, archive or mark a Session read to change visibility.
-        const visibility=new Map(),releasedSessions=new Set();
         const dmStyle=document.createElement('style');
         function syncVisibility(rooms,released){
           let dirty=false;
@@ -1388,7 +1416,7 @@ window.__ModuleLoader__.load({
               const w=data.workspaces.find(x=>isRoom(open.sessionId)?x.rooms.some(r=>r.anchorId===open.sessionId):x.id===id||x.sessionIds?.includes(open.sessionId));
               const selected=(open.create||open.importToRoom)?null:w?.rooms.find(r=>r.id===open.roomId||(open.sessionId&&r.anchorId===open.sessionId));
               if(central&&(!w?.enabled||!selected)){fail('群聊未开启或已归档，请从工作区右键管理。');return}
-              if(open.dissolve&&w?.enabled&&selected&&current.current?.id===selected.id&&current.current?.workspaceId===w.id){
+              if((open.dissolve||open.moveTarget)&&w?.enabled&&selected&&current.current?.id===selected.id&&current.current?.workspaceId===w.id){
                 if(!central)destinations.set(sessionId,{workspaceId:w.id,roomId:selected.id});
                 return;
               }
@@ -1418,6 +1446,14 @@ window.__ModuleLoader__.load({
             };
             catalogListeners.add(onCatalog);return ()=>{catalogListeners.delete(onCatalog)};
           },[]);
+          effect(()=>{
+            if(!roomId)return;
+            const sync=data=>{
+              const next=data.workspaces?.find(w=>w.enabled&&w.rooms.some(x=>x.id===roomId));
+              if(next&&next.id!==workspaceId&&!lock.current)navigate(next.id,roomId);
+            };
+            catalogListeners.add(sync);return ()=>catalogListeners.delete(sync);
+          },[roomId,workspaceId]);
           effect(()=>{if(!roomId||!ws?.enabled)return;
             const generation=seq.current,addr={roomId,workspaceId};let ended=false;
             const pulse=()=>{if(central&&!document.hidden)rpc({...addr,action:'heartbeat'}).catch(e=>{if(!ended)warn(e)})};
@@ -1435,7 +1471,9 @@ window.__ModuleLoader__.load({
             for(let i=0;i<ids.length;i+=200){
               const sessionIds=ids.slice(i,i+200);
               const p=await sessionsApi('delete-preview',{sessionIds});
-              if(!p.previewToken||p.subagents?.some(s=>!ids.includes(s.id)))throw Error(verifyError);
+              if(!p?.previewToken||!Array.isArray(p.subagents)||p.subagentCount!==p.subagents.length)throw Error('DSH 删除预览不完整，请刷新后重试');
+              const extra=p.subagents.find(s=>!ids.includes(s.id));
+              if(extra)throw Error(`${verifyError}：DSH 额外发现子会话 ${extra.id}（父会话 ${extra.parentSession}），请刷新后重新确认范围`);
               groups.push({sessionIds,previewToken:p.previewToken});
             }
             return groups;
@@ -1553,23 +1591,26 @@ window.__ModuleLoader__.load({
               if(preview.room)publish(preview.room);
               const {ids,rev}=preview;
               const anchorId=preview.anchorId||(ANCHOR_PREFIX+room.id);
-              const memberIds=preview.memberIds||ids.filter(id=>id!==anchorId);
+              const sideIds=new Set(preview.sideIds||[]);
+              const memberIds=preview.memberIds||ids.filter(id=>id!==anchorId&&!sideIds.has(id));
+              const cleanup=sideIds.size?`群聊入口及其 ${sideIds.size} 个附属会话`:'群聊入口';
+              const childHint=preview.memberChildIds?.length?`及其 ${preview.memberChildIds.length} 个子会话`:'';
               const current=room.members.filter(m=>!m.removed);
               let mode='delete';
               if(rebuild){
                 const detail=`先为 ${current.map(m=>m.name).join('、')} 创建普通独立会话，保留成员配置和群设置。新会话会列在工作区，不迁移旧聊天。随后`;
-                if(!await confirm(`重建「${room.name}」？`,`${detail}删除旧群成员会话、原生私聊和群聊入口，共 ${ids.length} 个 DSH 会话（含已移出成员及重置前的历史会话）。无法撤销。不会删除项目文件，公开群记录与群文件保留在加密存储中，不再列出。`))return;
+                if(!await confirm(`重建「${room.name}」？`,`${detail}删除旧群成员私聊和${cleanup}，共 ${ids.length} 个 DSH 会话（含已移出成员及重置前的历史会话）。无法撤销。不会删除项目文件，公开群记录与群文件保留在加密存储中，不再列出。`))return;
               }else{
-                const countHint=memberIds.length>0?`（${memberIds.length} 个）`:'（当前暂无已建立私聊）';
-                const picked=await chooseDialog(`解散「${room.name}」？`,`请选择如何处理该群的成员私聊会话${memberIds.length>0?'':'（当前群成员尚未建立私聊会话，仅会删除群聊入口）'}（公开群记录仍保留在加密存储中，不会删除项目文件或导入分支的原普通对话）：`,[
-                  {value:'delete',label:`删除群聊并删除成员私聊（共 ${ids.length} 个会话）`,detail:memberIds.length>0?`同时删除群聊入口与 ${memberIds.length} 个成员私聊会话，无法撤销。`:'删除群聊入口（当前暂无成员私聊会话），无法撤销。',confirmLabel:'解散并删除私聊',danger:true},
-                  {value:'show',label:`保留成员私聊并显示在工作区${countHint}`,detail:'仅删除群聊入口，将成员私聊绑定到当前工作区并解除隐藏，作为正常普通对话显示。',confirmLabel:'解散并显示私聊'},
-                  {value:'archive',label:`将成员私聊绑定工作区并存档${countHint}`,detail:'仅删除群聊入口，将成员私聊绑定到当前工作区并归档不显示，可在 DSH 归档列表中找回。',confirmLabel:'解散并归档私聊'},
+                const countHint=memberIds.length>0?`（${memberIds.length} 个私聊${childHint}）`:'（当前暂无已建立私聊）';
+                const picked=await chooseDialog(`解散「${room.name}」？`,`以下选项均会永久删除${cleanup}。请选择如何处理成员私聊。公开群记录仍保留在加密存储中，不会删除项目文件或导入分支的原普通对话。`,[
+                  {value:'delete',label:`删除群聊并删除成员私聊（共 ${ids.length} 个会话）`,detail:`删除${cleanup}与 ${memberIds.length} 个成员私聊${childHint}，无法撤销。`,confirmLabel:'解散并删除私聊',danger:true},
+                  {value:'show',label:`保留成员私聊并显示在工作区${countHint}`,detail:`删除${cleanup}，将成员私聊绑定到当前工作区并解除隐藏。`,confirmLabel:'解散并显示私聊'},
+                  {value:'archive',label:`将成员私聊绑定工作区并存档${countHint}`,detail:`删除${cleanup}，将成员私聊归档，可在 DSH 归档列表中找回。`,confirmLabel:'解散并归档私聊'},
                 ]);
                 if(!picked)return;
                 mode=picked;
               }
-              const deleteIds=mode==='delete'?ids:ids.filter(id=>id===anchorId);
+              const deleteIds=mode==='delete'?ids:ids.filter(id=>id===anchorId||sideIds.has(id));
               const groups=await prepareSessionDeletes(deleteIds,'存在未核实的关联会话，不能安全解散');
               let replacement;
               if(rebuild){
@@ -1645,10 +1686,33 @@ window.__ModuleLoader__.load({
           }
           const removeMember=m=>disposeMember(m,{isDelete:false});
           const deleteMember=m=>disposeMember(m,{isDelete:true});
+          const misplaced=room&&all.find(w=>w.id!==workspaceId&&w.sessionIds?.includes(room.anchorId));
+          const repairTarget=room?.workspaceMove?.target||misplaced?.id;
+          async function moveGroup(targetWorkspaceId,restore=false){
+            if(lock.current||!room)return;
+            lock.current=true;setBusy(true);fail('');notify('');
+            const addr={workspaceId,roomId,targetWorkspaceId,restore,rev:room.rev};
+            try{
+              const preview=await rpc({...addr,action:'movePreview'});
+              const target=restore?workspaceId:targetWorkspaceId;
+              const response=await fetch('session-manager/api/workspaces',{cache:'no-store'});
+              const data=await response.json();
+              const dest=data.result?.workspaces?.find(w=>w.id===target);
+              if(!response.ok||!data.ok||!dest||dest.path!==preview.destination)throw Error('目标工作区目录已变化或会话管理器不可用，请刷新后重试');
+              const details=`目标：${dest.title} · ${dest.path}\n共 ${preview.ids.length} 个原生会话，需移动 ${preview.pendingIds.length} 个。`+(restore?'\n恢复到群记录所在工作区。':'\n迁移群记录和加密附件，必要时开启目标工作区群聊。项目文件和消息里的绝对路径不移动。'+(preview.refs.length?`\n以下工作区引用将转为加密副本：\n${preview.refs.join('\n')}`:''));
+              if(!await confirm(`${restore?'恢复':'迁移'}「${room.name}」？`,details))return;
+              const request={...addr,confirmed:true,ids:preview.ids};
+              const plan=await rpc({...request,action:'moveStart'});
+              for(const sessionId of plan.pendingIds)await sessionsApi('move',{sessionId,targetWorkspaceId:target,targetRevision:dest.moveRevision});
+              await rpc({...request,action:'moveFinish',rev:plan.rev,token:plan.token});
+              navigate(target,roomId);await ctx.sessions.refresh();await refreshCatalog(true);await refresh();notify(restore?'群聊已恢复原位':'群聊及关联会话已迁移');
+            }catch(e){fail(e.message);await refresh()}finally{lock.current=false;setBusy(false)}
+          }
           const consumed=ref(null);
           effect(()=>{
-            if(central||!intent.dissolve||consumed.current===intent||busy||!room||room.anchorId!==intent.sessionId||room.id!==roomId||room.workspaceId!==workspaceId)return;
+            if(central||(!intent.dissolve&&!intent.moveTarget)||consumed.current===intent||busy||!room||room.anchorId!==intent.sessionId||room.id!==roomId||room.workspaceId!==workspaceId)return;
             consumed.current=intent;
+            if(intent.moveTarget){void moveGroup(intent.moveTarget);return}
             void dissolve();
           },[intent,room,busy,central,workspaceId,roomId]);
           const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,presets:catalog?.presets||[],navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};
@@ -1682,6 +1746,7 @@ window.__ModuleLoader__.load({
                   :btn('开启工作区群聊',()=>act('enable',{enabled:true}),'solid',busy)));
           return h('section',{className:'rr7','aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
             div('column',(error||note)&&h('div',{className:'note line '+(error?'danger':'accent'),role:error?'alert':'status'},div('grow',error||note),ib('close','关闭提示',()=>{fail('');notify('')})),
+              repairTarget&&div('hint',sub(`群聊迁移未完成：${ws?.title} → ${all.find(w=>w.id===repairTarget)?.title||repairTarget}`),row(btn('继续迁移',()=>moveGroup(repairTarget),'accent',busy),btn('恢复原工作区',()=>moveGroup(repairTarget,true),'bare',busy))),
               room&&ws?.enabled&&!room.anchorId&&btn('在工作区显示此群聊',()=>act('link'),'bare accent',busy),
               central?(room&&ws?.enabled?h(Chat,{...common,seat,key:workspaceId+':'+roomId,toggleRail:()=>go({workspaceId,sessionId})}):sub(error?'':'正在打开群聊…')):
               room&&ws?.enabled?h(Manage,{...common,key:roomId}):h(Fragment,null,div('bar',ib('menu','群聊列表',toggleRail,'bare fold'),title('群聊管理'),grow(),ib('refresh','重新加载',()=>{fail('');refresh(focus)})),div('scroll',div('center',intro())))),
@@ -2198,7 +2263,6 @@ window.__ModuleLoader__.load({
             if(!pub||cannot||opinionOnly)return;
             let added;
             try{added=draftFiles(items,entries)}catch(err){setSendError(err.message);return}
-            if([...added,...queued].filter(f=>!f.hostPath).length+files.length>8)return fail('一次最多 8 个附件');
             setSendError('');
             queue([...queued,...added]);box.current?.focus();
           }
@@ -2234,7 +2298,12 @@ window.__ModuleLoader__.load({
             if(!queued.length)return [];
             if(!pub)throw Error('私聊不能自动携带群资料');
             const uploads=queued.filter(f=>!f.hostPath),copies=uploads.filter(documentCopy);
-            if(uploads.reduce((n,f)=>n+f.size,0)>8*1024*1024)throw Error('图片与文档副本合计超过 8 MiB，请分开发送或在群文件中引用位置');
+            const limits=r.imageLimits,images=uploads.filter(isImageFile);
+            if(images.length>limits?.maxImagesPerMessage)throw Error(`已选择 ${images.length} 张图片，DSH 每条消息最多 ${limits.maxImagesPerMessage} 张，请分批发送。`);
+            const large=images.find(f=>f.size>limits?.maxImageBytes);
+            if(large)throw Error(`图片「${large.name}」为 ${large.size} 字节，超过 DSH 单图上限 ${limits.maxImageBytes} 字节，请压缩后发送。`);
+            const bytes=images.reduce((n,f)=>n+f.size,0);
+            if(bytes>limits?.maxMessageImageBytes)throw Error(`图片合计 ${bytes} 字节，超过 DSH 每条消息上限 ${limits.maxMessageImageBytes} 字节，请分批发送。`);
             if(copies.length&&!await confirm('发送文档副本到群聊？',copies.map(f=>f.name).join('\n')+'\n将加密保存完整文件（包括隐藏表格）。只分享位置请改用群文件中的相对路径。'))return null;
             return Promise.all(uploads.map(f=>readImageFile(f,documentCopy(f)?'document':'image')));
           }
@@ -2347,21 +2416,19 @@ window.__ModuleLoader__.load({
             :handles.includes('all')?`送达全部未静音成员（${members.filter(inAll).length} 位），各自决定是否发言${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
             :handles.length?`送达 ${handles.map(x=>'@'+(members.find(m=>m.handle.toLowerCase()===x)?.name||x)).join('、')}${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`
             :`未写 @：送达全部参与成员（${activeParticipants.length} 位），各自判断是否发言${isolated?'（独立作答，互不可见）':''}。${downgradeNote}`;
-          const optChip=opinionOnly?'仅记录':collecting?'暂存资料':isolated?'独立作答':'群聊选项';
           const policyPanel=picking==='policy'&&pub&&!locked&&!opinionOnly&&div('rrChoices',
             row(title(live&&r.live?.length?'当前讨论的工具权限':'本条工具权限上限'),grow(),ib('close','关闭权限',()=>expand(false))),
             live&&r.live?.length?sub('当前范围：'+(levels[effective]||'受限')+'。成员发言中不可扩大权限。'):row(...Object.entries(levels).map(([k,label])=>{
               const reason=restriction(k);
               return btn(reason?label+' · '+reason:label,()=>{setPolicy(k);expand(false)},effective===k?'sel':'bare',!!reason,{key:k,'aria-pressed':effective===k});
             })),sub(policyTips[effective]||'工具受限'),textDowngraded&&sub('当前输入内容触发只读/仅聊天保护，发送时将按「'+levels[effective]+'」执行。'),!(live&&r.live?.length)&&sub('只限制本次交流，不改变群默认权限或成员个人上限。'));
-          const optionsPanel=picking==='options'&&pub&&!locked&&div('rrChoices',
-            row(title('本条发送选项'),grow(),ib('close','关闭选项',()=>expand(false))),
-            stack(
-              check('独立作答（本批成员互相不可见，完成后自动公开）',isolated,v=>{setIsolated(v);if(v){setOpinionOnly(false);setCollectMode(false)}}),
-              sub('适合独立评审、盲测对比，本批完成后自动恢复正常交流。'),
-              check('仅记录（写入群聊，不通知任何成员）',opinionOnly,v=>{setOpinionOnly(v);if(v){setIsolated(false);setCollectMode(false)}}),
-              !live&&check('暂存多段资料（先保存，稍后统一开始讨论）',collecting,v=>{if(!v&&r.collecting)act('cancelCollect');setCollectMode(v);if(v){setIsolated(false);setOpinionOnly(false)}}),
-              row(sub('不写 @ 时默认由全体参与成员接收并自主决定是否发言。'),grow(),btn('完成',()=>expand(false),'accent'))));
+          function sendChoice(label,hint,selected,update,disabled=false){
+            return h('label',{title:hint},h('input',{type:'checkbox',checked:!!selected,disabled:cannot||disabled,'aria-description':hint,onChange:e=>{expand(false);update(e.target.checked)}}),label);
+          }
+          const sendChoices=pub&&!locked&&!r.archived&&h('div',{className:'rrSendChoices',role:'group','aria-label':'本条发送选项'},
+            sendChoice('独立作答','本批成员互相不可见，完成后自动公开',isolated,v=>{setIsolated(v);if(v){setOpinionOnly(false);setCollectMode(false)}}),
+            sendChoice('仅记录',r.collecting?'请先开始讨论或取消暂存':'写入群聊，不通知任何成员',opinionOnly,v=>{setOpinionOnly(v);if(v){setIsolated(false);setCollectMode(false)}},!!r.collecting),
+            !live&&sendChoice('暂存多段资料','先保存资料，稍后统一开始讨论',collecting,v=>{if(!v&&r.collecting)act('cancelCollect');setCollectMode(v);if(v){setIsolated(false);setOpinionOnly(false)}}));
           return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog'))picking?expand(false):open('')},
             onDragOver:e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()},
             onDrop:e=>{if(e.defaultPrevented||!e.dataTransfer.files.length)return;e.preventDefault();stage(e.dataTransfer.files,e.dataTransfer.items)}},
@@ -2403,26 +2470,30 @@ window.__ModuleLoader__.load({
                   pub&&div('chips',...files.map(k=>btn((r.files.find(f=>f.id===k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
                   !picking&&showSuggestions&&div('row suggest',...['all',...members.map(m=>m.handle)].filter(s=>s.toLowerCase().includes(query)).map(s=>btn('@'+s,()=>{change(text.slice(0,-suggestions[1].length-1)+'@'+s+' ');box.current.focus()},'bare accent',false,{key:s})),
                     ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
-                  queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>{if(!sending.current){setSendError('');queue(queued.filter((_,j)=>i!==j))}}})),queued.some(isImageFile)&&sub('图片随群聊加密保存 · 合计最多 8 MiB')),
-                  queued.some(f=>f.hostPath)&&sub('发送后群内可见完整本机路径，不上传原件 · 悬停查看路径'),
+                  queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>{if(!sending.current){setSendError('');queue(queued.filter((_,j)=>i!==j))}}})),queued.some(f=>!f.hostPath&&isImageFile(f))&&sub('图片随群聊加密保存'+(r.imageLimits?.maxImagesPerMessage!=null?` · DSH 每条最多 ${r.imageLimits.maxImagesPerMessage} 张`:''))),
                   area(text,change,collecting?'输入要暂存的资料段…':live?'随时补充消息，或 @ 指定成员…':pub?'输入消息（不写 @ 由全员接收并自主判断）…':'输入单聊消息…',{ref:box,rows:2,className:'draft',disabled:!pub&&cannot,onKeyDown:dropdown,maxLength:64000,'aria-label':'消息',onPaste:e=>{if(pub&&!cannot&&!opinionOnly&&e.clipboardData.files.length){e.preventDefault();stage(e.clipboardData.files,e.clipboardData.items)}}}),
                   pub&&picking==='members'&&div('sendOptions',btn('全体参与成员',()=>pickHandle(''),!handles.length?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
                     ...members.map(m=>{const on=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn('@'+m.name+(m.muted?' · 静音':m.participate===false?' · 仅@':''),()=>pickHandle(m.handle),on?'sel':'',cannot||(!on&&m.muted),{key:m.id,'aria-pressed':on})}),
                     reply&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');expand(false);box.current?.focus()},'bare accent',cannot||!handles.length,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
                   staging&&sub(staging),!staging&&sendError&&sub(sendError),
-                  policyPanel,optionsPanel,
-                  pub&&hasInput&&!staging&&!sendError&&!policyPanel&&!optionsPanel&&h('div',{className:'routeHint',role:'status'},routeHint),
+                  policyPanel,
+                  pub&&hasInput&&!staging&&!sendError&&!policyPanel&&h('div',{className:'routeHint',role:'status'},routeHint),
+                  sendChoices,
                   div('toolbar',pub&&!opinionOnly&&h(Fragment,null,h('input',{ref:picker,type:'file',multiple:true,hidden:true,style:{display:'none'},onChange:e=>{stage(e.target.files);e.target.value=''}}),ib('plus','添加附件',()=>picker.current?.click(),'bare',cannot)),
                     pub&&!locked&&!opinionOnly&&btn('@',()=>expand(picking==='members'?false:'members'),'bare',cannot,{'aria-label':'指定成员','aria-expanded':picking==='members'}),
                     pub&&!locked&&!opinionOnly&&btn((levels[effective]||'受限')+(textDowngraded?' · 已收紧':'')+' ▾',()=>expand(picking==='policy'?false:'policy'),'bare modeChip'+(effective==='project'&&!textDowngraded?' sel':''),busy||!!staging,{title:effective==='project'&&!textDowngraded?'当前为「允许执行」（可读写工作区与调用原生工具），点击可切为只读检查或仅聊天':undefined,'aria-expanded':picking==='policy','aria-label':'工具权限：'+(levels[effective]||'受限')+(textDowngraded?'（已因消息内容收紧）':effective==='project'?'（可随时切为只读检查或仅聊天）':'')}),
-                    pub&&!locked&&btn(optChip+' ▾',()=>expand(picking==='options'?false:'options'),'bare modeChip'+(isolated||opinionOnly||collecting?' sel':''),busy||!!staging,{'aria-expanded':picking==='options','aria-label':'群聊选项：'+optChip}),
                     !pub&&btn('返回群聊',()=>talk('public'),'bare',busy),grow(),ib('send',opinionOnly?'仅记录':collecting?'保存资料':live?'发送补充':'发送',send,'solid',cannot||!hasInput)))))),
             tab&&h('aside',{className:'side stack','aria-label':tabs[tab]},div('row rrPanelTitle',tab!=='members'&&ib('back','群聊信息',()=>open('members')),title(tabs[tab]),grow(),ib('close','关闭侧栏',()=>open(''))),h(Side,{key:tab+person,...sideProps,tab})));
         }
         function Attachment({file,remove}){
           const [url,set]=state('');
           effect(()=>{if(!/^image\/(png|jpe?g|webp|gif)$/.test(file.type))return;const u=URL.createObjectURL(file);set(u);return ()=>URL.revokeObjectURL(u)},[file]);
-          if(file.hostPath)return btn(h(Fragment,null,h('span',{className:'cut'},'@'+file.name+(file.directory?'/':'')),'×'),remove,'bare',false,{title:file.hostPath});
+          if(file.hostPath){
+            const hint=file.hostPath+'\n发送后群内可见完整本机路径，不上传原件';
+            const glyph=file.directory?icon('files',16):h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',strokeLinecap:'round','aria-hidden':true},h('rect',{x:3.5,y:2.5,width:9,height:11,rx:1.5}),h('path',{d:'M6 6h4'}));
+            return h('span',{className:'rrPathRef',title:hint},glyph,h('span',{className:'cut',dir:'auto'},file.name),
+              btn(icon('close',14),remove,'bare',false,{title:'移除引用','aria-label':'移除引用 '+file.name,'aria-description':hint}));
+          }
           return btn(h(Fragment,null,url?h('img',{alt:file.name,src:url}):h('span',{className:'cut'},file.name),'×'),remove,'bare',false,{title:'移除 '+file.name});
         }
         const jobRunStatusLabel={running:'运行中',stopping:'停止中',completed:'已完成',failed:'执行失败',killed:'已终止'};

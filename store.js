@@ -71,9 +71,9 @@ function imageType(bytes) {
   return sig.startsWith('ffd8ff')?'jpeg':sig.startsWith('89504e470d0a1a0a')?'png':/^47494638(37|39)61/.test(sig)?'gif':/^52494646.{8}57454250/.test(sig)?'webp':null
 }
 export function decodeImage({name,base64}) {
-  check(typeof base64==='string' && base64.length<=Math.ceil(8*MiB/3)*4,'图片过大或数据无效')
+  check(typeof base64==='string','图片数据无效')
   const data=Buffer.from(base64,'base64'), type=imageType(data)
-  check(type && data.toString('base64')===base64 && data.length<=8*MiB,'请发送有效的 PNG、JPEG、WebP 或 GIF 图片')
+  check(type && data.toString('base64')===base64,'请发送有效的 PNG、JPEG、WebP 或 GIF 图片')
   const stem=component(name||'截图').replace(/\.(png|jpe?g|gif|webp)$/i,'')||'截图'
   return {data,mediaType:'image/'+type,name:component(stem.slice(0,190)+'.'+(type==='jpeg'?'jpg':type))}
 }
@@ -475,6 +475,34 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     discard(previous)
     return room
   }
+  // Both workspace heads share the same SQLite transaction. Copy ciphertext
+  // under the destination key before switching the only authoritative head.
+  function moveRoom(wid,target,room){
+    const rid=room.id,written=[],old=[]
+    check(wid!==target&&room.workspaceId===wid,'迁移来源无效')
+    let next
+    try{use(wid,source=>use(target,dest=>{
+      const h=current(source,rid)
+      check(h.rev===room.rev&&!head(dest,rid),'群聊版本变化或目标已存在同编号群聊')
+      const from=roomDir(source,rid),to=roomDir(dest,rid,true)
+      next=structuredClone(room);next.workspaceId=target;delete next.workspaceMove
+      for(const f of next.files){
+        const bytes=getFile(wid,rid,f)
+        if(f.kind==='reference'){
+          Object.assign(f,{kind:'snapshot',sourcePath:f.path,capturedAt:Date.now(),bytes:bytes.length,sha256:hash(bytes)})
+          delete f.path
+        }else old.push(path.join(directory(from,'assets'),component(f.id)))
+        const file=path.join(directory(to,'assets',true),component(f.id)),aad=`asset:${rid}:${f.id}`
+        if(!stat(file)){create(file,seal(dest.secret,aad,bytes));written.push(file)}
+        check(open(dest.secret,aad,read(file,bytes.length+28)).equals(bytes),'迁移附件校验失败：'+f.name)
+      }
+      next.rev=commit(dest,next,h,to)
+      db.prepare('DELETE FROM heads WHERE sid=? AND rid=?').run(source.sid,rid)
+      old.push(path.join(from,h.token+'.room'))
+    }),true)}catch(err){written.forEach(discard);throw err}
+    old.forEach(discard)
+    return next
+  }
   function original(root,relative) {
     const file=projectPath(root,relative)
     check(stat(file),'原文件已移动或删除，请重新分享')
@@ -487,14 +515,14 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       // Legacy encrypted snapshots may also have a path. Never reinterpret those as live files.
       if(file.kind==='reference')return read(original(b.root,file.path),32*MiB)
       const dir = directory(roomDir(b, rid), 'assets')
-      const data = read(path.join(dir, component(file.id)), 32 * MiB + 28)
+      const data = read(path.join(dir, component(file.id)), Math.max(32 * MiB, file.bytes || 0) + 28)
       const bytes = open(b.secret, `asset:${rid}:${file.id}`, data)
       check(hash(bytes) === file.sha256 && bytes.length === file.bytes, '群文件校验失败')
       return bytes
     })
   }
   function references(wid, paths, search=false, selected) {
-    check(Array.isArray(paths)&&paths.length>0&&paths.length<=8&&paths.every(p=>typeof p==='string'&&p.length>0),'请提供 1–8 个工作区文件路径，不支持上传副本')
+    check(Array.isArray(paths)&&paths.length>0&&paths.every(p=>typeof p==='string'&&p.length>0),'请提供有效的工作区文件路径')
     return use(wid, b => {
       const matches=new Map(search?paths.filter(p=>!/[\\/]/.test(p)).map(p=>[p,[]]):[])
       // Bare names must be unique. Never choose the first match in an incomplete scan.
@@ -732,5 +760,5 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
     return resolved
   }
   function dispose() { if (!closed) { closed = true; db?.close() } }
-  return { list, enable, load, save, cwd, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
+  return { get imageLimits(){return ctx.attachments?.imageLimits}, list, enable, load, save, moveRoom, cwd, stageImage, stageDocument, snapshotFile, references, deliveredFile, getFile, generatedImage, readProject, writeProject, exportFile, chatWidth, releasedSessions, templates, dispose }
 }

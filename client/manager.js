@@ -59,7 +59,7 @@
               const w=data.workspaces.find(x=>isRoom(open.sessionId)?x.rooms.some(r=>r.anchorId===open.sessionId):x.id===id||x.sessionIds?.includes(open.sessionId));
               const selected=(open.create||open.importToRoom)?null:w?.rooms.find(r=>r.id===open.roomId||(open.sessionId&&r.anchorId===open.sessionId));
               if(central&&(!w?.enabled||!selected)){fail('群聊未开启或已归档，请从工作区右键管理。');return}
-              if(open.dissolve&&w?.enabled&&selected&&current.current?.id===selected.id&&current.current?.workspaceId===w.id){
+              if((open.dissolve||open.moveTarget)&&w?.enabled&&selected&&current.current?.id===selected.id&&current.current?.workspaceId===w.id){
                 if(!central)destinations.set(sessionId,{workspaceId:w.id,roomId:selected.id});
                 return;
               }
@@ -89,6 +89,14 @@
             };
             catalogListeners.add(onCatalog);return ()=>{catalogListeners.delete(onCatalog)};
           },[]);
+          effect(()=>{
+            if(!roomId)return;
+            const sync=data=>{
+              const next=data.workspaces?.find(w=>w.enabled&&w.rooms.some(x=>x.id===roomId));
+              if(next&&next.id!==workspaceId&&!lock.current)navigate(next.id,roomId);
+            };
+            catalogListeners.add(sync);return ()=>catalogListeners.delete(sync);
+          },[roomId,workspaceId]);
           effect(()=>{if(!roomId||!ws?.enabled)return;
             const generation=seq.current,addr={roomId,workspaceId};let ended=false;
             const pulse=()=>{if(central&&!document.hidden)rpc({...addr,action:'heartbeat'}).catch(e=>{if(!ended)warn(e)})};
@@ -106,7 +114,9 @@
             for(let i=0;i<ids.length;i+=200){
               const sessionIds=ids.slice(i,i+200);
               const p=await sessionsApi('delete-preview',{sessionIds});
-              if(!p.previewToken||p.subagents?.some(s=>!ids.includes(s.id)))throw Error(verifyError);
+              if(!p?.previewToken||!Array.isArray(p.subagents)||p.subagentCount!==p.subagents.length)throw Error('DSH 删除预览不完整，请刷新后重试');
+              const extra=p.subagents.find(s=>!ids.includes(s.id));
+              if(extra)throw Error(`${verifyError}：DSH 额外发现子会话 ${extra.id}（父会话 ${extra.parentSession}），请刷新后重新确认范围`);
               groups.push({sessionIds,previewToken:p.previewToken});
             }
             return groups;
@@ -224,23 +234,26 @@
               if(preview.room)publish(preview.room);
               const {ids,rev}=preview;
               const anchorId=preview.anchorId||(ANCHOR_PREFIX+room.id);
-              const memberIds=preview.memberIds||ids.filter(id=>id!==anchorId);
+              const sideIds=new Set(preview.sideIds||[]);
+              const memberIds=preview.memberIds||ids.filter(id=>id!==anchorId&&!sideIds.has(id));
+              const cleanup=sideIds.size?`群聊入口及其 ${sideIds.size} 个附属会话`:'群聊入口';
+              const childHint=preview.memberChildIds?.length?`及其 ${preview.memberChildIds.length} 个子会话`:'';
               const current=room.members.filter(m=>!m.removed);
               let mode='delete';
               if(rebuild){
                 const detail=`先为 ${current.map(m=>m.name).join('、')} 创建普通独立会话，保留成员配置和群设置。新会话会列在工作区，不迁移旧聊天。随后`;
-                if(!await confirm(`重建「${room.name}」？`,`${detail}删除旧群成员会话、原生私聊和群聊入口，共 ${ids.length} 个 DSH 会话（含已移出成员及重置前的历史会话）。无法撤销。不会删除项目文件，公开群记录与群文件保留在加密存储中，不再列出。`))return;
+                if(!await confirm(`重建「${room.name}」？`,`${detail}删除旧群成员私聊和${cleanup}，共 ${ids.length} 个 DSH 会话（含已移出成员及重置前的历史会话）。无法撤销。不会删除项目文件，公开群记录与群文件保留在加密存储中，不再列出。`))return;
               }else{
-                const countHint=memberIds.length>0?`（${memberIds.length} 个）`:'（当前暂无已建立私聊）';
-                const picked=await chooseDialog(`解散「${room.name}」？`,`请选择如何处理该群的成员私聊会话${memberIds.length>0?'':'（当前群成员尚未建立私聊会话，仅会删除群聊入口）'}（公开群记录仍保留在加密存储中，不会删除项目文件或导入分支的原普通对话）：`,[
-                  {value:'delete',label:`删除群聊并删除成员私聊（共 ${ids.length} 个会话）`,detail:memberIds.length>0?`同时删除群聊入口与 ${memberIds.length} 个成员私聊会话，无法撤销。`:'删除群聊入口（当前暂无成员私聊会话），无法撤销。',confirmLabel:'解散并删除私聊',danger:true},
-                  {value:'show',label:`保留成员私聊并显示在工作区${countHint}`,detail:'仅删除群聊入口，将成员私聊绑定到当前工作区并解除隐藏，作为正常普通对话显示。',confirmLabel:'解散并显示私聊'},
-                  {value:'archive',label:`将成员私聊绑定工作区并存档${countHint}`,detail:'仅删除群聊入口，将成员私聊绑定到当前工作区并归档不显示，可在 DSH 归档列表中找回。',confirmLabel:'解散并归档私聊'},
+                const countHint=memberIds.length>0?`（${memberIds.length} 个私聊${childHint}）`:'（当前暂无已建立私聊）';
+                const picked=await chooseDialog(`解散「${room.name}」？`,`以下选项均会永久删除${cleanup}。请选择如何处理成员私聊。公开群记录仍保留在加密存储中，不会删除项目文件或导入分支的原普通对话。`,[
+                  {value:'delete',label:`删除群聊并删除成员私聊（共 ${ids.length} 个会话）`,detail:`删除${cleanup}与 ${memberIds.length} 个成员私聊${childHint}，无法撤销。`,confirmLabel:'解散并删除私聊',danger:true},
+                  {value:'show',label:`保留成员私聊并显示在工作区${countHint}`,detail:`删除${cleanup}，将成员私聊绑定到当前工作区并解除隐藏。`,confirmLabel:'解散并显示私聊'},
+                  {value:'archive',label:`将成员私聊绑定工作区并存档${countHint}`,detail:`删除${cleanup}，将成员私聊归档，可在 DSH 归档列表中找回。`,confirmLabel:'解散并归档私聊'},
                 ]);
                 if(!picked)return;
                 mode=picked;
               }
-              const deleteIds=mode==='delete'?ids:ids.filter(id=>id===anchorId);
+              const deleteIds=mode==='delete'?ids:ids.filter(id=>id===anchorId||sideIds.has(id));
               const groups=await prepareSessionDeletes(deleteIds,'存在未核实的关联会话，不能安全解散');
               let replacement;
               if(rebuild){
@@ -316,10 +329,33 @@
           }
           const removeMember=m=>disposeMember(m,{isDelete:false});
           const deleteMember=m=>disposeMember(m,{isDelete:true});
+          const misplaced=room&&all.find(w=>w.id!==workspaceId&&w.sessionIds?.includes(room.anchorId));
+          const repairTarget=room?.workspaceMove?.target||misplaced?.id;
+          async function moveGroup(targetWorkspaceId,restore=false){
+            if(lock.current||!room)return;
+            lock.current=true;setBusy(true);fail('');notify('');
+            const addr={workspaceId,roomId,targetWorkspaceId,restore,rev:room.rev};
+            try{
+              const preview=await rpc({...addr,action:'movePreview'});
+              const target=restore?workspaceId:targetWorkspaceId;
+              const response=await fetch('session-manager/api/workspaces',{cache:'no-store'});
+              const data=await response.json();
+              const dest=data.result?.workspaces?.find(w=>w.id===target);
+              if(!response.ok||!data.ok||!dest||dest.path!==preview.destination)throw Error('目标工作区目录已变化或会话管理器不可用，请刷新后重试');
+              const details=`目标：${dest.title} · ${dest.path}\n共 ${preview.ids.length} 个原生会话，需移动 ${preview.pendingIds.length} 个。`+(restore?'\n恢复到群记录所在工作区。':'\n迁移群记录和加密附件，必要时开启目标工作区群聊。项目文件和消息里的绝对路径不移动。'+(preview.refs.length?`\n以下工作区引用将转为加密副本：\n${preview.refs.join('\n')}`:''));
+              if(!await confirm(`${restore?'恢复':'迁移'}「${room.name}」？`,details))return;
+              const request={...addr,confirmed:true,ids:preview.ids};
+              const plan=await rpc({...request,action:'moveStart'});
+              for(const sessionId of plan.pendingIds)await sessionsApi('move',{sessionId,targetWorkspaceId:target,targetRevision:dest.moveRevision});
+              await rpc({...request,action:'moveFinish',rev:plan.rev,token:plan.token});
+              navigate(target,roomId);await ctx.sessions.refresh();await refreshCatalog(true);await refresh();notify(restore?'群聊已恢复原位':'群聊及关联会话已迁移');
+            }catch(e){fail(e.message);await refresh()}finally{lock.current=false;setBusy(false)}
+          }
           const consumed=ref(null);
           effect(()=>{
-            if(central||!intent.dissolve||consumed.current===intent||busy||!room||room.anchorId!==intent.sessionId||room.id!==roomId||room.workspaceId!==workspaceId)return;
+            if(central||(!intent.dissolve&&!intent.moveTarget)||consumed.current===intent||busy||!room||room.anchorId!==intent.sessionId||room.id!==roomId||room.workspaceId!==workspaceId)return;
             consumed.current=intent;
+            if(intent.moveTarget){void moveGroup(intent.moveTarget);return}
             void dissolve();
           },[intent,room,busy,central,workspaceId,roomId]);
           const common={busy,act,dissolve,removeMember,deleteMember,confirm,fail,notify,ws,models,presets:catalog?.presets||[],navigate,room:useMemberModels(room),source:source?.workspaceId===workspaceId?source:null,clearSource:()=>setSource(null)};
@@ -353,6 +389,7 @@
                   :btn('开启工作区群聊',()=>act('enable',{enabled:true}),'solid',busy)));
           return h('section',{className:'rr7','aria-label':central?'工作区群聊':'群聊管理',onKeyDown:e=>{if(e.key==='Escape')showRail(false)}},h('style',null,css),!central&&left,
             div('column',(error||note)&&h('div',{className:'note line '+(error?'danger':'accent'),role:error?'alert':'status'},div('grow',error||note),ib('close','关闭提示',()=>{fail('');notify('')})),
+              repairTarget&&div('hint',sub(`群聊迁移未完成：${ws?.title} → ${all.find(w=>w.id===repairTarget)?.title||repairTarget}`),row(btn('继续迁移',()=>moveGroup(repairTarget),'accent',busy),btn('恢复原工作区',()=>moveGroup(repairTarget,true),'bare',busy))),
               room&&ws?.enabled&&!room.anchorId&&btn('在工作区显示此群聊',()=>act('link'),'bare accent',busy),
               central?(room&&ws?.enabled?h(Chat,{...common,seat,key:workspaceId+':'+roomId,toggleRail:()=>go({workspaceId,sessionId})}):sub(error?'':'正在打开群聊…')):
               room&&ws?.enabled?h(Manage,{...common,key:roomId}):h(Fragment,null,div('bar',ib('menu','群聊列表',toggleRail,'bare fold'),title('群聊管理'),grow(),ib('refresh','重新加载',()=>{fail('');refresh(focus)})),div('scroll',div('center',intro())))),

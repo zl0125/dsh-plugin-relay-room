@@ -4,6 +4,18 @@ export const PRESET = 'relay-room'
 export const ANCHOR_PREFIX = 'relay-room-nav-'
 export const DM_PREFIX = 'relay-dm-'
 
+// Counts only image parts, never ordinary group files or desktop path references.
+export function checkImageBatch(images, limits = {}) {
+  const {maxImagesPerMessage: count,maxImageBytes: single,maxMessageImageBytes: batch}=limits
+  if(images.length>count)throw Error(`本次共 ${images.length} 张图片，DSH 每条消息最多 ${count} 张，请分批发送。`)
+  let total=0
+  for(const {name,bytes} of images){
+    if(bytes>single)throw Error(`图片「${name}」为 ${bytes} 字节，超过 DSH 单图上限 ${single} 字节，请压缩图片。`)
+    total+=bytes
+  }
+  if(total>batch)throw Error(`本次图片合计 ${total} 字节，超过 DSH 单条消息图片上限 ${batch} 字节，请压缩或分批发送。`)
+}
+
 // Host Workspaces use environments since DSH 0.4. Never fall back to an old
 // directory if a newer host cannot resolve the current environment.
 export function workspaceDirectory(registry, workspace) {
