@@ -10,8 +10,9 @@
         const goalStates={active:'共享中',paused:'已暂停',ready:'待确认完成',blocked:'等待决定',completed:'已完成',ended:'已结束'};
         const strategies=[['context','仅作长期共享背景'],['discussion','随讨论推进'],['auto','有界自动推进']];
         const goalLabel=r=>r.goal?.status==='active'&&r.run?.goalRun&&active(r)?(r.run.status==='paused'?'已暂停':'推进中'):goalStates[r.goal?.status];
-        const time=at=>new Date(at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
-        function CopyAction({text,fail}){
+        const timeFmt=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+        const time=at=>timeFmt.format(new Date(at));
+        const CopyAction=memo(function CopyAction({text,fail}){
           const [copied,setCopied]=state(false),attempt=ref(0),timer=ref(null);
           effect(()=>()=>{attempt.current++;clearTimeout(timer.current)},[]);
           async function copy(){
@@ -24,7 +25,7 @@
             setCopied(true);timer.current=setTimeout(()=>setCopied(false),1800);
           }
           return h('span',{className:'rrCopy'},btn('复制',copy,'bare'),copied&&h('span',{role:'status'},'已成功复制'));
-        }
+        });
         function Manage(props){
           const {room:r,ws,fail,navigate}=props,[tab,open]=state('members'),[who,choose]=state('');
           const by=id=>r.members.find(m=>m.id===id),members=r.members.filter(m=>!m.removed);
@@ -98,34 +99,84 @@
                   btn('取消',()=>setPanel(''),'bare',busy)))),
             !activeFailure&&who&&!who.removed&&div('row rrFailureActions',btn('打开私聊查看',()=>privateChat(r,who,fail),'bare',busy)));
         }
-        function Chat(props){
-          const {ws,room:r,busy,act,fail,confirm,notify,source,clearSource,toggleRail}=props;
-          const picker=ref(null),sending=ref(false),[staging,setStaging]=state(false);
-          const [sendError,setSendError]=state('');
-          const [tab,open]=state(''),[person,choose]=state(''),[ch,scope]=state({channel:'public'});
-          const [reply,quote]=state(null),[files,attach]=state([]),[limit,show]=state(75),[flash,mark]=state(null),[jump,locate]=state(null);
-          const scroll=ref(null),box=ref(null),bottom=ref(true),[fresh,more]=state(false);
-          const {channel,id}=ch, pub=channel==='public',key=[ws.id,r.id,channel,id].join(':'),[text,edit]=state(()=>drafts.get(key)||'');
-          const members=r.members.filter(m=>!m.removed), by=k=>r.members.find(m=>m.id===k),name=k=>by(k)?.name||'历史成员';
-          const run=r.run,live=active(r),pending=(r.invites||[]).filter(i=>i.status==='pending');
-          const activeJobs=(r.jobWatches||[]).filter(w=>w.status==='active');
-          const memberJobs=r.memberJobs||[],runningMemberJobs=memberJobs.filter(j=>j.status==='running'||j.status==='stopping');
-          const privateMatches=m=>m.channel===channel&&(pub||m.target===id||m.author===id);
-          const list=r.messages.filter(privateMatches),streams=(r.live||[]).filter(x=>x.channel===channel&&(pub||x.id===id));
-          const previews=streams.map(x=>x.text?.length||0).join(',');
-          const sendMode=r.sendMode||(r.isolation?.active?'isolated':r.collecting?'collect':'');
-          const isolated=sendMode==='isolated',opinionOnly=sendMode==='opinion',collectChecked=sendMode==='collect'||Boolean(r.collecting);
-          const [tool,setPolicy]=state(null),[picking,expand]=state(false);
+        const lookupLabels={history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页',image_read:'查看图片',document_read:'读取文档',file_versions:'文件版本',file_compare:'版本对比',recall:'关联历史',knowledge:'长期记忆',briefing:'变化简报',evidence:'公开证据'};
+        const MessageRow=memo(function MessageRow({message:m,roomMeta,failureRoom,workspaceId,who,fileById,pinned,flashed,pub,locked,busy,models,run,act,confirm,fail,actions}){
+          const isFailure=m.status==='error'&&Boolean(m.failure);
+          const mine=m.author==='user',system=m.author==='system'&&!isFailure;
+          const displayName=mine?'你':(who?.name||m.failure?.memberName||m.name);
+          const attached=useMemo(()=>(m.fileIds||[]).map(fid=>fileById.get(fid)),[m.fileIds,fileById]);
+          const refs=useMemo(()=>attached.filter(f=>f?.kind==='reference'),[attached]);
+          const autoShare=refs.length>0&&refs.length===attached.length&&refs.every(f=>f.seq===m.seq)&&m.text==='共享文件：'+refs.map(f=>f.name).join('、');
+          return h('article',{'data-seq':m.seq,className:'msg'+(mine?' mine':'')+(flashed?' flash':'')},
+            who?(who.removed?avatar(displayName):face(roomMeta,who,fail,actions.view)):(isFailure?avatar(displayName):null),
+            div('grow',row(pub&&who&&!who.removed?btn(displayName,()=>actions.mention(who),'bare accent',busy,{title:'@'+who.name}):h('strong',null,displayName),who?.removed&&sub('已退出'),sub(time(m.at)+' · #'+m.seq),pinned&&icon('pin',13)),
+              m.replyTo&&btn('回复 #'+m.replyTo,()=>actions.find(m.replyTo),'bare accent'),
+              isFailure
+                ?h(FailureCard,{message:m,room:failureRoom,who,models,run,act,busy:busy||roomMeta.archived,confirm,fail})
+                :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId,roomId:roomMeta.id,seq:m.seq,share:roomMeta.archived?null:actions.shareImage}):markdown(m.text)),
+              m.mention&&sub(`定向给 @${m.mention}`),
+              mine&&m.intent==='opinion'&&sub('仅记录'),
+              mine&&m.intent==='collect'&&sub('暂存资料'),
+              refs.length>0&&div('rrResults rrReferences',div('rrDocuments',...refs.map(file=>h(ReferenceCard,{key:file.id,room:roomMeta,file})))),
+              ...attached.map((file,i)=>{
+                if(file?.kind==='reference')return null;
+                const k=m.fileIds[i],filename=file?.name;
+                return /\.(png|jpe?g|gif|webp)$/i.test(filename||'')?h(ChatImage,{key:k,id:k,workspaceId,roomId:roomMeta.id,alt:filename}):btn('附件 · '+(filename||'不可用'),actions.upload,'bare accent',false,{key:k});
+              }),
+              m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},lookupLabels[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
+              m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s))),who&&!who.removed&&isDmId(m.output?.sessionId||m.originSession||who.sessionId)&&btn('查看原生工具与文件',()=>openMemberTools(m.output?.sessionId||m.originSession||who.sessionId),'bare accent')),
+              m.sourceSeq&&btn('关联执行 #'+m.sourceSeq,()=>actions.find(m.sourceSeq),'bare accent'),
+              pub&&m.output&&h(TurnFiles,{key:m.output.inputId,message:m,workspaceId,roomId:roomMeta.id,anchorId:roomMeta.anchorId}),
+              div('row mini',h(CopyAction,{text:isFailure?(m.failure.raw||m.text):m.text,fail}),pub?h(Fragment,null,
+                !isFailure&&btn('引用',()=>actions.quote(m.seq),'bare',locked||roomMeta.archived),
+                !isFailure&&btn(pinned?'取消固定':'固定',()=>actions.pin(m.seq),'bare',busy||roomMeta.archived),
+                !system&&!isFailure&&btn('加入群记忆',()=>actions.remember(m.seq),'bare',busy||roomMeta.archived),
+                !system&&!isFailure&&btn('交给成员',()=>actions.delegate(m.seq),'bare',locked||roomMeta.archived||busy),
+                who&&!who.removed&&btn('@'+who.name,()=>actions.mention(who),'bare',locked||roomMeta.archived)):
+                !isFailure&&btn('分享至群聊',()=>actions.sharePublic(m),'bare',busy||roomMeta.archived))));
+        });
+        const MessageList=memo(function MessageList({list,limit,hasStreams,onLoadMore,pub,roomMeta,fullRoom,workspaceId,memberById,fileById,pinSet,flash,locked,busy,models,run,act,confirm,fail,actions,emptyView}){
+          const visibleList=useMemo(()=>list.slice(-limit),[list,limit]);
+          return h(Fragment,null,
+            list.length>limit&&btn('加载更早记录',onLoadMore),
+            !list.length&&!hasStreams&&emptyView,
+            ...visibleList.map(m=>{
+              const isFailure=m.status==='error'&&Boolean(m.failure);
+              const who=memberById.get(isFailure?m.failure.memberId:m.author);
+              return h(MessageRow,{
+                key:m.seq,message:m,roomMeta,
+                failureRoom:isFailure?fullRoom:null,
+                workspaceId,who,fileById,
+                pinned:pinSet.has(m.seq),
+                flashed:flash===m.seq,
+                pub,locked,busy,
+                models:isFailure?models:null,
+                run:isFailure?run:null,
+                act,confirm,fail,actions,
+              });
+            }));
+        });
+        const LiveStreams=memo(function LiveStreams({streams,roomMeta,memberById,fail,onView}){
+          if(!streams.length)return null;
+          return h(Fragment,null,...streams.map(x=>{
+            const who=memberById.get(x.id);
+            return h('article',{key:'live'+x.id,className:'msg'},
+              who&&face(roomMeta,who,fail,onView),
+              div('grow',row(title(who?.name||'历史成员'),sub(x.activity?'正在调用 '+x.activity:'思考中…'),x.activity&&isDmId(who?.sessionId)&&btn('查看原生工具',()=>openMemberTools(who.sessionId),'bare accent')),markdown(x.text,true)));
+          }));
+        });
+        const ChatComposer=memo(function ChatComposer({ws,room:r,channel,id,pub,keyId,members,memberById,fileById,live,run,busy,locked,cannot,isolated,opinionOnly,collecting,collectChecked,awaitingHumanIsolated,isolatedRunning,reply,quote,files,attach,act,confirm,fail,setSendMode,talk,onSent,composerApi}){
+          const picker=ref(null),box=ref(null),sending=ref(false);
+          const [staging,setStaging]=state(false),[sendError,setSendError]=state('');
+          const [text,edit]=state(()=>drafts.get(keyId)||'');
+          const [tool,setPolicy]=state(null),[picking,expand]=state(false),[queued,queue]=state([]);
           const policy=tool??r.settings.defaultPolicy??'project';
-          const [memorySource,rememberFrom]=state(null);
-          const [dismissed,dismiss]=state(null);
-          const completed=pub&&!r.archived&&!activeJobs.length&&!runningMemberJobs.length&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
-          const collecting=Boolean(pub&&!live&&collectChecked);
-          const [queued,queue]=state([]);
-          const [goalSource,setGoalSource]=state(null);
-          const goalDraft=tab==='goal'?goalSource:null;
-          function resetOptions(){setPolicy(null);expand(false)}
-          const setSendMode=mode=>act('setSendMode',{mode});
+          const resetOptions=useCallback(()=>{setPolicy(null);expand(false)},[]);
+          effect(()=>{
+            edit(drafts.get(keyId)||'');
+            setSendError('');setPolicy(null);expand(false);queue([]);
+            box.current?.focus();
+          },[keyId]);
           const head=text.trimStart(),names=['all',...members.map(m=>m.handle)].sort((a,b)=>b.length-a.length);
           const picked=[];
           let rest=head.replace(/^(?:请|麻烦|请让|让|这次只让|麻烦你)\s*(?=[@＠])/u,'');
@@ -154,7 +205,7 @@
           }
           const leadingHandles=[...new Set(picked)];
           const handles=[...new Set([...picked,...bodyPicked])];
-          const change=v=>{setSendError('');edit(v);if(v)drafts.set(key,v);else drafts.delete(key)};
+          const change=v=>{setSendError('');edit(v);if(v)drafts.set(keyId,v);else drafts.delete(keyId)};
           const inAll=m=>!m.muted;
           function pickHandle(handle){
             const keyH=handle.toLowerCase();
@@ -167,13 +218,8 @@
             box.current?.focus();
           }
           function mention(m){if(!handles.includes(m.handle.toLowerCase()))pickHandle(m.handle);else box.current?.focus()}
-          effect(()=>{expand(false)},[key]);
           const hasInput=!!(text.trim()||files.length||queued.length);
           const isPrivateCmd=pub&&!r.archived&&text.trimStart().startsWith('/private');
-          const awaitingHumanIsolated=Boolean(live&&run?.isolated&&((run.status==='paused'&&run.awaitingHuman)||(run.persistentIsolation&&run.status==='waiting'))&&!(r.live?.length>0));
-          const isolatedRunning=Boolean(live&&run?.isolated&&!awaitingHumanIsolated);
-          const locked=Boolean(live&&!opinionOnly&&(!pub||run.legacyFiles||run.channel!=='public'||run.status==='stopping'||isolatedRunning));
-          const cannot=busy||!!staging||r.archived||(!pub&&by(id)?.removed)||!members.length||locked;
           const rank=k=>['chat','inspect','project'].indexOf(k);
           const ceiling=r.toolCeiling??'project';
           const restriction=k=>rank(k)>rank(ceiling)?'群限制':'';
@@ -181,42 +227,26 @@
           const baseCap=live&&r.live?.length?run.access:policy;
           const effective=Object.keys(levels).reverse().find(k=>rank(k)<=rank(baseCap)&&rank(k)<=rank(ceiling)&&rank(k)<=rank(textMode))||'chat';
           const textDowngraded=pub&&!live&&!opinionOnly&&hasInput&&rank(textMode)<Math.min(rank(policy),rank(ceiling));
-          effect(()=>{box.current?.focus()},[key]);
           function stage(items,entries){
             if(!pub||cannot||opinionOnly)return;
             let added;
             try{added=draftFiles(items,entries)}catch(err){setSendError(err.message);return}
             setSendError('');
-            queue([...queued,...added]);box.current?.focus();
+            queue(old=>[...old,...added]);box.current?.focus();
           }
-          function talk(channel,id){
-            if(busy)return;
-            setSendError('');resetOptions();scope({channel,id});edit(drafts.get([ws.id,r.id,channel,id].join(':'))||'');open('');quote(null);attach([]);queue([]);show(75);bottom.current=true;more(false);
-          }
-          function view(t,m){open(t);if(m)choose(m.id)}
-          effect(()=>{
-            const anchor=r.anchorId;
-            const receive=a=>{
-              if(a.channel)talk(a.channel,a.id);
-              if(a.files||a.quote||a.seq){
-                if(!pub)talk('public');
-                if(a.files)attach(a.files);
-                if(a.quote){const k=[ws.id,r.id,'public',''].join(':');const v=[drafts.get(k),a.quote].filter(Boolean).join('\n');drafts.set(k,v);edit(v)}
-                if(a.seq){bottom.current=false;show(r.messages.length);locate({seq:a.seq})}
-              }
-            };
-            events.set(anchor,receive);if(pendingActions.has(anchor)){receive(pendingActions.get(anchor));pendingActions.delete(anchor)}
-            return ()=>events.delete(anchor);
-          },[r.rev,key]);
-          function find(seq){
-            const i=list.findIndex(m=>m.seq===seq);if(i<0)return fail('当前会话中没有此消息');
-            bottom.current=false;show(n=>Math.max(n,list.length-i+8));locate({seq});open('');
-          }
-          effect(()=>{if(!jump)return;const node=scroll.current?.querySelector(`[data-seq="${jump.seq}"]`);node?.scrollIntoView({block:'center'});mark(jump.seq);const t=setTimeout(()=>mark(null),2200);return ()=>clearTimeout(t)},[jump]);
-          React.useLayoutEffect(()=>{if(bottom.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight},[!!tab]);
-          effect(()=>{if(!scroll.current)return;if(bottom.current){scroll.current.scrollTop=scroll.current.scrollHeight;more(false)}else more(true)},[list.length,previews,key]);
-          effect(()=>{if(pub)seen.set(r.id,list.at(-1)?.seq||0)},[r.id,pub,list.length]);
-          function ctl(command,data){return act('control',{command,runId:run?.id,...data})}
+          composerApi.current={
+            mention,pickHandle,stage,setPolicy,expand,
+            focus:()=>box.current?.focus(),
+            closePicker:()=>{if(picking){expand(false);return true}return false},
+            appendQuote:(qText,asQuoteBlock=false)=>{
+              const k=[ws.id,r.id,'public',''].join(':');
+              const formatted=asQuoteBlock?qText.split('\n').map(s=>'> '+s).join('\n')+'\n':qText;
+              const v=[drafts.get(k),formatted].filter(Boolean).join('\n');
+              drafts.set(k,v);
+              if(keyId===k)edit(v);
+              box.current?.focus();
+            },
+          };
           async function prepareAttachments(){
             if(!queued.length)return [];
             if(!pub)throw Error('私聊不能自动携带群资料');
@@ -241,8 +271,8 @@
             }catch(err){setSendError(err.message)}finally{sending.current=false;setStaging(false);requestAnimationFrame(()=>box.current?.focus())}
             if(!value)return;
             resetOptions();queue([]);
-            if(drafts.get(key)===prior)change('');
-            bottom.current=true;quote(null);attach([]);
+            if(drafts.get(keyId)===prior)change('');
+            onSent();
           }
           async function send(){
             if(busy||sending.current||(!text.trim()&&!files.length&&!queued.length)||r.archived||locked)return;
@@ -252,7 +282,7 @@
               const m=handle?members.find(x=>x.handle.toLowerCase()===handle.toLowerCase()):null;
               if(!m)return fail('消息尚未公开。请点击目标成员头像进入私聊。');
               if(await confirm(`转到 ${m.name} 私聊？`,'不会公开或自动转发，群内文字草稿将清空。请在私聊中单独输入内容。')){
-                if(drafts.get(key)===prior)change('');
+                if(drafts.get(keyId)===prior)change('');
                 await privateChat(r,m,fail);
               }
               return;
@@ -260,7 +290,7 @@
             if(pub&&opinionOnly){
               if(files.length||queued.length||reply)return fail('仅记录只支持纯文字，请先移除引用或附件');
               const sent=await act('opinion',{text});
-              if(sent){resetOptions();if(drafts.get(key)===prior)change('');bottom.current=true}
+              if(sent){resetOptions();if(drafts.get(keyId)===prior)change('');onSent(true)}
               return;
             }
             sending.current=true;setStaging('准备发送…');setSendError('');
@@ -277,56 +307,16 @@
             if(!value)return;
             if(!collecting)resetOptions();
             queue([]);
-            if(drafts.get(key)===prior)change('');
-            bottom.current=true;quote(null);attach([]);
+            if(drafts.get(keyId)===prior)change('');
+            onSent();
           }
-          const upload=()=>open('files');
-          const sideProps={...props,open,view,by,name,members,person:by(person),talk,list,find,files,attach,pub,live,pending,ctl,goalDraft,memorySource,clearGoalDraft:()=>setGoalSource(null)};
           const dropdown=e=>{
             if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229){e.preventDefault();send()}
-          };
-          const message=m=>{
-            const isFailure=m.status==='error'&&Boolean(m.failure);
-            const mine=m.author==='user',system=m.author==='system'&&!isFailure,who=by(isFailure?m.failure.memberId:m.author);
-            const displayName=mine?'你':(who?.name||m.failure?.memberName||m.name);
-            const attached=(m.fileIds||[]).map(fid=>r.files.find(f=>f.id===fid));
-            const refs=attached.filter(f=>f?.kind==='reference');
-            const autoShare=refs.length>0&&refs.length===attached.length&&refs.every(f=>f.seq===m.seq)&&m.text==='共享文件：'+refs.map(f=>f.name).join('、');
-            return h('article',{key:m.seq,'data-seq':m.seq,className:'msg'+(mine?' mine':'')+(flash===m.seq?' flash':'')},
-              who?(who.removed?avatar(displayName):face(r,who,fail,view)):(isFailure?avatar(displayName):null),
-              div('grow',row(pub&&who&&!who.removed?btn(displayName,()=>mention(who),'bare accent',busy,{title:'@'+who.name}):h('strong',null,displayName),who?.removed&&sub('已退出'),sub(time(m.at)+' · #'+m.seq),r.pins.includes(m.seq)&&icon('pin',13)),
-                m.replyTo&&btn('回复 #'+m.replyTo,()=>find(m.replyTo),'bare accent'),
-                isFailure
-                  ?h(FailureCard,{message:m,room:r,who,models:props.models,run,act,busy:busy||r.archived,confirm,fail})
-                  :!autoShare&&(system?sub(m.text):pub&&who&&m.turn!=null?replyBody(m.text,{workspaceId:ws.id,roomId:r.id,seq:m.seq,share:r.archived?null:async(name,base64)=>{
-                    if(await confirm('公开保存这张图片？',name+' · 群成员可查询和对比该副本。'))await act('shareReference',{image:{name,base64}},'已保存至群文件');
-                  }}):markdown(m.text)),
-                m.mention&&sub(`定向给 @${m.mention}`),
-                mine&&m.intent==='opinion'&&sub('仅记录'),
-                mine&&m.intent==='collect'&&sub('暂存资料'),
-                refs.length>0&&div('rrResults rrReferences',div('rrDocuments',...refs.map(file=>h(ReferenceCard,{key:file.id,room:r,file})))),
-                ...attached.map((file,i)=>{
-                  if(file?.kind==='reference')return null;
-                  const k=m.fileIds[i],filename=file?.name;
-                  return /\.(png|jpe?g|gif|webp)$/i.test(filename||'')?h(ChatImage,{key:k,id:k,workspaceId:ws.id,roomId:r.id,alt:filename}):btn('附件 · '+(filename||'不可用'),upload,'bare accent',false,{key:k});
-                }),
-                m.lookups?.length>0&&h('details',null,h('summary',null,`查阅群资料 · ${m.lookups.length} 次`),m.lookups.map(({kind,seqs},i)=>h('div',{className:'sub',key:i},({history:'查询历史',history_search:'搜索历史',history_around:'查看前后文',history_read:'读取原文页',history_unread:'查看未读',history_updates:'查看新消息',memory:'共同记忆',work:'工作交接',revisions:'方案版本',files:'查找文件',file:'读取文件页',image_read:'查看图片',document_read:'读取文档',file_versions:'文件版本',file_compare:'版本对比',recall:'关联历史',knowledge:'长期记忆',briefing:'变化简报',evidence:'公开证据'})[kind]||kind,' · ',seqs.length?seqs.map(n=>'#'+n).join('、'):'没有匹配记录'))),
-                m.tools?.length>0&&h('details',null,h('summary',null,`执行记录 · ${m.tools.length} 条`),sub('工具返回不代表验证通过。'),m.tools.map((s,i)=>h('div',{className:'sub',key:i},String(s))),who&&!who.removed&&isDmId(m.output?.sessionId||m.originSession||who.sessionId)&&btn('查看原生工具与文件',()=>openMemberTools(m.output?.sessionId||m.originSession||who.sessionId),'bare accent')),
-                m.sourceSeq&&btn('关联执行 #'+m.sourceSeq,()=>find(m.sourceSeq),'bare accent'),
-                pub&&m.output&&h(TurnFiles,{key:m.output.inputId,message:m,workspaceId:ws.id,roomId:r.id,anchorId:r.anchorId}),
-                div('row mini',h(CopyAction,{text:isFailure?(m.failure.raw||m.text):m.text,fail}),pub?h(Fragment,null,
-                  !isFailure&&btn('引用',()=>{quote(m.seq);box.current?.focus()},'bare',locked||r.archived),
-                  !isFailure&&btn(r.pins.includes(m.seq)?'取消固定':'固定',()=>act('pin',{seq:m.seq}),'bare',busy||r.archived),
-                  !system&&!isFailure&&btn('加入群记忆',()=>{rememberFrom(m.seq);open('memory')},'bare',busy||r.archived),
-                  !system&&!isFailure&&btn('交给成员',()=>{quote(m.seq);setOpinionOnly(false);expand('members');box.current?.focus()},'bare',locked||r.archived||busy),
-                  who&&!who.removed&&btn('@'+who.name,()=>mention(who),'bare',locked||r.archived)):
-                  !isFailure&&btn('分享至群聊',async()=>{if(await confirm('公开这条单聊消息？',m.text))act('share',{seq:m.seq},'已发布至群聊')},'bare',busy||r.archived))));
           };
           const suggestions=pub&&text.match(/(?:^|[^a-zA-Z0-9._-])[@＠]([^\s@＠]*)$/u);
           const showSuggestions=suggestions&&!members.some(m=>m.handle.toLowerCase()===suggestions[1].toLowerCase())&&!/^all$/i.test(suggestions[1]);
           const query=(suggestions?.[1]??'').toLowerCase();
           const activeParticipants=members.filter(m=>!m.muted&&m.participate!==false);
-          const pendingInboxIds=Object.entries(r.inboxes||{}).filter(([,v])=>v?.length>0).map(([k])=>k);
           const mutedMentions=handles.filter(x=>x!=='all').map(x=>members.find(m=>m.handle.toLowerCase()===x)).filter(m=>m?.muted);
           const downgradeNote=textDowngraded?` 已因消息内容自动收紧为「${levels[effective]}」。`:'';
           const isolatedCutText=r.isolation?.active?`（历史停留在 #${r.isolation.cut}，取消后恢复读取期间历史）`:'（独立作答，互不可见）';
@@ -352,9 +342,157 @@
             sendChoice(r.isolation?.active?`独立作答（#${r.isolation.cut} 前）`:'独立作答',r.isolation?.active?`历史已冻结在 #${r.isolation.cut} 之前；期间不读新历史，手动取消后恢复读取`:'开启后成员历史停留在开启之前，不读开启期间历史，直到手动取消',isolated,v=>setSendMode(v?'isolated':'')),
             sendChoice('仅记录',r.collecting?'请先开始讨论或取消暂存':'写入群聊，不通知任何成员；保持勾选直到手动取消',opinionOnly,v=>setSendMode(v?'opinion':''),!!r.collecting),
             sendChoice('暂存多段资料',live?'讨论进行中；保持勾选，讨论结束后继续暂存资料':'先保存多段资料，点「开始讨论」统一发出；保持勾选直到手动取消',collectChecked,v=>setSendMode(v?'collect':'')));
-          return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog'))picking?expand(false):open('')},
+          return h(Fragment,null,
+            pub&&r.collecting&&div('row rrRecap',
+              h('span',{className:'grow'},`已暂存 ${r.collecting.seqs?.length||0} 段资料（未召集成员）`),
+              btn('开始讨论',startCollected,'solid',busy||live),
+              btn('取消暂存',()=>act('cancelCollect'),'bare danger',busy)),
+            r.archived?btn('解除归档',()=>act('settings',{patch:{archived:false}}),'',busy):div('compose',
+              reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null))),
+              pub&&div('chips',...files.map(k=>btn((fileById.get(k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
+              !picking&&showSuggestions&&div('row suggest',...['all',...members.map(m=>m.handle)].filter(s=>s.toLowerCase().includes(query)).map(s=>btn('@'+s,()=>{change(text.slice(0,-suggestions[1].length-1)+'@'+s+' ');box.current.focus()},'bare accent',false,{key:s})),
+                ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
+              queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>{if(!sending.current){setSendError('');queue(queued.filter((_,j)=>i!==j))}}})),queued.some(f=>!f.hostPath&&isImageFile(f))&&sub('图片随群聊加密保存'+(r.imageLimits?.maxImagesPerMessage!=null?` · DSH 每条最多 ${r.imageLimits.maxImagesPerMessage} 张`:''))),
+              area(text,change,collecting?'输入要暂存的资料段…':live?'随时补充消息，或 @ 指定成员…':pub?'输入消息（不写 @ 由全员接收并自主判断）…':'输入单聊消息…',{ref:box,rows:2,className:'draft',disabled:!pub&&cannot,onKeyDown:dropdown,maxLength:64000,'aria-label':'消息',onPaste:e=>{if(pub&&!cannot&&!opinionOnly&&e.clipboardData.files.length){e.preventDefault();stage(e.clipboardData.files,e.clipboardData.items)}}}),
+              pub&&picking==='members'&&div('sendOptions',btn('全体参与成员',()=>pickHandle(''),!handles.length?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
+                ...members.map(m=>{const on=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn('@'+m.name+(m.muted?' · 静音':m.participate===false?' · 仅@':''),()=>pickHandle(m.handle),on?'sel':'',cannot||(!on&&m.muted),{key:m.id,'aria-pressed':on})}),
+                reply&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');expand(false);box.current?.focus()},'bare accent',cannot||!handles.length,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
+              staging&&sub(staging),!staging&&sendError&&sub(sendError),
+              policyPanel,
+              pub&&hasInput&&!staging&&!sendError&&!policyPanel&&h('div',{className:'routeHint',role:'status'},routeHint),
+              sendChoices,
+              div('toolbar',pub&&!opinionOnly&&h(Fragment,null,h('input',{ref:picker,type:'file',multiple:true,hidden:true,style:{display:'none'},onChange:e=>{stage(e.target.files);e.target.value=''}}),ib('plus','添加附件',()=>picker.current?.click(),'bare',cannot)),
+                pub&&!locked&&!opinionOnly&&btn('@',()=>expand(picking==='members'?false:'members'),'bare',cannot,{'aria-label':'指定成员','aria-expanded':picking==='members'}),
+                pub&&!locked&&!opinionOnly&&btn((levels[effective]||'受限')+(textDowngraded?' · 已收紧':'')+' ▾',()=>expand(picking==='policy'?false:'policy'),'bare modeChip'+(effective==='project'&&!textDowngraded?' sel':''),busy||!!staging,{title:effective==='project'&&!textDowngraded?'当前为「允许执行」（可读写工作区与调用原生工具），点击可切为只读检查或仅聊天':undefined,'aria-expanded':picking==='policy','aria-label':'工具权限：'+(levels[effective]||'受限')+(textDowngraded?'（已因消息内容收紧）':effective==='project'?'（可随时切为只读检查或仅聊天）':'')}),
+                !pub&&btn('返回群聊',()=>talk('public'),'bare',busy),grow(),ib('send',opinionOnly?'仅记录':collecting?'保存资料':live?'发送补充':'发送',send,'solid',cannot||!hasInput))));
+        });
+        function Chat(props){
+          const {ws,room:r,busy,act,fail,confirm,notify,source,clearSource,toggleRail}=props;
+          const [tab,open]=state(''),[person,choose]=state(''),[ch,scope]=state({channel:'public'});
+          const [reply,quote]=state(null),[files,attach]=state([]),[limit,show]=state(75),[flash,mark]=state(null),[jump,locate]=state(null);
+          const scroll=ref(null),bottom=ref(true),composerApi=ref(null),[fresh,more]=state(false);
+          const {channel,id}=ch, pub=channel==='public',key=[ws.id,r.id,channel,id].join(':');
+          const memberById=useMemo(()=>{const map=new Map();for(const m of r.members)map.set(m.id,m);return map},[r.members]);
+          const members=useMemo(()=>r.members.filter(m=>!m.removed),[r.members]);
+          const fileById=useMemo(()=>{const map=new Map();for(const f of r.files)map.set(f.id,f);return map},[r.files]);
+          const pinSet=useMemo(()=>new Set(r.pins||[]),[r.pins]);
+          const by=useCallback(k=>memberById.get(k),[memberById]);
+          const name=useCallback(k=>memberById.get(k)?.name||'历史成员',[memberById]);
+          const roomMeta=useMemo(()=>({id:r.id,workspaceId:r.workspaceId,anchorId:r.anchorId,archived:r.archived,name:r.name}),[r.id,r.workspaceId,r.anchorId,r.archived,r.name]);
+          const run=r.run,live=active(r);
+          const pending=useMemo(()=>(r.invites||[]).filter(i=>i.status==='pending'),[r.invites]);
+          const activeJobs=useMemo(()=>(r.jobWatches||[]).filter(w=>w.status==='active'),[r.jobWatches]);
+          const memberJobs=r.memberJobs||[];
+          const runningMemberJobs=useMemo(()=>memberJobs.filter(j=>j.status==='running'||j.status==='stopping'),[memberJobs]);
+          const list=useMemo(()=>r.messages.filter(m=>m.channel===channel&&(pub||m.target===id||m.author===id)),[r.messages,channel,pub,id]);
+          const streams=useMemo(()=>(r.live||[]).filter(x=>x.channel===channel&&(pub||x.id===id)),[r.live,channel,pub,id]);
+          const previews=streams.map(x=>x.text?.length||0).join(',');
+          const sendMode=r.sendMode||(r.isolation?.active?'isolated':r.collecting?'collect':'');
+          const isolated=sendMode==='isolated',opinionOnly=sendMode==='opinion',collectChecked=sendMode==='collect'||Boolean(r.collecting);
+          const [memorySource,rememberFrom]=state(null);
+          const [dismissed,dismiss]=state(null);
+          const completed=pub&&!r.archived&&!activeJobs.length&&!runningMemberJobs.length&&run?.channel==='public'&&run.status==='done'&&dismissed!==run.id;
+          const collecting=Boolean(pub&&!live&&collectChecked);
+          const [goalSource,setGoalSource]=state(null);
+          const goalDraft=tab==='goal'?goalSource:null;
+          const setSendMode=useCallback(mode=>act('setSendMode',{mode}),[act]);
+          const awaitingHumanIsolated=Boolean(live&&run?.isolated&&((run.status==='paused'&&run.awaitingHuman)||(run.persistentIsolation&&run.status==='waiting'))&&!(r.live?.length>0));
+          const isolatedRunning=Boolean(live&&run?.isolated&&!awaitingHumanIsolated);
+          const locked=Boolean(live&&!opinionOnly&&(!pub||run.legacyFiles||run.channel!=='public'||run.status==='stopping'||isolatedRunning));
+          const cannot=busy||r.archived||(!pub&&by(id)?.removed)||!members.length||locked;
+          const talk=useCallback((nextChannel,nextId)=>{
+            if(busy)return;
+            scope({channel:nextChannel,id:nextId});open('');quote(null);attach([]);show(75);bottom.current=true;more(false);
+          },[busy]);
+          const view=useCallback((t,m)=>{open(t);if(m)choose(m.id)},[]);
+          const find=useCallback(seq=>{
+            const i=list.findIndex(m=>m.seq===seq);if(i<0)return fail('当前会话中没有此消息');
+            bottom.current=false;show(n=>Math.max(n,list.length-i+8));locate({seq});open('');
+          },[list,fail]);
+          effect(()=>{
+            const anchor=r.anchorId;
+            const receive=a=>{
+              if(a.channel)talk(a.channel,a.id);
+              if(a.files||a.quote||a.seq){
+                if(!pub)talk('public');
+                if(a.files)attach(a.files);
+                if(a.quote)composerApi.current?.appendQuote(a.quote,false);
+                if(a.seq){bottom.current=false;show(r.messages.length);locate({seq:a.seq})}
+              }
+            };
+            events.set(anchor,receive);if(pendingActions.has(anchor)){receive(pendingActions.get(anchor));pendingActions.delete(anchor)}
+            return ()=>events.delete(anchor);
+          },[r.rev,key,talk,pub]);
+          effect(()=>{if(!jump)return;const node=scroll.current?.querySelector(`[data-seq="${jump.seq}"]`);node?.scrollIntoView({block:'center'});mark(jump.seq);const t=setTimeout(()=>{mark(null);locate(null)},2200);return ()=>clearTimeout(t)},[jump]);
+          React.useLayoutEffect(()=>{if(bottom.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight},[!!tab,limit]);
+          effect(()=>{if(!scroll.current)return;if(bottom.current){scroll.current.scrollTop=scroll.current.scrollHeight;more(false)}else more(true)},[list.length,previews,key]);
+          effect(()=>{if(pub)seen.set(r.id,list.at(-1)?.seq||0)},[r.id,pub,list.length]);
+          const ctl=useCallback((command,data)=>act('control',{command,runId:run?.id,...data}),[act,run?.id]);
+          const upload=useCallback(()=>open('files'),[]);
+          const onSent=useCallback((keepAttachments=false)=>{
+            bottom.current=true;
+            if(!keepAttachments){quote(null);attach([])}
+            if(limit>100)show(75);
+          },[limit]);
+          const onLoadMore=useCallback(()=>{
+            const n=scroll.current;if(!n)return;
+            const old=n.scrollHeight;
+            show(l=>l+100);
+            requestAnimationFrame(()=>{if(scroll.current)scroll.current.scrollTop+=scroll.current.scrollHeight-old});
+          },[]);
+          const actionsRef=ref(null);
+          actionsRef.current={
+            mention:who=>composerApi.current?.mention(who),
+            find,
+            quote:seq=>{quote(seq);composerApi.current?.focus()},
+            pin:seq=>act('pin',{seq}),
+            remember:seq=>{rememberFrom(seq);open('memory')},
+            delegate:seq=>{quote(seq);if(opinionOnly)setSendMode('');composerApi.current?.expand('members');composerApi.current?.focus()},
+            sharePublic:async m=>{if(await confirm('公开这条单聊消息？',m.text))act('share',{seq:m.seq},'已发布至群聊')},
+            shareImage:async(imgName,base64)=>{if(await confirm('公开保存这张图片？',imgName+' · 群成员可查询和对比该副本。'))await act('shareReference',{image:{name:imgName,base64}},'已保存至群文件')},
+            upload,view,
+          };
+          const actions=useMemo(()=>({
+            mention:who=>actionsRef.current.mention(who),
+            find:seq=>actionsRef.current.find(seq),
+            quote:seq=>actionsRef.current.quote(seq),
+            pin:seq=>actionsRef.current.pin(seq),
+            remember:seq=>actionsRef.current.remember(seq),
+            delegate:seq=>actionsRef.current.delegate(seq),
+            sharePublic:m=>actionsRef.current.sharePublic(m),
+            shareImage:(n,b)=>actionsRef.current.shareImage(n,b),
+            upload:()=>actionsRef.current.upload(),
+            view:(t,m)=>actionsRef.current.view(t,m),
+          }),[]);
+          const sideProps={...props,open,view,by,name,members,person:by(person),talk,list,find,files,attach,pub,live,pending,ctl,goalDraft,memorySource,clearGoalDraft:()=>setGoalSource(null)};
+          const pendingInboxIds=useMemo(()=>Object.entries(r.inboxes||{}).filter(([,v])=>v?.length>0).map(([k])=>k),[r.inboxes]);
+          const defaultEffective=useMemo(()=>{
+            const rank=k=>['chat','inspect','project'].indexOf(k);
+            const cap=r.settings.defaultPolicy??'project',ceil=r.toolCeiling??'project';
+            return Object.keys(levels).reverse().find(k=>rank(k)<=rank(cap)&&rank(k)<=rank(ceil))||'chat';
+          },[r.settings.defaultPolicy,r.toolCeiling]);
+          const emptyView=useMemo(()=>div('center',div('stack groupEmpty',h('h2',null,pub?r.name:`与 ${name(id)} 交流`),
+            sub(pub?'直接发消息即可由全体参与成员自主判断回应；消息中写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),
+            pub&&div('hint row',div('grow',defaultEffective==='project'?h(Fragment,null,'当前工具权限为「',h('strong',{className:'accent'},'允许执行'),'」（可读写工作区并调用成员原生工具）；若仅讨论或粘贴外部材料，可先切换为只读检查。'):`当前工具权限：${levels[defaultEffective]||'受限'}`),defaultEffective==='project'&&btn('切为只读检查',()=>composerApi.current?.setPolicy('inspect'),'bare accent',busy),btn('切换权限',()=>composerApi.current?.expand('policy'),'bare',busy)),
+            pub&&div('row emptyPeople',...members.map(m=>h('div',{className:'tile',key:m.id},face(roomMeta,m,fail,view),btn('@'+m.name,()=>composerApi.current?.pickHandle(m.handle),'caption',false,{title:'@ '+m.name}))),div('tile',btn('＋',()=>view('add'),'tileAdd',false,{'aria-label':'添加成员'}),sub('添加'))))),[pub,r.name,id,name,defaultEffective,busy,members,roomMeta,fail,view]);
+          const jumpToBottom=useCallback(()=>{
+            bottom.current=true;
+            more(false);
+            if(limit>100)show(75);
+            else if(scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;
+          },[limit]);
+          const handleScroll=useCallback(e=>{
+            const n=e.currentTarget;
+            const gap=n.scrollHeight-n.clientHeight-n.scrollTop;
+            bottom.current=gap<55;
+            if(bottom.current){
+              more(false);
+              if(gap<12&&limit>120&&!jump)show(75);
+            }
+          },[limit,jump]);
+          return h('div',{className:'rrSplit'+(tab?' hasPanel':''),onKeyDown:e=>{if(e.key==='Escape'&&!e.target.closest('dialog')){if(!composerApi.current?.closePicker())open('')}},
             onDragOver:e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault()},
-            onDrop:e=>{if(e.defaultPrevented||!e.dataTransfer.files.length)return;e.preventDefault();stage(e.dataTransfer.files,e.dataTransfer.items)}},
+            onDrop:e=>{if(e.defaultPrevented||!e.dataTransfer.files.length)return;e.preventDefault();composerApi.current?.stage(e.dataTransfer.files,e.dataTransfer.items)}},
             h(ChatColumn,null,div('bar',!pub&&ib('back','回到群聊',()=>talk('public')),
               div('grow',h('h3',{className:'cut'},pub?`${r.name} (${members.length})`:`${name(id)} · ${channels[channel]}`),h('div',{className:'sub cut',title:ws.path},ws.title+' / '+(r.archived?'已归档':pub?['群内公开',r.settings.subject].filter(Boolean).join(' · '):r.name))),
               pub&&(memberJobs.length>0||activeJobs.length>0)&&btn(h(Fragment,null,h('span',{className:'rrJobDot '+(runningMemberJobs.length||activeJobs.length?'running':'completed')}),h('span',null,(runningMemberJobs.length||activeJobs.length)?`后台任务 ${runningMemberJobs.length+activeJobs.length}`:`后台任务 ${memberJobs.length}`)),()=>open('run'),'bare'+(runningMemberJobs.length||activeJobs.length?' accent':''),false,{title:'查看成员后台任务与自动监听详情'}),
@@ -363,15 +501,12 @@
               pub&&r.migration?.needsReview&&div('note line accent',div('grow',`已自动升级至自主群聊（已备份原文件）：${r.migration.reason||'未完成状态已整理，请核对后继续。'}`),btn('知道了',()=>act('dismissMigration'),'bare accent',busy)),
               pub&&h(HistoryRail,{list,scroll,find,limit}),
               !pub&&div('hint',channel==='direct'?'沿用原会话，内容可能影响未来的公开回答。':'单独使用模型会话，不自动公开。临时会话不等于删除聊天记录。'),
-              pub&&source?.quote&&div('row hint','已选中原生会话文本',btn('插入公开草稿',()=>{change(text+'\n'+source.quote.split('\n').map(s=>'> '+s).join('\n')+'\n');clearSource()},'bare'),ib('close','放弃',clearSource)),
-              h('div',{className:'scroll','data-conversation-scroll':'',ref:scroll,onScroll:e=>{const n=e.currentTarget;bottom.current=n.scrollHeight-n.clientHeight-n.scrollTop<55;if(bottom.current)more(false)}},
-                div('flow',list.length>limit&&btn('加载更早记录',e=>{const n=scroll.current;const old=n.scrollHeight;show(limit+100);requestAnimationFrame(()=>{n.scrollTop+=n.scrollHeight-old})}),
-                  !list.length&&!streams.length&&div('center',div('stack groupEmpty',h('h2',null,pub?r.name:`与 ${name(id)} 交流`),
-                    sub(pub?'直接发消息即可由全体参与成员自主判断回应；消息中写 @ 则只发给指定成员；点头像私聊。':'仅在你选择分享时将这条消息发布到群聊。'),
-                    pub&&div('hint row',div('grow',effective==='project'?h(Fragment,null,'当前工具权限为「',h('strong',{className:'accent'},'允许执行'),'」（可读写工作区并调用成员原生工具）；若仅讨论或粘贴外部材料，可先切换为只读检查。'):`当前工具权限：${levels[effective]||'受限'}`),effective==='project'&&btn('切为只读检查',()=>setPolicy('inspect'),'bare accent',busy),btn('切换权限',()=>expand('policy'),'bare',busy)),
-                     pub&&div('row emptyPeople',...members.map(m=>h('div',{className:'tile',key:m.id},face(r,m,fail,view),btn('@'+m.name,()=>pickHandle(m.handle),'caption',false,{title:'@ '+m.name}))),div('tile',btn('＋',()=>view('add'),'tileAdd',false,{'aria-label':'添加成员'}),sub('添加'))))),
-                  ...list.slice(-limit).map(message),...streams.map(x=>h('article',{key:'live'+x.id,className:'msg'},by(x.id)&&face(r,by(x.id),fail,view),div('grow',row(title(name(x.id)),sub(x.activity?'正在调用 '+x.activity:'思考中…'),x.activity&&isDmId(by(x.id)?.sessionId)&&btn('查看原生工具',()=>openMemberTools(by(x.id).sessionId),'bare accent')),markdown(x.text,true)))))),
-              div('dock',div('flow',fresh&&btn('↓ 最新消息',()=>{bottom.current=true;scroll.current.scrollTop=scroll.current.scrollHeight;more(false)},'bare accent'),
+              pub&&source?.quote&&div('row hint','已选中原生会话文本',btn('插入公开草稿',()=>{composerApi.current?.appendQuote(source.quote,true);clearSource()},'bare'),ib('close','放弃',clearSource)),
+              h('div',{className:'scroll','data-conversation-scroll':'',ref:scroll,onScroll:handleScroll},
+                div('flow',
+                  h(MessageList,{list,limit,hasStreams:streams.length>0,onLoadMore,pub,roomMeta,fullRoom:r,workspaceId:ws.id,memberById,fileById,pinSet,flash,locked,busy,models:props.models,run,act,confirm,fail,actions,emptyView}),
+                  h(LiveStreams,{streams,roomMeta,memberById,fail,onView:view}))),
+              div('dock',div('flow',fresh&&btn('↓ 最新消息',jumpToBottom,'bare accent'),
                 pub&&props.seat?.useSessionStatus&&h(MemberInteractions,{room:r,seat:props.seat}),
                 pub&&pending.length>0&&btn(`有 ${pending.length} 项邀请等待确认`,()=>open('run'),'bare accent'),
                 completed&&div('row rrRecap',
@@ -384,28 +519,7 @@
                   live&&run.status==='paused'&&run.limitPaused&&btn('提高上限 +20',()=>ctl('adjustAutoLimit',{autoLimit:Math.min(1000,(run.autoLimit||50)+20)}),'bare accent',busy),
                   live&&['running','paused'].includes(run.status)&&btn(run.status==='paused'?(run.failures?.length?'重试继续':run.limitPaused?'继续交流':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新唤醒，之后可继续'}),
                   live&&btn('停止',()=>ctl('stop'),'bare danger',busy||run.status==='stopping',{title:'结束本次讨论并中断当前回答'})),
-                pub&&r.collecting&&div('row rrRecap',
-                  h('span',{className:'grow'},`已暂存 ${r.collecting.seqs?.length||0} 段资料（未召集成员）`),
-                  btn('开始讨论',startCollected,'solid',busy||live),
-                  btn('取消暂存',()=>act('cancelCollect'),'bare danger',busy)),
-                r.archived?btn('解除归档',()=>act('settings',{patch:{archived:false}}),'',busy):div('compose',
-                  reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null))),
-                  pub&&div('chips',...files.map(k=>btn((r.files.find(f=>f.id===k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
-                  !picking&&showSuggestions&&div('row suggest',...['all',...members.map(m=>m.handle)].filter(s=>s.toLowerCase().includes(query)).map(s=>btn('@'+s,()=>{change(text.slice(0,-suggestions[1].length-1)+'@'+s+' ');box.current.focus()},'bare accent',false,{key:s})),
-                    ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
-                  queued.length>0&&div('staged',...queued.map((f,i)=>h(Attachment,{key:i+f.name,file:f,remove:()=>{if(!sending.current){setSendError('');queue(queued.filter((_,j)=>i!==j))}}})),queued.some(f=>!f.hostPath&&isImageFile(f))&&sub('图片随群聊加密保存'+(r.imageLimits?.maxImagesPerMessage!=null?` · DSH 每条最多 ${r.imageLimits.maxImagesPerMessage} 张`:''))),
-                  area(text,change,collecting?'输入要暂存的资料段…':live?'随时补充消息，或 @ 指定成员…':pub?'输入消息（不写 @ 由全员接收并自主判断）…':'输入单聊消息…',{ref:box,rows:2,className:'draft',disabled:!pub&&cannot,onKeyDown:dropdown,maxLength:64000,'aria-label':'消息',onPaste:e=>{if(pub&&!cannot&&!opinionOnly&&e.clipboardData.files.length){e.preventDefault();stage(e.clipboardData.files,e.clipboardData.items)}}}),
-                  pub&&picking==='members'&&div('sendOptions',btn('全体参与成员',()=>pickHandle(''),!handles.length?'sel':'',cannot),btn('@all',()=>pickHandle('all'),handles.includes('all')?'sel':'',cannot),
-                    ...members.map(m=>{const on=handles.includes(m.handle.toLowerCase())||handles.includes('all')&&inAll(m);return btn('@'+m.name+(m.muted?' · 静音':m.participate===false?' · 仅@':''),()=>pickHandle(m.handle),on?'sel':'',cannot||(!on&&m.muted),{key:m.id,'aria-pressed':on})}),
-                    reply&&btn('请复查',()=>{const body=text.trimStart().slice(parsed?.length||0);change((parsed?.trim()||'')+(parsed?' ':'')+'请对照原始要求复查引用的内容，列出问题、依据和未验证项。'+(body?'\n'+body:''));setPolicy(policy==='chat'?'chat':'inspect');expand(false);box.current?.focus()},'bare accent',cannot||!handles.length,{title:'选择成员后生成复查草稿，不自动发送'}),grow(),btn('完成',()=>expand(false),'accent')),
-                  staging&&sub(staging),!staging&&sendError&&sub(sendError),
-                  policyPanel,
-                  pub&&hasInput&&!staging&&!sendError&&!policyPanel&&h('div',{className:'routeHint',role:'status'},routeHint),
-                  sendChoices,
-                  div('toolbar',pub&&!opinionOnly&&h(Fragment,null,h('input',{ref:picker,type:'file',multiple:true,hidden:true,style:{display:'none'},onChange:e=>{stage(e.target.files);e.target.value=''}}),ib('plus','添加附件',()=>picker.current?.click(),'bare',cannot)),
-                    pub&&!locked&&!opinionOnly&&btn('@',()=>expand(picking==='members'?false:'members'),'bare',cannot,{'aria-label':'指定成员','aria-expanded':picking==='members'}),
-                    pub&&!locked&&!opinionOnly&&btn((levels[effective]||'受限')+(textDowngraded?' · 已收紧':'')+' ▾',()=>expand(picking==='policy'?false:'policy'),'bare modeChip'+(effective==='project'&&!textDowngraded?' sel':''),busy||!!staging,{title:effective==='project'&&!textDowngraded?'当前为「允许执行」（可读写工作区与调用原生工具），点击可切为只读检查或仅聊天':undefined,'aria-expanded':picking==='policy','aria-label':'工具权限：'+(levels[effective]||'受限')+(textDowngraded?'（已因消息内容收紧）':effective==='project'?'（可随时切为只读检查或仅聊天）':'')}),
-                    !pub&&btn('返回群聊',()=>talk('public'),'bare',busy),grow(),ib('send',opinionOnly?'仅记录':collecting?'保存资料':live?'发送补充':'发送',send,'solid',cannot||!hasInput)))))),
+                h(ChatComposer,{ws,room:r,channel,id,pub,keyId:key,members,memberById,fileById,live,run,busy,locked,cannot,isolated,opinionOnly,collecting,collectChecked,awaitingHumanIsolated,isolatedRunning,reply,quote,files,attach,act,confirm,fail,setSendMode,talk,onSent,composerApi})))),
             tab&&h('aside',{className:'side stack','aria-label':tabs[tab]},div('row rrPanelTitle',tab!=='members'&&ib('back','群聊信息',()=>open('members')),title(tabs[tab]),grow(),ib('close','关闭侧栏',()=>open(''))),h(Side,{key:tab+person,...sideProps,tab})));
         }
         function Attachment({file,remove}){

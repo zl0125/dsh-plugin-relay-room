@@ -2418,3 +2418,97 @@ test('native delivery accepts DSH V4 plugin:* pre-step context messages (e.g. wi
 
   await api.dispose()
 })
+
+test('get RPC supports live-only and incremental message patch deltas and falls back to full view when historyEpoch bumps', async t => {
+  let saved = null
+  let resolveRun = null
+  let failOnce = false
+  let jobs = []
+  const store = {
+    load: () => saved,
+    save(_, r) { r.rev = (r.rev || 0) + 1; saved = r },
+    cwd: () => 'workspace',
+    dispose() {},
+  }
+  const native = {
+    memberJobs: () => jobs,
+    async run(opts) {
+      if (failOnce) {
+        failOnce = false
+        const err = new Error('transient boom')
+        err.detail = { kind: 'other', title: '成员发言异常', summary: 'boom', raw: 'transient boom' }
+        throw err
+      }
+      opts.onDelta?.('思考中片段…')
+      await new Promise(ok => { resolveRun = ok })
+      return { text: '最终回复内容', turn: 1 }
+    },
+    dispose() {},
+  }
+  const api = createEngine(store, native, async r => 'relay-room-nav-' + r.id)
+  t.after(() => api.dispose())
+  const created = await api.rpc({ action: 'create', workspaceId: 'ws', opId: 'c-delta', name: '增量同步测试', members: [{ name: 'A', provider: 'p', model: 'm' }] })
+  assert.equal(created.historyEpoch, 0)
+
+  // Unchanged etag returns null
+  const noop = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id, since: created.etag, knownRev: created.rev, historyEpoch: created.historyEpoch, afterSeq: created.messages.length })
+  assert.equal(noop, null)
+
+  // Start a turn so streaming live delta is active while rev stays equal
+  const sent = await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: created.rev, opId: 's-1', text: '@A 第一问' })
+  const sentLen = sent.messages.length
+  // Wait for onDelta to fire inside run()
+  for (let i = 0; i < 30 && !resolveRun; i++) await new Promise(r => setTimeout(r, 10))
+  assert.ok(resolveRun)
+
+  // Simulate background job output change without changing rev -> delta: 'live' without messages
+  jobs = [{ id: 'j1', status: 'running', outputBytes: 128, progress: '50%' }]
+  const liveDelta = await api.rpc({
+    action: 'get', workspaceId: 'ws', roomId: created.id,
+    since: sent.etag, knownRev: sent.rev, historyEpoch: sent.historyEpoch, afterSeq: sentLen,
+  })
+  assert.equal(liveDelta.delta, 'live')
+  assert.equal(liveDelta.messages, undefined)
+  assert.equal(liveDelta.live.length, 1)
+  assert.equal(liveDelta.live[0].text, '思考中片段…')
+  assert.equal(liveDelta.memberJobs[0].outputBytes, 128)
+
+  // Finish the turn -> rev advances, message appended -> delta: 'patch' returns ONLY the newly appended message
+  resolveRun()
+  for (let i = 0; i < 40; i++) {
+    const cur = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
+    if (cur.run?.status === 'done') break
+    await new Promise(r => setTimeout(r, 10))
+  }
+  const patchDelta = await api.rpc({
+    action: 'get', workspaceId: 'ws', roomId: created.id,
+    since: liveDelta.etag, knownRev: sent.rev, historyEpoch: sent.historyEpoch, afterSeq: sentLen,
+  })
+  assert.equal(patchDelta.delta, 'patch')
+  assert.equal(patchDelta.messages, undefined)
+  assert.equal(patchDelta.afterSeq, sentLen)
+  assert.equal(patchDelta.messagesAppend.length, 1)
+  assert.equal(patchDelta.messagesAppend[0].text, '最终回复内容')
+
+  // Trigger a failure + recovery (in-place mutation of failure.resolved) -> historyEpoch bumps -> full snapshot returned
+  failOnce = true
+  const beforeFail = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
+  await api.rpc({ action: 'send', workspaceId: 'ws', roomId: created.id, rev: beforeFail.rev, opId: 's-2', text: '@A 第二问' })
+  for (let i = 0; i < 40; i++) {
+    const cur = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
+    if (cur.run?.status === 'paused') break
+    await new Promise(r => setTimeout(r, 10))
+  }
+  const paused = await api.rpc({ action: 'get', workspaceId: 'ws', roomId: created.id })
+  const pausedLen = paused.messages.length
+  assert.equal(paused.run.status, 'paused')
+  const memberId = paused.members[0].id
+  await api.rpc({ action: 'recoverMember', workspaceId: 'ws', roomId: created.id, rev: paused.rev, opId: 'rec-1', runId: paused.run.id, memberId, mode: 'skip' })
+  const afterRecover = await api.rpc({
+    action: 'get', workspaceId: 'ws', roomId: created.id,
+    since: paused.etag, knownRev: paused.rev, historyEpoch: paused.historyEpoch, afterSeq: pausedLen,
+  })
+  assert.equal(afterRecover.delta, undefined)
+  assert.ok(afterRecover.historyEpoch > paused.historyEpoch)
+  assert.ok(Array.isArray(afterRecover.messages))
+})

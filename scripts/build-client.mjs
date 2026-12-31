@@ -23,6 +23,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const { MarkdownText,FileTypeIcon,StateDot,Menu,IconAgentPresetOutlineRegular,IconChevronDownOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const { createElement: h, useState: state, useRef: ref, useEffect: effect, Fragment } = React;
+    const memo = React.memo || (fn => fn), useMemo = React.useMemo || (fn => fn()), useCallback = React.useCallback || (fn => fn);
     const panel = 'dsh-plugin-relay-room';
     const css = \`
 ${escapedCss}

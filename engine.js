@@ -160,9 +160,14 @@ function finish(q, status, reason) {
   q.reason = reason
   q.status = status
 }
+const msgEditVer = new WeakMap()
+const bumpMsgEdit = r => { if (r && typeof r === 'object') msgEditVer.set(r, (msgEditVer.get(r) || 0) + 1) }
 function resolveFailureRow(r, entry, status, label) {
   const row = entry?.seq ? r.messages[entry.seq - 1] : null
-  if (row?.failure) row.failure.resolved = { status, label, at: Date.now() }
+  if (row?.failure) {
+    row.failure.resolved = { status, label, at: Date.now() }
+    bumpMsgEdit(r)
+  }
 }
 function pauseReasonForFailures(r, q) {
   const names = (q.failures || []).map(f => {
@@ -756,21 +761,33 @@ export function createEngine(store, native, ensure, options = {}) {
     if (interrupted) save(s)
     return s
   }
-  function view(s, since) {
+  function view(s, since, opts = null) {
     const r = s.r
     const memberJobs = native.memberJobs?.(r) || []
     const jobsSig = memberJobs.length
       ? memberJobs.map(j => `${j.id}:${j.status}:${j.outputBytes}:${j.progress || ''}`).join('|')
       : ''
-    const etag = jobsSig ? `${r.rev}:${s.version}:${jobsSig}` : `${r.rev}:${s.version}`
+    const historyEpoch = msgEditVer.get(r) || 0
+    const etag = jobsSig ? `${r.rev}:${s.version}:${historyEpoch}:${jobsSig}` : `${r.rev}:${s.version}:${historyEpoch}`
     if (etag === since) return null
+    const live = [...s.live.values()].map(({ id, text, channel, activity }) => ({ id, text, channel, activity }))
+    if (opts && opts.knownRev === r.rev && opts.historyEpoch === historyEpoch) {
+      return { delta: 'live', rev: r.rev, etag, historyEpoch, live, memberJobs }
+    }
     const { ops, outcomes, jobWatches: rawJobWatches, ...rest } = r
-    return {
-      ...rest, etag, syncLimits, imageLimits: store.imageLimits, toolCeiling: roomLimit(r), lookupEnabled: true,
+    const full = {
+      ...rest, etag, historyEpoch, syncLimits, imageLimits: store.imageLimits, toolCeiling: roomLimit(r), lookupEnabled: true,
       jobWatches: (rawJobWatches || []).map(w => summarizeJobWatch(w, r)),
       memberJobs,
-      live: [...s.live.values()].map(({ id, text, channel, activity }) => ({ id, text, channel, activity })),
+      live,
     }
+    if (opts && Number.isSafeInteger(opts.afterSeq) && opts.afterSeq >= 0 && opts.afterSeq <= r.messages.length &&
+        opts.historyEpoch === historyEpoch &&
+        (opts.afterSeq === 0 || r.messages[opts.afterSeq - 1]?.seq === opts.afterSeq)) {
+      const { messages, ...meta } = full
+      return { delta: 'patch', ...meta, afterSeq: opts.afterSeq, messagesAppend: messages.slice(opts.afterSeq) }
+    }
+    return full
   }
 
   function deliverResultNotification(r, q) {
@@ -2167,7 +2184,7 @@ export function createEngine(store, native, ensure, options = {}) {
       return { ids, rev: r.rev, busy: ids.some(id => native.busy?.(id)) }
     }
     if (b.action === 'dissolvePreview' || b.action === 'dissolveStart' || b.action === 'dissolveFinish') return handleDissolve(s, r, ws, b)
-    if (b.action === 'get') return view(s, b.since)
+    if (b.action === 'get') return view(s, b.since, b)
     check(!s.cleaning && !r.dissolving, '正在解散，请从群管理继续完成清理')
     if (Object.hasOwn(roomReadActions, b.action)) return roomReadActions[b.action](s, r, ws, b)
     check(b.action === 'quickImport' || b.action === 'recoverMember' || Object.hasOwn(mutateHandlers, b.action), '未知操作，请重载插件或刷新页面后重试')

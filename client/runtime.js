@@ -17,27 +17,52 @@
           }
           return out.value;
         }
-        function ChatImage({workspaceId,roomId,sessionId,seq,offset,id,alt,share}){
-          const [image,set]=state(null),[error,fail]=state(false),[attempt,retry]=state(0),dialog=ref(null);
+        function base64ToBlob(base64,type){
+          const bin=atob(base64),len=bin.length,bytes=new Uint8Array(len);
+          for(let i=0;i<len;i++)bytes[i]=bin.charCodeAt(i);
+          return new Blob([bytes],{type});
+        }
+        function blobToBase64(blob){
+          return new Promise((resolve,reject)=>{
+            const reader=new FileReader();
+            reader.onerror=reader.onabort=()=>reject(Error('图片编码失败'));
+            reader.onload=()=>resolve(String(reader.result||'').split(',')[1]||'');
+            reader.readAsDataURL(blob);
+          });
+        }
+        const ChatImage=memo(function ChatImage({workspaceId,roomId,sessionId,seq,offset,id,alt,share}){
+          const [image,set]=state(null),[error,fail]=state(false),[attempt,retry]=state(0),dialog=ref(null),holder=ref(null);
+          const [visible,setVisible]=state(()=>typeof IntersectionObserver==='undefined');
           effect(()=>{
-            let active=true;
+            if(visible||!holder.current||typeof IntersectionObserver==='undefined')return;
+            const obs=new IntersectionObserver(entries=>{
+              if(entries.some(e=>e.isIntersecting)){setVisible(true);obs.disconnect()}
+            },{rootMargin:'600px 0px'});
+            obs.observe(holder.current);
+            return ()=>obs.disconnect();
+          },[visible]);
+          effect(()=>{
+            if(!visible)return;
+            let active=true,blobUrl='';
             rpc({workspaceId,roomId,sessionId,action:sessionId?'memberImage':id?'download':'generatedImage',seq,offset,id}).then(item=>{
               if(!active)return;
               const type=item.mediaType||'image/'+item.name.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg');
               if(!/^image\/(png|jpeg|webp|gif)$/.test(type))throw Error('图片类型不可用');
-              set({src:`data:${type};base64,${item.base64}`,name:item.name});
+              const blob=base64ToBlob(item.base64,type);
+              blobUrl=URL.createObjectURL(blob);
+              set({src:blobUrl,blob,name:item.name});
             }).catch(()=>{if(active)fail(true)});
-            return ()=>{active=false};
-          },[workspaceId,roomId,sessionId,seq,offset,id,attempt]);
+            return ()=>{active=false;if(blobUrl)URL.revokeObjectURL(blobUrl)};
+          },[workspaceId,roomId,sessionId,seq,offset,id,attempt,visible]);
           if(error)return row(sub(alt+' · 图片不可用或已移动'),btn('重试',()=>{set(null);fail(false);retry(n=>n+1)},'bare'));
-          if(!image)return sub(alt+' · 加载图片…');
-          return h('div',{style:{marginBlock:8}},
+          if(!image)return h('div',{ref:holder,style:{marginBlock:8}},sub(alt+(visible?' · 加载图片…':' · 滚动到附近时加载图片')));
+          return h('div',{ref:holder,style:{marginBlock:8}},
             h('button',{type:'button',className:'bare',style:{display:'block',maxWidth:'100%',border:0,background:'transparent',padding:0,cursor:'zoom-in'},title:'查看原图',onClick:()=>dialog.current.showModal()},
-              h('img',{src:image.src,alt,onError:()=>fail(true),style:{display:'block',maxWidth:'100%',maxHeight:'min(55vh,440px)',borderRadius:10}})),
+              h('img',{src:image.src,alt,loading:'lazy',decoding:'async',onError:()=>fail(true),style:{display:'block',maxWidth:'100%',maxHeight:'min(55vh,440px)',borderRadius:10}})),
             h('dialog',{ref:dialog,'aria-label':alt,style:{width:'fit-content',maxWidth:'94vw',maxHeight:'94vh',padding:12},onClick:e=>{if(e.target===dialog.current)dialog.current.close()}},
               h('img',{src:image.src,alt,style:{display:'block',maxWidth:'88vw',maxHeight:'78vh',objectFit:'contain'}}),
-              row(sub(alt),grow(),share&&!id&&btn('分享至群文件',()=>{dialog.current.close();share(image.name,image.src.split(',')[1])},'bare accent'),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
-        }
+              row(sub(alt),grow(),share&&!id&&btn('分享至群文件',async()=>{dialog.current.close();try{share(image.name,await blobToBase64(image.blob))}catch{}},'bare accent'),h('a',{href:image.src,download:image.name},'保存原图'),btn('关闭',()=>dialog.current.close(),'bare'))));
+        });
         function* localImages(text){
           for(const match of text.matchAll(/```[\s\S]*?(?:```|$)|`[^`\n]*`|!\[([^\]\n]*)\]\((?:<([^<>\r\n]+?\.(?:png|jpe?g|webp|gif))>|((?!https?:|data:|blob:)[^\s()\r\n]+?\.(?:png|jpe?g|webp|gif)))\)/gi)){
             if(match[1]!==undefined)yield match;
@@ -160,30 +185,45 @@
             files.length>4&&btn(expanded?lang('收起','Collapse'):lang(`全部 ${files.length} 个文件`,`All ${files.length} files`),()=>expand(!expanded),'bare'),
             error&&h('small',{role:'status',className:'danger'},error));
         }
-        function ReplyMarkdown({text,workspaceId,roomId,seq,share}){
-          const found=[...localImages(String(text??''))].map(m=>({offset:m.index,alt:m[1]||'图片',url:(m[2]??m[3]??'').trim()}));
-          const sig=found.map(x=>`${x.offset}:${x.url}`).join('|');
-          const [loaded,setLoaded]=state(() => ({byUrl:new Map(),bySrc:new Map(),failed:[],pending:found.length>0}));
-          const [attempt,retry]=state(0),[zoom,setZoom]=state(null),dialog=ref(null);
+        const ReplyMarkdown=memo(function ReplyMarkdown({text,workspaceId,roomId,seq,share}){
+          const rawText=String(text??'');
+          const found=useMemo(()=>[...localImages(rawText)].map(m=>({offset:m.index,alt:m[1]||'图片',url:(m[2]??m[3]??'').trim()})),[rawText]);
+          const sig=useMemo(()=>found.map(x=>`${x.offset}:${x.url}`).join('|'),[found]);
+          const [visible,setVisible]=state(()=>!found.length||typeof IntersectionObserver==='undefined');
+          const [loaded,setLoaded]=state(()=>({byUrl:new Map(),bySrc:new Map(),failed:[],pending:found.length>0}));
+          const [attempt,retry]=state(0),[zoom,setZoom]=state(null),dialog=ref(null),holder=ref(null);
+          effect(()=>{
+            if(!found.length||visible||!holder.current||typeof IntersectionObserver==='undefined')return;
+            const obs=new IntersectionObserver(entries=>{
+              if(entries.some(e=>e.isIntersecting)){setVisible(true);obs.disconnect()}
+            },{rootMargin:'600px 0px'});
+            obs.observe(holder.current);
+            return ()=>obs.disconnect();
+          },[found.length,visible]);
           effect(()=>{
             if(!found.length){setLoaded({byUrl:new Map(),bySrc:new Map(),failed:[],pending:false});return}
+            if(!visible)return;
             let active=true;
-            setLoaded(old=>({...old,pending:true,failed:[]}));
+            const createdUrls=[];
+            setLoaded(old=>old.pending&&!old.failed.length?old:{...old,pending:true,failed:[]});
             Promise.all(found.map(async item=>{
               try{
                 const res=await rpc({workspaceId,roomId,seq,offset:item.offset,action:'generatedImage'});
                 const type=res.mediaType||'image/'+res.name.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg');
                 if(!/^image\/(png|jpeg|webp|gif)$/.test(type))throw Error('图片类型不可用');
-                return {ok:true,item,src:`data:${type};base64,${res.base64}`,name:res.name};
+                const blob=base64ToBlob(res.base64,type);
+                const blobUrl=URL.createObjectURL(blob);
+                createdUrls.push(blobUrl);
+                return {ok:true,item,src:blobUrl,blob,name:res.name};
               }catch{
                 return {ok:false,item};
               }
             })).then(results=>{
-              if(!active)return;
+              if(!active){for(const u of createdUrls)URL.revokeObjectURL(u);return}
               const byUrl=new Map(),bySrc=new Map(),failed=[];
               for(const r of results){
                 if(r.ok){
-                  const entry={src:r.src,name:r.name,alt:r.item.alt};
+                  const entry={src:r.src,blob:r.blob,name:r.name,alt:r.item.alt};
                   const unescaped=r.item.url.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g,'$1');
                   byUrl.set(r.item.url,entry);
                   byUrl.set(normImageUrl(r.item.url),entry);
@@ -194,32 +234,33 @@
               }
               setLoaded({byUrl,bySrc,failed,pending:false});
             });
-            return ()=>{active=false};
-          },[workspaceId,roomId,seq,sig,attempt]);
+            return ()=>{active=false;for(const u of createdUrls)URL.revokeObjectURL(u)};
+          },[workspaceId,roomId,seq,sig,attempt,visible]);
           effect(()=>{
             if(zoom&&dialog.current&&!dialog.current.open)dialog.current.showModal();
           },[zoom]);
-          const pathImages=found.length?{resolve:url=>(loaded.byUrl.get(url)||loaded.byUrl.get(normImageUrl(url)))?.src}:undefined;
+          const pathImages=useMemo(()=>found.length?{resolve:url=>(loaded.byUrl.get(url)||loaded.byUrl.get(normImageUrl(url)))?.src}:undefined,[found.length,loaded.byUrl]);
           const labels=labelsByLanguage[ctx.locale.resolveText({zh:'zh',en:'en'})]||labelsByLanguage.en;
           return h(Fragment,null,
-            h('div',{className:'rrMarkdown',onClick:e=>{
+            h('div',{ref:holder,className:'rrMarkdown',onClick:e=>{
               const img=e.target?.closest?.('img');
               if(!img||img.closest('button'))return;
               const src=img.getAttribute('src');
               const entry=src&&loaded.bySrc.get(src);
               if(entry){e.preventDefault();setZoom(entry)}
-            }},h(MarkdownText,{text:String(text??''),streaming:false,labels,...(pathImages?{pathImages}:{})})),
-            loaded.pending&&found.length>0&&sub('加载图片中…'),
-            !loaded.pending&&loaded.failed.length>0&&row(sub(`${loaded.failed.join('、')} · 图片不可用或已移动`),btn('重试',()=>retry(n=>n+1),'bare')),
+            }},h(MarkdownText,{text:rawText,streaming:false,labels,...(pathImages?{pathImages}:{})})),
+            visible&&loaded.pending&&found.length>0&&sub('加载图片中…'),
+            visible&&!loaded.pending&&loaded.failed.length>0&&row(sub(`${loaded.failed.join('、')} · 图片不可用或已移动`),btn('重试',()=>retry(n=>n+1),'bare')),
             zoom&&h('dialog',{ref:dialog,'aria-label':zoom.alt,style:{width:'fit-content',maxWidth:'94vw',maxHeight:'94vh',padding:12},onClose:()=>setZoom(null),onClick:e=>{if(e.target===dialog.current)dialog.current.close()}},
               h('img',{src:zoom.src,alt:zoom.alt,style:{display:'block',maxWidth:'88vw',maxHeight:'78vh',objectFit:'contain'}}),
-              row(sub(zoom.alt),grow(),share&&btn('分享至群文件',()=>{dialog.current?.close();share(zoom.name,zoom.src.split(',')[1])},'bare accent'),h('a',{href:zoom.src,download:zoom.name},'保存原图'),btn('关闭',()=>dialog.current?.close(),'bare'))));
-        }
+              row(sub(zoom.alt),grow(),share&&btn('分享至群文件',async()=>{dialog.current?.close();try{share(zoom.name,await blobToBase64(zoom.blob))}catch{}},'bare accent'),h('a',{href:zoom.src,download:zoom.name},'保存原图'),btn('关闭',()=>dialog.current?.close(),'bare'))));
+        });
         function replyBody(text,props){
           return h(ReplyMarkdown,{text,...props});
         }
-        function HistoryRail({list,scroll,find,limit}){
-          const turns=list.filter(m=>m.author==='user');
+        const HistoryRail=memo(function HistoryRail({list,scroll,find,limit}){
+          const turns=useMemo(()=>list.filter(m=>m.author==='user'),[list]);
+          const turnsRef=ref(turns);turnsRef.current=turns;
           const [current,setCurrent]=state(0),[expanded,expand]=state(false),menu=ref(null);
           const count=turns.length,last=list.at(-1)?.seq;
           effect(()=>{
@@ -235,7 +276,7 @@
                 while(a<b){const i=(a+b)>>1;if(rows[i].getBoundingClientRect().top<=top)a=i+1;else b=i}
                 seq=Number(rows[Math.max(0,a-1)]?.dataset.seq)||last;
               }
-              setCurrent(Math.max(0,turns.findLastIndex(x=>x.seq<=seq)));
+              setCurrent(Math.max(0,turnsRef.current.findLastIndex(x=>x.seq<=seq)));
             };
             const update=()=>{if(!frame)frame=requestAnimationFrame(measure)};
             update();node.addEventListener('scroll',update);window.addEventListener('resize',update);
@@ -247,7 +288,7 @@
           return h('nav',{className:'rrHistory','aria-label':'对话历史',onMouseEnter:()=>expand(true),onMouseLeave:()=>expand(false),onBlur:e=>{if(!e.currentTarget.contains(e.relatedTarget))expand(false)},onKeyDown:e=>{if(e.key==='Escape'){e.stopPropagation();expand(false)}}},
             btn(Array.from({length:size},(_,i)=>h('i',{key:i,className:i===index?'current':''})),()=>expand(true),'ticks',false,{'aria-label':`对话历史，第 ${selected+1} / ${count} 条`,'aria-expanded':expanded}),
             expanded&&h('div',{className:'historyList',ref:menu},sub(`对话历史 · ${count} 条提问与补充`),...turns.map((x,i)=>btn(h(Fragment,null,h('small',null,`#${x.seq} · ${time(x.at)}`),h('span',null,x.text||'附件')),()=>{expand(false);find(x.seq)},'bare',false,{key:x.seq,'aria-current':i===selected,title:x.text.slice(0,300)}))));
-        }
+        });
         function ChatColumn({children}){
           return h('div',{className:'column rrSized'},children);
         }
@@ -708,15 +749,41 @@
         const active=r=>['running','waiting','paused','stopping'].includes(r?.run?.status);
         const newKey=()=>crypto.randomUUID();
         const roomStreams=new Map();
+        function reuseMessages(prev,next){
+          if(!prev||!next?.messages||!prev.messages?.length)return next;
+          if(prev.historyEpoch==null||prev.historyEpoch!==next.historyEpoch)return next;
+          if(next.messages.length<prev.messages.length)return next;
+          for(let i=0;i<prev.messages.length;i++)if(prev.messages[i]?.seq!==next.messages[i]?.seq)return next;
+          if(next.messages.length===prev.messages.length)return {...next,messages:prev.messages};
+          const merged=prev.messages.slice();
+          for(let i=prev.messages.length;i<next.messages.length;i++)merged.push(next.messages[i]);
+          return {...next,messages:merged};
+        }
+        function mergeRoom(prev,next){
+          if(!next)return null;
+          if(next.delta==='live'){
+            if(!prev||prev.rev!==next.rev||prev.historyEpoch!==next.historyEpoch)return null;
+            return {...prev,etag:next.etag,historyEpoch:next.historyEpoch,live:next.live,memberJobs:next.memberJobs};
+          }
+          if(next.delta==='patch'){
+            if(!prev||(prev.messages?.length||0)!==next.afterSeq||prev.historyEpoch!==next.historyEpoch)return null;
+            const messages=next.messagesAppend.length?[...prev.messages,...next.messagesAppend]:prev.messages;
+            const {delta,afterSeq,messagesAppend,...rest}=next;
+            return {...rest,messages};
+          }
+          return reuseMessages(prev,next);
+        }
         function publishRoom(workspaceId,roomId,r){
           if(!r||!workspaceId||!roomId)return;
-          syncVisibility([r]);
-          if(r.anchorId&&r.live)for(const [notify,id] of watchers)if(id===r.anchorId)notify(r.live.length>0);
           const entry=roomStreams.get(`${workspaceId}:${roomId}`);
-          if(!entry||(entry.room&&r.rev<entry.room.rev))return;
-          entry.room=r;
-          for(const sub of entry.subs)sub.onRoom(r);
-          if(entry.timer&&r.run?.status==='running')entry.visible();
+          const resolved=mergeRoom(entry?.room,r);
+          if(!resolved)return;
+          syncVisibility([resolved]);
+          if(resolved.anchorId&&resolved.live)for(const [notify,id] of watchers)if(id===resolved.anchorId)notify(resolved.live.length>0);
+          if(!entry||(entry.room&&resolved.rev<entry.room.rev))return;
+          entry.room=resolved;
+          for(const sub of entry.subs)sub.onRoom(resolved);
+          if(entry.timer&&resolved.run?.status==='running')entry.visible();
         }
         function subscribeRoom(workspaceId,roomId,subscriber){
           const key=`${workspaceId}:${roomId}`;
@@ -731,7 +798,16 @@
                 entry.fetching=true;
                 const prev=entry.room;
                 try{
-                  const next=await rpc({workspaceId,roomId,action:'get',since:prev?.etag});
+                  const query={workspaceId,roomId,action:'get',since:prev?.etag};
+                  if(prev&&prev.rev!=null&&prev.historyEpoch!=null){
+                    query.knownRev=prev.rev;
+                    query.historyEpoch=prev.historyEpoch;
+                    query.afterSeq=prev.messages?.length||0;
+                  }
+                  let next=await rpc(query);
+                  if(next&&next.delta&&!mergeRoom(prev,next)){
+                    next=await rpc({workspaceId,roomId,action:'get'});
+                  }
                   if(!entry.ended&&entry.room===prev&&next)publishRoom(workspaceId,roomId,next);
                 }catch(e){
                   if(!entry.ended)for(const s of entry.subs)s.onError?.(e);
