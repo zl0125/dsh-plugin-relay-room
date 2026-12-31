@@ -68,6 +68,12 @@ const contextForms=new Map([
 ])
 const contextOnly=({source})=>contextKinds.has(source?.kind)||
   (contextForms.has(source?.kind)&&contextForms.get(source.kind)===source.form)
+// DSH Session V4 host plugins (e.g. windows-computer-use working-anchor/recall, dsh-pua)
+// append step-level context messages via agent/pre-step under `plugin:<name>`.
+// They can never commit a delivery, start/jump a turn, or authorize room tools by themselves.
+const isPluginContext=({source})=>
+  (typeof source?.kind==='string'&&/^plugin:\S+$/.test(source.kind)&&!/^plugin:relay-room(?:$|[/:])/.test(source.kind))||
+  (source?.kind==='plugin'&&typeof source?.plugin==='string'&&Boolean(source.plugin.trim())&&!/^relay-room(?:$|[/:])/.test(source.plugin.trim()))
 const textOf = message => message.content.filter(b => b.type === 'text').map(b => b.text).join('')
 const resultSource='relay-room-result'
 // Hold an unfinished control token across chunks. Only an entire standalone
@@ -606,7 +612,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     msg.source.requestId === options.requestId && state.sent.has(msg.id)
   const isRoster = msg => msg.source?.kind === 'relay-room-roster' && state.rosterIds.has(msg.id)
   const isHumanInput = msg => msg?.source?.kind === 'user'
-  const allowedMessage = msg => ours(msg) || contextOnly(msg) || isRoster(msg) || isHumanInput(msg)
+  const allowedMessage = msg => ours(msg) || contextOnly(msg) || isPluginContext(msg) || isRoster(msg) || isHumanInput(msg)
   on('agent/inbox/inserted', ({ message }) => {
     if (isHumanInput(message)) { state.humanInterjected = true; return }
     if (!ours(message) && !contextOnly(message) && !isRoster(message)) {
@@ -701,7 +707,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   on('session/event', (session, { type, data, seq }) => {
     if (session !== agent.session || !state.started || state.invalid) return
     if (type === 'user/message') {
-      if (contextOnly(data) || isRoster(data)) return
+      if (contextOnly(data) || isPluginContext(data) || isRoster(data)) return
       if (isHumanInput(data)) { state.humanInterjected = true; return }
       if (!ours(data)) markInvalid(`会话日志写入了未知外部消息${sourceTag(data)}`)
       else if (data.id === state.id) {state.committed = true;state.inputSeq=seq}

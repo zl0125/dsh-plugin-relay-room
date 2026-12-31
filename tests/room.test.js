@@ -2328,3 +2328,93 @@ test('generatedImage previews workspace images in markdown tables (absolute, fil
   assert.throws(() => store.generatedImage('ws', '![sec](.dsh/secret.png)', 0), /仅预览当前工作区或生图目录/)
   assert.throws(() => store.generatedImage('ws', '![esc](../outside.png)', 0), /仅预览当前工作区或生图目录/)
 })
+
+test('native delivery accepts DSH V4 plugin:* pre-step context messages (e.g. windows-computer-use working-anchor) while still blocking unknown sources and inbox hijacks', async () => {
+  const roomId = '11111111-1111-4111-8111-111111111119', memberId = '22222222-2222-4222-8222-222222222229'
+  const sessionId = `relay-dm-${roomId}-${memberId}-1-main`, parentSession = `relay-room-nav-${roomId}`, cwd = 'work'
+  const header = { cwd, agentPreset: 'standard' }
+  const session = { id: sessionId, header, readEvents: async () => [] }
+  const events = new Map(), tools = []
+  const route = { provider: 'openai-codex', model: 'gpt-6-luna', reasoningEffort: 'xhigh' }
+  let scenario = 'wincu-anchor', turns = 0
+  const agent = {
+    id: sessionId, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
+    model: { current: () => ({ ...route }) },
+    ctx: {
+      effect: fn => fn(),
+      on(k, f) { events.set(k, f); return () => events.delete(k) },
+      tools: { register(t) { tools.push(t); return () => tools.pop() }, restrict: () => () => {}, guard: () => () => {}, getAll: () => tools },
+    },
+    followup(msg) { this.msg = msg },
+    async whenIdle() {
+      this.status = 'running'
+      const turn = ++turns
+      const preStep = events.get('agent/pre-step')
+      const emit = events.get('session/event')
+      const inboxInserted = events.get('agent/inbox/inserted')
+      const workingAnchor = { id: 'wcu-anchor-' + turn, role: 'user', source: { kind: 'plugin:windows-computer-use', form: 'working-anchor' }, content: [{ type: 'text', text: '[Working Anchor] app=Jianying' }] }
+      const recallMsg = { id: 'wcu-recall-' + turn, role: 'user', source: { kind: 'plugin:windows-computer-use', form: 'recall' }, content: [{ type: 'text', text: 'recalled workflow' }] }
+      const puaMsg = { id: 'pua-nudge-' + turn, role: 'user', source: { kind: 'plugin:@michengai/dsh-pua/runtime' }, content: [{ type: 'text', text: 'nudge' }] }
+
+      if (scenario === 'wincu-anchor') {
+        // Step 1: inner pre-step plugin appends recall + pua; outer pre-step plugin writes working-anchor to session log
+        const dec1 = await preStep({ messages: [this.msg], turn, modelSelection: route }, async () => ({ kind: 'enter', messages: [this.msg, recallMsg, puaMsg] }))
+        assert.equal(dec1.kind, 'enter')
+        emit(session, { type: 'user/message', data: this.msg, seq: 1 })
+        emit(session, { type: 'user/message', data: recallMsg, seq: 2 })
+        emit(session, { type: 'user/message', data: puaMsg, seq: 3 })
+        emit(session, { type: 'tool/call', data: { turn, callId: 'c1', name: 'mcp__wincu__windows_computer_use_launch_app', arguments: '{}' }, seq: 4 })
+        // Step 2: outer pre-step plugin appends working-anchor after our pre-step runs
+        const dec2 = await preStep({ messages: [], turn, modelSelection: route }, async () => ({ kind: 'enter', messages: [] }))
+        assert.equal(dec2.kind, 'enter')
+        emit(session, { type: 'user/message', data: workingAnchor, seq: 5 })
+        emit(session, { type: 'assistant/message', data: { turn, message: { source: route, content: [{ type: 'text', text: '已完成电脑操作并复核' }] } }, seq: 6 })
+        emit(session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } }, seq: 7 })
+      } else if (scenario === 'plugin-inbox-hijack') {
+        inboxInserted({ message: workingAnchor })
+        emit(session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } }, seq: 1 })
+      } else if (scenario === 'automation-reject') {
+        const autoMsg = { id: 'auto-1', role: 'user', source: { kind: 'automation' }, content: [{ type: 'text', text: 'scheduled' }] }
+        await preStep({ messages: [this.msg], turn, modelSelection: route }, async () => ({ kind: 'enter', messages: [this.msg] }))
+        emit(session, { type: 'user/message', data: this.msg, seq: 1 })
+        emit(session, { type: 'user/message', data: autoMsg, seq: 2 })
+        emit(session, { type: 'assistant/message', data: { turn, message: { source: route, content: [{ type: 'text', text: 'should reject' }] } }, seq: 3 })
+        emit(session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } }, seq: 4 })
+      }
+      this.status = 'idle'
+    },
+  }
+  const ctx = {
+    on: () => () => {},
+    effect: fn => fn(),
+    workspaceRegistry: { archivedSessionIds: [], get: () => ({ defaultEnvironmentId: 'env', sessionIds: [parentSession, sessionId] }), environments: { mainDirectory: id => id === 'env' ? cwd : null } },
+    agents: { get: () => agent, list: () => [agent] },
+    agentPresets: { presetForSession: () => 'standard', composedPreset: () => 'standard' },
+    workingDirectory: { get: () => cwd, host: () => null },
+    sessionPersistence: { stat: async () => ({ header }), list: async () => [], open: async () => ({ read: async () => ({ events: [] }), close() {} }) },
+    modelController: { catalog: async () => ({ default: { provider: route.provider, model: route.model }, groups: [{ id: route.provider, models: [{ id: route.model, reasoning: { efforts: [{ id: route.reasoningEffort }] } }] }] }) },
+    attachments: { admitPromptContent: async x => x },
+  }
+  const api = createNative(ctx)
+  const base = { sessionId, parentSession, ownerId: `${roomId}:${memberId}`, workspaceId: 'w', cwd, prompt: '请操作桌面并复核', mode: 'project', nativeTools: () => true, signal: new AbortController().signal, onTool: () => ({}) }
+
+  scenario = 'wincu-anchor'
+  const ok = await api.run({ ...base, requestId: 'req-wcu-ok' })
+  assert.equal(ok.text, '已完成电脑操作并复核')
+
+  scenario = 'plugin-inbox-hijack'
+  await assert.rejects(api.run({ ...base, requestId: 'req-wcu-inbox' }), err => {
+    assert.equal(err.detail?.code, 'STATE_CONFLICT')
+    assert.match(err.message, /未知外部输入（来源：plugin:windows-computer-use\/working-anchor）/)
+    return true
+  })
+
+  scenario = 'automation-reject'
+  await assert.rejects(api.run({ ...base, requestId: 'req-auto-rej' }), err => {
+    assert.equal(err.detail?.code, 'STATE_CONFLICT')
+    assert.match(err.message, /未知外部消息（来源：automation）/)
+    return true
+  })
+
+  await api.dispose()
+})
