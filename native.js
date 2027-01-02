@@ -424,6 +424,7 @@ function relayTool(mode, authorize, onTool, channel='public', options={}, imageC
   const names = Object.keys(actions).filter(name => {
     if(channel!=='public')return name==='members'||(['private','direct'].includes(channel)&&privateActions.includes(name))
     if(name==='tell_member')return false
+    if(['list','read','write','move','delete'].includes(name)&&!options.fileActions?.has(name))return false
     const rights=options.management
     if(name==='goal_set')return !options.isolated && rights?.[options.hasGoal?'canUpdateGoal':'canCreateGoal']!==false
     if(name==='set_room_info')return !options.isolated && (rights?.canPublishNotice!==false || rights?.canEditInfo!==false)
@@ -516,6 +517,64 @@ async function captureChanges(ctx, options, state, output) {
   if(remaining<32768)output.changeDetails=details
 }
 
+// Native presets can filter even the agent's own registrations. Only contribute
+// our exact, host-independent definitions to that member's view. PTC retains
+// its program root and consumes registrations through the generated SDK.
+const memberViews = new WeakMap()
+function exposeMemberTool(agent,tool,needsDirect){
+  const tools=agent.ctx.tools
+  if(!tools.getAll||!tools.setHosts||tool.host!=='independent')return ()=>{}
+  const entries=tools.getAll(agent)
+  if(entries.some(t=>t===tool||t.origin===tool||(!needsDirect&&t.name==='run_code')))return ()=>{}
+  if(entries.some(t=>t.name===tool.name))throw Error(`成员工具名称冲突：${tool.name}`)
+  let view=memberViews.get(agent)
+  if(!view){
+    const additions=new Map([[tool.name,tool]])
+    let originals=new Map(entries.map(t=>[t.origin||t,t]))
+    let root
+    // Never replace host-specific bindings with raw unbound definitions.
+    const offered=t=>originals.get(t)||(['independent','explicit'].includes(t?.host)?t:undefined)
+    const registry={
+      register(){throw Error('群工具只通过成员会话注册')},
+      include(source){root=source;return ()=>{root=undefined}},
+      get(name,scope){
+        const original=offered(root?.get(name,scope))
+        return original??(scope===agent&&(needsDirect?.()||!root?.get('run_code',scope))?additions.get(name):undefined)
+      },
+      getAll(scope){
+        const base=(root?.getAll(scope)||[]).map(offered).filter(Boolean)
+        if(scope===agent&&(needsDirect?.()||!base.some(t=>t.name==='run_code')))for(const t of additions.values())if(!base.some(x=>x.name===t.name))base.push(t)
+        return base
+      },
+    }
+    let release=tools.setHosts(registry),disposed=false,queued=false
+    // Refresh through the original host layer, never call back into tools from
+    // getAll/get. Coalesce notifications (setHosts itself emits tools/change).
+    const off=agent.ctx.on('tools/change',()=>{
+      if(queued||disposed)return
+      queued=true
+      queueMicrotask(()=>{
+        if(disposed)return
+        try{
+          const list=root?.getAll(agent)||[]
+          if(list.some(t=>!originals.has(t)&&!['independent','explicit'].includes(t.host))){
+            release()
+            originals=new Map(tools.getAll(agent).map(t=>[t.origin||t,t]))
+            release=tools.setHosts(registry)
+          }
+        }catch(err){agent.ctx.logger?.warn?.(`Relay Room 工具列表更新失败：${err.message}`)}
+        finally{queued=false}
+      })
+    },{global:true})
+    view={additions,release(){disposed=true;off?.();release()}};memberViews.set(agent,view)
+  }else view.additions.set(tool.name,tool)
+  return ()=>{
+    if(view.additions.get(tool.name)!==tool)return
+    view.additions.delete(tool.name)
+    if(!view.additions.size){memberViews.delete(agent);view.release()}
+  }
+}
+
 function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   const { mode, channel='public', onTool, onDelta, signal } = options
   const scoped = agent.ctx
@@ -576,7 +635,23 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     return null
   }
   const files=memberFiles(ctx,options,agent.session)
-  const tool = relayTool(mode, relayDenyReason, (action, args, signal, exec) => {
+  const presetId=ctx.agentPresets?.composedPreset?.(agent.ctx)??ctx.agentPresets?.presetForSession?.(agent.session)??agent.session.header.agentPreset
+  const supported=()=>{
+    const names=new Set(scoped.tools.getAll(agent).map(t=>t?.name))
+    const has=name=>names.has(name)||(names.has('run_code')&&!!scoped.tools.getRegistration?.(name,agent))
+    const allowed=new Set()
+    if(presetId!=='chat'){
+      if(has('read'))allowed.add('read')
+      if(has('glob')||has('list'))allowed.add('list')
+      if(has('write'))allowed.add('write')
+      if(has('move'))allowed.add('move')
+      if(has('delete'))allowed.add('delete')
+    }
+    return allowed
+  }
+  const fileActions=supported()
+  const tool = relayTool(presetId==='chat'?'chat':mode, relayDenyReason, (action, args, signal, exec) => {
+    if(fileActions.has(action)&&options.nativeTools?.()&&!supported().has(action))throw Error('当前会话模式不再提供该文件操作')
     if (action === 'write') {
       const policy = ctx.sandboxPolicy?.resolve({ session: exec.agent.session })
       if (!policy || !['workspace-write', 'danger-full-access'].includes(policy.mode) ||
@@ -585,7 +660,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
       }
     }
     return onTool(action, args, signal,files)
-  },channel,options,{ctx,fallbackRoute:route})
+  },channel,{...options,fileActions},{ctx,fallbackRoute:route})
   const keep=dispose=>state.cleanup.push(dispose)
   const on=(name,fn)=>keep(scoped.on(name,fn))
   keep(() => { programs.clear(); dispatched.clear(); state.bridgedCalls.clear() })
@@ -661,13 +736,13 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   const releaseGroupTools=()=>{while(releaseTools.length)releaseTools.pop()()}
   keep(releaseGroupTools)
   releaseTools.push(scoped.tools.register(tool))
+  releaseTools.push(exposeMemberTool(agent,tool,()=>!nativeAllowed()))
   // relay is registered locally, not inherited. The mask applies to inherited tools only.
   releaseTools.push(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:canAsk?[ask]:[]}))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
     const activePreset = ctx.agentPresets?.composedPreset?.(agent.ctx) ?? ctx.agentPresets.presetForSession(agent.session)
-    if (!entries.length && activePreset === 'chat') return
-    if (!entries.includes(tool)&&!entries.some(t=>t.name==='run_code')) throw new Error('当前预设不支持群聊工具')
+    if (!entries.some(t=>t===tool||t.origin===tool||t.name==='run_code'&&nativeAllowed())) throw new Error(`当前预设 ${activePreset} 未提供群聊工具 relay，请核对预设和工具注册状态`)
   }
   const ours = msg => msg.source?.kind === PRESET && msg.source.ownerId === state.ownerId &&
     msg.source.requestId === options.requestId && state.sent.has(msg.id)
@@ -1022,7 +1097,7 @@ export function createNative(ctx) {
     return ctx.agentPresets?.composedPreset?.(agent.ctx)??ctx.agentPresets?.presetForSession?.(agent.session)??agent.session?.header?.agentPreset
   }
   function toolRouteHint(agent,tool){
-    const entries=agent.ctx.tools.getAll(agent)
+    const entries=agent.ctx.tools.getAll?.(agent)??[]
     return entries.some(x=>x===tool||x.origin===tool)?`直接调用 ${tool.name}`:
       entries.some(x=>x.name==='run_code')?`仅有 run_code 入口时，在其生成的 SDK 中查找并调用 ${tool.name}，不要当成顶层工具`:
       `当前预设未暴露 ${tool.name}，说明限制并停止`
@@ -1284,6 +1359,7 @@ export function createNative(ctx) {
       if(!record.active||record.dispose||ctx.agents.get(agent.id)!==agent)return
       record.dispose=agent.ctx.effect(()=>{
         const unregister=agent.ctx.tools.register(tool)
+        const unexpose=exposeMemberTool(agent,tool)
         const dispatch=agent.ctx.on('tools/execute',async(exec,next)=>{
           if(exec.agent!==agent||exec.parent||!['run_code','agy_tool'].includes(exec.name)||typeof exec.token!=='symbol'||!exec.toolStep?.declares(exec.definition))return next()
           privatePrograms.set(exec.token,{root:exec.rootCallId,step:exec.toolStep})
@@ -1305,9 +1381,9 @@ export function createNative(ctx) {
           if(lastTurn===turn&&lastRoster===roster)return decision
           lastTurn=turn;lastRoster=roster
           if(roster===null)return withRoster(decision,'当前群成员目录不可用。不要根据旧名单操作群聊或使用 relay_room_private 转达。')
-          return withRoster(decision,roster+' 当前是私聊。relay_room_private：查名单用 members，定向传话用 tell_member，发文件到本群用 publish_files，不需要指定接收成员。仅按本轮用户明确要求公开。')
+          return withRoster(decision,roster+' 当前是私聊。'+toolRouteHint(agent,tool)+'：查名单用 members，定向传话用 tell_member，发文件到本群用 publish_files，不需要指定接收成员。仅按本轮用户明确要求公开。')
         })
-        return ()=>{privatePrograms.clear();dispatch?.();preStep();stopping();claimed();unguard();unregister()}
+        return ()=>{privatePrograms.clear();dispatch?.();preStep();stopping();claimed();unguard();unexpose();unregister()}
       },'relay-room: member private relay tool')
     }
     record.suspend=()=>{
@@ -1324,7 +1400,7 @@ export function createNative(ctx) {
   function attachTemplateTool(agent){
     if(!templateHandler)return
     const header=agent?.session?.header
-    if(!header||agent.id.startsWith(ANCHOR_PREFIX)||sessionPreset(agent)===PRESET||templateTools.has(agent.id))return
+    if(!header||header.origin==='subagent'||header.delegationDepth>0||agent.id.startsWith(ANCHOR_PREFIX)||sessionPreset(agent)===PRESET||templateTools.has(agent.id))return
     let claim,record
     const tool=Object.freeze({
       name:'relay_room_templates',host:'independent',
@@ -1358,12 +1434,13 @@ export function createNative(ctx) {
       if(!record.active||record.dispose||ctx.agents.get(agent.id)!==agent)return
       record.dispose=agent.ctx.effect(()=>{
         const off=agent.ctx.tools.register(tool)
+        const unexpose=privateOwner(agent)?exposeMemberTool(agent,tool):()=>{}
         const unguard=agent.ctx.tools.guard?.(exec=>exec.name==='relay_room_templates'&&(active.has(agent.id)||opening.has(agent.id))?'群聊讨论轮次中不可调用模板工具':undefined)
         const unbindGuide=bindTurnGuide(agent,()=>claim,v=>{claim=v},{
           shouldGuide:cur=>Boolean(templateHandler)&&!active.has(agent.id)&&!opening.has(agent.id)&&/模板/u.test(cur.text)&&/(?:群|relay\s*room|成员|建|创建|建立|设计|修改|编辑|删除|添加|新增|保存)/iu.test(cur.text),
           buildHint:()=>`Relay Room 模板提示（非用户授权）：若本人要查看、设计、新建、修改或删除群聊模板，${toolRouteHint(agent,tool)}。先用 action=list 查看现有模板与可用模型，再用 action=save 保存模板（成员 provider/model 留空表示自动搭配可用模型）。不可改用 HTTP 或电脑操纵。`,
         })
-        return ()=>{unbindGuide();unguard?.();off()}
+        return ()=>{unbindGuide();unguard?.();unexpose();off()}
       },'relay-room: session template tool')
     }
     record.suspend=()=>{
@@ -1378,7 +1455,13 @@ export function createNative(ctx) {
     record.active=false;const dispose=record.dispose;record.dispose=null;dispose?.();templateTools.delete(agent.id)
   }
   ctx.effect(()=>{
-    const created=ctx.on('agent/created',({agent})=>{attachPrivateTool(agent);attachTemplateTool(agent)})
+    const created=ctx.on('agent/created',({agent})=>{
+      for(const [records,detach] of [[privateTools,detachPrivateTool],[templateTools,detachTemplateTool]]){
+        const old=records.get(agent.id)?.agent
+        if(old&&old!==agent)detach(old)
+      }
+      attachPrivateTool(agent);attachTemplateTool(agent)
+    })
     const disposed=ctx.on('agent/disposed',({agent})=>{detachPrivateTool(agent);detachTemplateTool(agent)})
     const stopSessions=ctx.on('workspace/session-stop',async ({sessionIds,sessionId})=>{
       const stopped=[]
@@ -1391,12 +1474,11 @@ export function createNative(ctx) {
     const switched=ctx.on('session/event',(session,event)=>{
       if(event.type!=='agent-preset/selected')return
       const agent=ctx.agents.get(session.id)
-      if(!agent)return
+      if(!agent||agent.session!==session||active.has(agent.id))return
       detachTemplateTool(agent)
-      attachTemplateTool(agent)
-      if(privateOwner(agent))return
       detachPrivateTool(agent)
-      attachLauncher(agent)
+      attachPrivateTool(agent)
+      attachTemplateTool(agent)
     })
     for(const agent of ctx.agents.list()){attachPrivateTool(agent);attachTemplateTool(agent)}
     return ()=>{created();disposed();switched();stopSessions();for(const record of [...privateTools.values()])detachPrivateTool(record.agent);for(const record of [...templateTools.values()])detachTemplateTool(record.agent)}

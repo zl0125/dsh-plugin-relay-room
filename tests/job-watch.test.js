@@ -224,6 +224,14 @@ test('watch_job persists immediately, suppresses premature returnWork, holds wai
   assert.equal(wakeCall.native, false)
 })
 
+test('member and group revocations cancel timers and cannot be undone by re-enabling',async t=>{
+  for(const group of [true,false]){
+    const env=await setupEngine(t,o=>{o.onTool('wake_after',{minutes:1});return '已登记'})
+    await env.req('send',{text:'@总导演 检查'});assert.equal(await env.drain(),'waiting')
+    for(const enabled of [false,true])await (group?env.req('settings',{patch:{allowWatch:enabled}}):env.req('member',{id:env.room.members[0].id,patch:{canWatch:enabled}}))
+    await env.req('jobWatchCheck');assert.equal(await env.drain(),'done');assert.equal(env.runs.length,1);assert.equal(env.room.jobWatches[0].status,'cancelled')
+  }
+})
 test('muting the sole pending job owner cancels its watch and releases the waiting room',async t=>{
   const env=await setupEngine(t,o=>{
     o.onTool('wake_after',{label:'检查后台进度',minutes:1})

@@ -235,6 +235,7 @@
             queue(old=>[...old,...added]);box.current?.focus();
           }
           composerApi.current={
+            keyId,
             mention,pickHandle,stage,setPolicy,expand,
             focus:()=>box.current?.focus(),
             closePicker:()=>{if(picking){expand(false);return true}return false},
@@ -293,6 +294,7 @@
               if(sent){resetOptions();if(drafts.get(keyId)===prior)change('');onSent(true)}
               return;
             }
+            if(collecting&&reply)return fail('暂存不包含引用，请先开始讨论或取消暂存再交接。');
             sending.current=true;setStaging('准备发送…');setSendError('');
             let value;
             try{
@@ -348,7 +350,7 @@
               btn('开始讨论',startCollected,'solid',busy||live),
               btn('取消暂存',()=>act('cancelCollect'),'bare danger',busy)),
             r.archived?btn('解除归档',()=>act('settings',{patch:{archived:false}}),'',busy):div('compose',
-              reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null))),
+              reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null)),pub&&!collecting&&!opinionOnly&&leadingHandles.length>0&&!rest.trim()&&!files.length&&!queued.length&&sub('发送后请所选成员阅读并回应这条引用，可补充具体要求。')),
               pub&&div('chips',...files.map(k=>btn((fileById.get(k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
               !picking&&showSuggestions&&div('row suggest',...['all',...members.map(m=>m.handle)].filter(s=>s.toLowerCase().includes(query)).map(s=>btn('@'+s,()=>{change(text.slice(0,-suggestions[1].length-1)+'@'+s+' ');box.current.focus()},'bare accent',false,{key:s})),
                 ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
@@ -447,7 +449,12 @@
             quote:seq=>{quote(seq);composerApi.current?.focus()},
             pin:seq=>act('pin',{seq}),
             remember:seq=>{rememberFrom(seq);open('memory')},
-            delegate:seq=>{quote(seq);if(opinionOnly)setSendMode('');composerApi.current?.expand('members');composerApi.current?.focus()},
+            delegate:async seq=>{
+              if(r.collecting)return fail('请先开始讨论或取消已有暂存，再交给成员。');
+              if((opinionOnly||collectChecked)&&!await setSendMode(''))return;
+              if(composerApi.current?.keyId!==key)return;
+              quote(seq);composerApi.current?.expand('members');composerApi.current?.focus();
+            },
             sharePublic:async m=>{if(await confirm('公开这条单聊消息？',m.text))act('share',{seq:m.seq},'已发布至群聊')},
             shareImage:async(imgName,base64)=>{if(await confirm('公开保存这张图片？',imgName+' · 群成员可查询和对比该副本。'))await act('shareReference',{image:{name:imgName,base64}},'已保存至群文件')},
             upload,view,

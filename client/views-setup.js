@@ -114,7 +114,8 @@
           add(models.find(m=>m.default)||models[0]);
           for(const m of models)if(!usedProviders.has(m.provider))add(m);
           for(const m of models)if(!usedKeys.has(keyOf(m)))add(m);
-          while(picked.length<count)picked.push(picked[picked.length%Math.max(1,picked.length)]||models[0]);
+          const distinct=picked.length;
+          while(picked.length<count)picked.push(picked[picked.length%distinct]);
           return picked;
         }
         function templateMember(m,route){
@@ -202,7 +203,9 @@
               await Promise.allSettled(activeMembers.filter(m=>!m.fresh&&m.sessionId).map(m=>ctx.sessions.refreshProjections(m.sessionId)));
               const projections=ctx.sessions.list.getSnapshot().projectionsBySession;
               for(const m of activeMembers){
-                const current=!m.fresh&&projections[m.sessionId]?.values?.agentPreset;
+                const values=!m.fresh&&projections[m.sessionId]?.values;
+                const current=values?.agentPreset,route=values?.modelSelection?.next;
+                if(route?.provider&&route.model)Object.assign(m,{provider:route.provider,model:route.model,effort:route.reasoningEffort||''});
                 if(typeof current==='string'&&current)m.agentPreset=current;
               }
               if(!activeMembers.length)throw Error('该群当前没有可复用的有效成员');

@@ -1,6 +1,6 @@
 // Event-driven inbox, watch, wait, claim, and cycle detection primitives for Relay Room v0.2.0.
 import { randomUUID as uuid } from 'node:crypto'
-import { check, member, number, resolve, str, visible } from './room.js'
+import { check, member, number, resolve, str, visible, extractMemberMentions } from './room.js'
 
 export const WATCH_KINDS = ['discussion', 'member', 'reply', 'batch', 'revision', 'file', 'outcome', 'review', 'user']
 
@@ -202,6 +202,12 @@ function watchMatches(w, event) {
   }
 }
 
+function needsInvite(r,q,msg,id){
+  if(!msg||msg.author==='user'||msg.author==='system')return false
+  if(r.invites?.some(i=>i.runId===q.id&&i.seq===msg.seq&&i.to===id&&i.status!=='accepted'))return true
+  return r.settings.auto!=='auto'&&extractMemberMentions(r,msg.text,msg.author).includes(id)
+}
+
 export function fanOut(r, q, event) {
   ensureEventState(r)
   const woken = []
@@ -211,7 +217,7 @@ export function fanOut(r, q, event) {
       if (!watchMatches(w, event)) continue
       const m = r.members.find(x => x.id === w.memberId && !x.removed && !x.muted)
       if (!m || m.epoch !== w.epoch || m.autoReply === false || m.canWatch === false) continue
-      if (msg && !visible(m, msg)) continue
+      if (msg && (!visible(m, msg)||needsInvite(r,q,msg,m.id))) continue
       w.lastSeq = event.seq || w.lastSeq
       if (!w.repeat) w.status = 'triggered'
       const text = event.summary || `关注的事件已更新（${w.kind}${event.seq ? ` · #${event.seq}` : ''}）`
@@ -248,7 +254,7 @@ export function catchUpWatch(r, q, w, cut) {
   let woke = false
   const tryEvent = (ev, msg) => {
     if (w.status !== 'active' || !watchMatches(w, ev)) return false
-    if (msg && !visible(m, msg)) return false
+    if (msg && (!visible(m, msg)||needsInvite(r,q,msg,m.id))) return false
     w.lastSeq = ev.seq || w.lastSeq
     if (!w.repeat) w.status = 'triggered'
     const text = ev.summary || `关注的事件已更新（${w.kind}${ev.seq ? ` · #${ev.seq}` : ''}）`

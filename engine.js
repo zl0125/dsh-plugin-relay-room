@@ -656,7 +656,8 @@ function publishTurn(r, m, requests, msg, turnState, versions, output, cut = r.m
           })
           continue
         }
-        if (peekInbox(r, t.id).some(item => item.seq === msg.seq)) continue
+        // Preserve the direct question alongside a watch; takeInbox batches both.
+        if (peekInbox(r, t.id).some(item => item.seq === msg.seq && item.kind !== 'watch')) continue
         if (!q.participants.includes(t.id)) q.participants.push(t.id)
         enqueue(r, t.id, {
           kind: 'member_mention', seq: msg.seq, from: m.id, auto: true,
@@ -817,7 +818,7 @@ export function createEngine(store, native, ensure, options = {}) {
     const inv = w.workId ? (r.invites || []).find(i => i.id === w.workId) : null
     if (!q || q.id!==w.runId || !['running','waiting','paused'].includes(q.status) || q.channel!=='public' ||
         (q.deadline && now>=q.deadline) || (q.goalRun && (r.goal?.revision!==q.goalRevision || r.goal?.status!=='active')) ||
-        !owner || !target || target.autoReply===false || (w.workId && (!inv || inv.work==='cancelled')) ||
+        !owner || owner.canWatch===false || r.settings.allowWatch===false || !target || target.autoReply===false || (w.workId && (!inv || inv.work==='cancelled')) ||
         (owner!==target && (owner.canInvite===false || target.allowInvites===false || r.settings.auto!=='auto'))) {
       w.status='cancelled';w.lastOutcome='authorization_changed';w.progress='原讨论、成员或授权已变化，未自动唤醒'
       return false
@@ -885,6 +886,9 @@ export function createEngine(store, native, ensure, options = {}) {
     const cwd = store.cwd(ws), now = Date.now()
     let dirty = false, triggered = 0
     for (const w of active) {
+      if(r.settings.allowWatch===false||!r.members.some(m=>m.id===w.ownerId&&m.canWatch!==false&&!m.muted&&!m.removed&&m.epoch===w.ownerEpoch)){
+        w.status='cancelled';w.lastOutcome='permission_revoked';dirty=true;continue
+      }
       if (!forceWatchId && !forceAll && !(startup && w.kind !== 'wake_after') && w.nextCheckAt && now < w.nextCheckAt && (!w.deadline || now < w.deadline)) continue
       const res = evaluateJobWatch(w, cwd, now)
       dirty = true
@@ -923,7 +927,7 @@ export function createEngine(store, native, ensure, options = {}) {
     const turnState = { silent: false, replyTo: undefined, registeredJobWatch: false, jobWatches: [] }
     const handle = { id, text: '', channel: q.channel, controller, events, epoch }
     s.live.set(id, handle); s.version++
-    const valid = () => !closed && r.run === q && ['running', 'paused'].includes(q.status) && !controller.signal.aborted && !m.removed && m.epoch === epoch && (!q.deadline || Date.now() < q.deadline)
+    const valid = () => !closed && r.run === q && ['running', 'paused'].includes(q.status) && !controller.signal.aborted && !m.removed && !m.muted && m.epoch === epoch && (!q.deadline || Date.now() < q.deadline)
     const timer = q.deadline ? setTimeout(() => controller.abort(), Math.max(1, q.deadline - Date.now())) : null
     const memberCap = m.toolPolicy || 'project'
     const effectiveAccess = q.access === 'write'
@@ -950,10 +954,14 @@ export function createEngine(store, native, ensure, options = {}) {
         triggerSummary.splice(16,0,...overflow.filter(e=>e.kind==='resume'||!e.seq))
         if(indexed.length)triggerSummary.splice(16,0,{kind:'pending_index',text:'下列待处理消息未展开，请按编号用 history_read 核对，不能视为已处理：'+indexed.map(e=>e.seq).join(',')})
       }
-      const data = { ...context(r, m, q, cut, estimate, {}, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }), cut, isolated: frozen(q, r) }
+      const direct=events?.findLast(e=>['human','mention'].includes(e.kind)&&e.seq<=cut)
+      const candidate=direct?.seq??q.requestByMember?.[id]??q.initialSeq??q.seq
+      const requestSeq=q.channel!=='public'||readable(r,m,q,cut)(r.messages[candidate-1])?candidate:0
+      const delivery={...q,seq:requestSeq}
+      const data = { ...context(r, m, delivery, cut, estimate, {}, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }), cut, isolated: frozen(q, r) }
       const liveCan = readable(r, m, q)
       const images = []
-      const reqRow = r.messages[q.seq - 1]
+      const reqRow = r.messages[requestSeq - 1]
       const imageIds = new Set(data.currentRequestDelivered ? [] : (reqRow?.fileIds || []))
       for (const event of events || []) {
         const row = r.messages[event.seq - 1]
@@ -1031,14 +1039,19 @@ export function createEngine(store, native, ensure, options = {}) {
           turnState.registeredJobWatch || (q.channel === 'public' && (nativeToolCalls > 0 || hasSideEffects || tools.length > 0)),
         prepareContext: capacity => {
           check(valid(), '本次群聊请求已取消')
-          if (q.channel === 'public') Object.assign(data, context(r, m, q, cut, estimate, capacity, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }))
+          if (q.channel === 'public') Object.assign(data, context(r, m, delivery, cut, estimate, capacity, { events: triggerSummary, rawEvents: events, access: effectiveAccess, nativeTools: canNativeTools() }))
           return data.prompt
         },
         onActivity(names) { if (valid()) { handle.activity = [...new Set(names)].slice(0, 5).join('、'); s.version++ } },
         onModelChange(next) {
           if (!valid() || !next?.provider || !next?.model) return
+          if(handle.modelChanged){
+            const actual=native.memberRoute?.(sessionId)
+            if(!actual||actual.provider!==next.provider||actual.model!==next.model||(actual.reasoningEffort||'')!==(next.effort||''))return
+          }
           if (m.provider !== next.provider || m.model !== next.model || (m.effort || '') !== (next.effort || '')) {
             Object.assign(m, { provider: next.provider, model: next.model, effort: next.effort || '' })
+            m.modelEpoch=(m.modelEpoch||0)+1
             s.version++
           }
         },
@@ -1046,7 +1059,7 @@ export function createEngine(store, native, ensure, options = {}) {
           if (!valid() || !nextPreset) return
           if (m.agentPreset !== nextPreset) { m.agentPreset = nextPreset; s.version++ }
         },
-        display: buildWakeDisplay(r, q, events, data.can),
+        display: buildWakeDisplay(r, delivery, events, data.can),
         nativeTools: canNativeTools, canAsk:()=>valid()&&q.status==='running'&&!m.muted, management: management(r,m), hasGoal:!!currentGoal(r), isolated:frozen(q,r),
         onDelta(text) { if (valid()) { handle.text = turnState.silent ? '' : text; s.version++ } },
         onSupplementsCommitted(seqs) { if(valid()) for(const seq of seqs) confirmedNotes.add(seq) },
@@ -1080,7 +1093,10 @@ export function createEngine(store, native, ensure, options = {}) {
         },
       })
       if (!valid()) return
-      if (result.model && !handle.modelChanged) Object.assign(m, { provider: result.provider, model: result.model, effort: result.effort || '' })
+      if (result.model && !handle.modelChanged && (result.provider!==m.provider||result.model!==m.model||(result.effort||'')!==(m.effort||''))) {
+        Object.assign(m, { provider: result.provider, model: result.model, effort: result.effort || '' })
+        m.modelEpoch=(m.modelEpoch||0)+1
+      }
       if (result.agentPreset) m.agentPreset = result.agentPreset
       const usage = result.usage || {}
       for (const k of ['inputTokens', 'outputTokens']) m.usage[k] += Number(usage[k]) || 0
@@ -1262,6 +1278,8 @@ export function createEngine(store, native, ensure, options = {}) {
       replyTo: b.replyTo, fileIds,
     })
     q.seq = row.seq
+    q.initialSeq = row.seq
+    q.requestByMember=Object.fromEntries(ids.map(id=>[id,row.seq]))
     for (const id of ids) {
       enqueue(r, id, {
         kind: explicit ? 'mention' : 'human', seq: row.seq, from: attribution?.author || 'user',
@@ -1273,6 +1291,7 @@ export function createEngine(store, native, ensure, options = {}) {
   }
 
   function appendToRun(s, r, q, b, attached = new Set()) {
+    check(!q.deadline||Date.now()<q.deadline,'本轮目标已到期，消息未发送，请结束本轮后重新发送')
     ensureEventState(r)
     const plan = resolveDelivery(r, { ...b, hasAttachments: attached.size > 0 })
     check(plan.channel === 'public' && q.channel === 'public' && !q.legacyFiles, '当前讨论不支持补充消息')
@@ -1302,13 +1321,15 @@ export function createEngine(store, native, ensure, options = {}) {
     if (r.isolation?.active && !s.live.size && !q.isolated) { q.isolated = true; q.isolatedCut = r.isolation.cut; q.persistentIsolation = true }
     else if (plan.isolated && !s.live.size && !q.isolated) { q.isolated = true; q.isolatedCut = row.seq }
     for (const id of plan.ids) {
+      ;(q.requestByMember??={})[id]=row.seq
       if (!q.participants.includes(id)) q.participants.push(id)
       if (q.failures?.some(f => f.memberId === id)) {
         for (const f of q.failures) if (f.memberId === id) resolveFailureRow(r, f, 'retried', '用户发送新消息')
         q.failures = q.failures.filter(f => f.memberId !== id)
       }
       if (!q.manualPause && s.live.has(id) && !plan.fileIds.length) {
-        ;(q.notes ??= []).push({ id, text: `用户补充：${row.text}`, seq: row.seq, supplement: true })
+        const ref=row.replyTo?`（引用 #${row.replyTo}，请通过 relay history_read 核对原文）`:''
+        ;(q.notes ??= []).push({ id, text: `用户补充${ref}：${row.text}`, seq: row.seq, supplement: true })
       } else {
         enqueue(r, id, { kind: plan.explicit ? 'mention' : 'human', seq: row.seq, from: 'user', text: row.text.slice(0, 320), auto: false, key: `human:${row.seq}` })
       }
@@ -1350,7 +1371,10 @@ export function createEngine(store, native, ensure, options = {}) {
             r.goal.status = 'ready'; finish(q, 'done', '参与成员提议完成，待人类确认'); break
           }
         }
-        if (q.deadline && Date.now() >= q.deadline) { finish(q, 'done', '达到目标推进时限'); break }
+        if (q.deadline && Date.now() >= q.deadline) {
+          const pendingInput=hasActivePendingInbox(r)||q.notes?.some(n=>n.supplement)
+          finish(q,pendingInput?'paused':'done',pendingInput?'目标已到期，仍有未处理消息，请停止并重新发送':'达到目标推进时限');break
+        }
         if (q.goalRun && r.goal?.turns && q.used >= r.goal.turns) {
           if(hasActivePendingInbox(r))finish(q,'paused','达到目标推进发言上限，仍有未处理消息，请核对后停止并重新发起')
           else finish(q,'done','达到目标推进发言上限')
@@ -1638,6 +1662,23 @@ export function createEngine(store, native, ensure, options = {}) {
       return item.kind==='document'?store.stageDocument(item):store.stageImage(item)
     })
   }
+  function revokeWatches(r,id){
+    const ids=new Set()
+    for(const w of r.jobWatches||[])if(!id||w.ownerId===id){
+      ids.add(w.id)
+      if(w.status==='active'){w.status='cancelled';w.lastOutcome='permission_revoked'}
+    }
+    for(const w of r.watches||[])if(!id||w.memberId===id){
+      ids.add(w.id);if(w.status==='active')w.status='cancelled'
+    }
+    for(const [key,items] of Object.entries(r.inboxes||{})){
+      r.inboxes[key]=items.filter(e=>!['watch','job_watch'].includes(e.kind)||!ids.has(e.watchId))
+      if(!r.inboxes[key].length)delete r.inboxes[key]
+    }
+    if(r.run?.status==='waiting'&&!activeJobWatches(r).length&&!activeWaitCount(r)&&!hasActivePendingInbox(r)){
+      delete r.run.waitingSince;finish(r.run,'done','监听权限已关闭')
+    }
+  }
   const mutateHandlers = {
     reviewKnowledge(s,r,ws,b){
       const source=shared(r,b.seq)
@@ -1746,7 +1787,7 @@ export function createEngine(store, native, ensure, options = {}) {
         at: Date.now(),
       }
     },
-    cancelCollect(s, r) { r.collecting = null },
+    cancelCollect(s, r) { r.collecting = null; if(r.sendMode==='collect')r.sendMode='' },
     start(s, r, ws, b) {
       check(!pending(r), '已有进行中的讨论')
       const collected = r.collecting
@@ -1768,6 +1809,10 @@ export function createEngine(store, native, ensure, options = {}) {
         check(!s.opening && !s.live.has(m.id) && !native.busy?.(m.sessionId), '成员会话正在打开、运行或排队，请结束后再重置')
       }
       updateMember(r, b)
+      if(['provider','model','effort'].some(k=>b.patch?.[k]!==undefined)){
+        const changed=member(r,b.id,true);changed.modelEpoch=(changed.modelEpoch||0)+1;changed.modelRev=r.rev+1
+      }
+      if(b.patch?.canWatch===false)revokeWatches(r,b.id)
       if(b.patch?.removed || b.patch?.reset || b.patch?.muted)for(const w of activeJobWatches(r)){
         if(w.ownerId===b.id||w.wakeTargetId===b.id){w.status='cancelled';w.lastOutcome='member_unavailable'}
       }
@@ -1788,7 +1833,6 @@ export function createEngine(store, native, ensure, options = {}) {
         }
         if (s.idleToken) { s.idleToken = null; r.run.reason = '成员状态已变，请核对后继续' }
       }
-      if (b.patch?.removed) s.live.get(b.id)?.controller.abort()
     },
     deleteMember(s, r, ws, b) {
       check(!s.opening && !s.live.has(b.id), '成员会话仍在结束，请稍后重试')
@@ -1798,6 +1842,7 @@ export function createEngine(store, native, ensure, options = {}) {
     settings(s, r, ws, b) {
       if (b.patch?.archived) check(!pending(r), '请先停止讨论')
       settings(r, b.patch)
+      if(b.patch?.allowWatch===false)revokeWatches(r)
       if (b.patch?.archived) {
         for (const w of activeJobWatches(r)) { w.status = 'cancelled'; w.lastOutcome = 'room_archived' }
       }
@@ -1823,7 +1868,10 @@ export function createEngine(store, native, ensure, options = {}) {
       const [f] = attachments(r, ws, {attachments:[b.image ? {...b.image,kind:'image'} : b.document ? {...b.document,kind:'document'} : {path:b.path}]})
       f.seq = broadcast(r, `共享文件：${f.name}`, { name: '你', author: 'user', fileIds: [f.id] }).seq
       r.files.push(f)
-      if (r.run && ['running', 'waiting'].includes(r.run.status)) fanOut(r, r.run, { kind: 'file', seq: f.seq, authorId: 'user', fileIds: [f.id], files: [f.path || f.name], summary: `用户共享了文件 ${f.name}（#${f.seq}）` })
+      if (r.run && ['running', 'waiting'].includes(r.run.status)&&!frozen(r.run,r)) {
+        const hit=fanOut(r,r.run,{kind:'file',seq:f.seq,authorId:'user',fileIds:[f.id],files:[f.path||f.name],summary:`用户共享了文件 ${f.name}（#${f.seq}）`})
+        if(hit.length&&r.run.status==='waiting'&&!r.run.manualPause){delete r.run.waitingSince;finish(r.run,'running','')}
+      }
     },
     adopt(s, r, ws, b) { const v = r.revisions.find(v => v.id === b.id); check(v, '版本不存在'); r.adopted = v.id; broadcast(r, `已采纳 #${v.seq} 的候选方案`) },
     wait(s, r, ws, b) {
@@ -2280,6 +2328,7 @@ export function createEngine(store, native, ensure, options = {}) {
       const m=member(r,b.id),sid=m.sessionId,epoch=m.epoch
       const op=str(b.opId,128)
       if(r.ops.includes(op))return view(s)
+      check(b.modelEpoch!=null?b.modelEpoch===(m.modelEpoch||0):b.rev>=(m.modelRev||0),'该成员模型已被更改，请刷新后重新选择')
       const validate=()=>check(!closed&&rooms.get(r.id)===s&&s.r===r&&!s.moving&&!r.workspaceMove&&!s.cleaning&&!r.dissolving&&!r.dissolved&&!r.archived&&
         !m.removed&&!m.fresh&&m.epoch===epoch&&m.sessionId===sid&&sid===b.sessionId&&m.generation===b.generation&&r.members.includes(m),'成员会话已变化，请刷新后重试')
       validate()
@@ -2294,6 +2343,7 @@ export function createEngine(store, native, ensure, options = {}) {
         const h=s.live.get(m.id)
         if(h)h.modelChanged=true
         Object.assign(m,selection)
+        m.modelEpoch=(m.modelEpoch||0)+1;m.modelRev=r.rev+1
         r.ops.push(op);r.ops=r.ops.slice(-1000);save(s)
         return view(s)
       }finally{switching.delete(sid);s.opening--}
@@ -2350,6 +2400,7 @@ export function createEngine(store, native, ensure, options = {}) {
         }
         check(!closed && rooms.get(r.id) === s && r.run === q && q.status === 'paused' && !s.live.size && !s.driving && !m.removed, '群聊状态已变化，请刷新后重试')
         m.provider = selectedRoute.provider; m.model = selectedRoute.model; m.effort = selectedEffort
+        m.modelEpoch=(m.modelEpoch||0)+1;m.modelRev=r.rev+1
         resolveFailureRow(r, entry, 'switched', `已切换为 ${selectedRoute.model} 并重试`)
         q.failures = q.failures.filter(f => f.memberId !== m.id)
         requeueFailed()
@@ -2480,6 +2531,7 @@ export function createEngine(store, native, ensure, options = {}) {
       const m=r.members.find(x=>x.id===h.id)
       h.cap=minPolicy(h.cap,m?.toolPolicy,r.run?.access,roomLimit(r))
     }
+    if(b.action==='member'&&(b.patch?.removed||b.patch?.muted))s.live.get(b.id)?.controller.abort()
     if (b.action === 'control' && b.command === 'pause') for (const h of s.live.values()) {
       h.text = ''; h.activity = '正在中断'; h.controller.abort()
     }
@@ -2556,12 +2608,19 @@ export function createEngine(store, native, ensure, options = {}) {
         : lookupRoom(input.reuseRoomId).members.filter(m => !m.removed)
       check(source?.length, '找不到模板或可复用群成员')
       const def = catalog.find(x => x.default) || catalog[0]
+      const choices=def?[def]:[]
+      for(const route of catalog)if(!choices.some(x=>x.provider===route.provider))choices.push(route)
+      for(const route of catalog)if(!choices.includes(route))choices.push(route)
+      let auto=0
       for (const m of source) {
-        const route = m.provider && m.model ? catalog.find(x => x.provider === m.provider && x.model === m.model) : def
+        const live=input.reuseRoomId&&!m.fresh?native.memberRoute?.(m.sessionId):null
+        const cfg=live?.model&&live.provider?live:m
+        const route = cfg.provider && cfg.model ? catalog.find(x => x.provider === cfg.provider && x.model === cfg.model) : choices[auto++%choices.length]
+        const strength=cfg===m?m.effort:cfg.reasoningEffort??cfg.effort
         check(route, '没有可用模型')
         base.push({
-          name: m.name, provider: route.provider, model: route.model, effort: m.effort && route.efforts.includes(m.effort) ? m.effort : '',
-          hint: m.hint || '', agentPreset: (input.reuseRoomId && !m.fresh && native.memberRoute?.(m.sessionId)?.agentPreset) || m.agentPreset || defaultPreset, source: 'new',
+          name: m.name, provider: route.provider, model: route.model, effort: strength && route.efforts?.includes(strength) ? strength : '',
+          hint: m.hint || '', agentPreset: live?.agentPreset || m.agentPreset || defaultPreset, source: 'new',
           participate: m.participate !== false, canWatch: m.canWatch !== false, autoReply: m.autoReply !== false,
           canInvite: m.canInvite !== false, allowInvites: m.allowInvites !== false, canDirect: m.canDirect !== false,
           allowDelegation: m.allowDelegation !== false, toolPolicy: m.toolPolicy || 'project', ...Object.fromEntries(manageKeys.map(k=>[k,m[k]!==false])),
@@ -2569,7 +2628,7 @@ export function createEngine(store, native, ensure, options = {}) {
       }
     }
     const specs = Array.isArray(input.members) ? input.members : []
-    check(specs.length <= 16 && base.length + specs.length <= 16, '成员数量超出限制')
+    check(specs.length <= 20 && base.length + specs.filter(x=>!x?.replace).length <= 20, '成员数量超出限制')
     const out = [...base]
     const taken = existing ? structuredClone(existing) : { members: base.map(m => ({ handle: m.name })) }
     const def = catalog.find(x => x.default) || catalog[0]
@@ -2582,16 +2641,18 @@ export function createEngine(store, native, ensure, options = {}) {
         check(typeof native.inspectImportSource === 'function', '当前环境不支持分支导入')
         info = await native.inspectImportSource(sourceSessionId); validate()
       }
-      const route = spec.provider || spec.model ? checkedRoute(spec, catalog)
-        : (info?.model && catalog.find(x => x.provider === info.model.provider && x.model === info.model.model)) || def
-      check(route, '请从 catalog.models 选择可用模型')
-      const effort = spec.effort !== undefined ? str(spec.effort, 256, true) : (info?.model?.effort && route.efforts.includes(info.model.effort) ? info.model.effort : '')
-      if (effort) check(route.efforts.includes(effort), `推理强度不可用：${effort}`)
       const idx = spec.replace ? out.findIndex(x => x.name.toLowerCase() === str(spec.replace, 32).toLowerCase()) : -1
       check(!spec.replace || idx >= 0, `找不到待替换成员：${spec.replace}`)
+      const prior=out[idx]
+      const route = spec.provider || spec.model ? checkedRoute(spec, catalog)
+        : (info?.model && catalog.find(x => x.provider === info.model.provider && x.model === info.model.model)) || (prior&&checkedRoute(prior,catalog)) || def
+      check(route, '请从 catalog.models 选择可用模型')
+      const effort = spec.effort !== undefined ? str(spec.effort, 256, true) : (info?.model?.effort && route.efforts.includes(info.model.effort) ? info.model.effort : prior?.provider===route.provider&&prior.model===route.model?prior.effort||'':'')
+      if (effort) check(route.efforts.includes(effort), `推理强度不可用：${effort}`)
       const resolvedPreset = spec.agentPreset ? str(spec.agentPreset, 256) : (info?.preset || (idx >= 0 ? out[idx].agentPreset : '') || defaultPreset)
       if (spec.agentPreset) check(presets.some(p => p.id === resolvedPreset), '请从 catalog.presets 选择可用的会话模式')
       const m = {
+        ...Object.fromEntries(['toolPolicy','muted',...memberBoolKeys].filter(k=>prior?.[k]!==undefined).map(k=>[k,prior[k]])),
         provider: route.provider, model: route.model, effort,
         hint: spec.hint !== undefined ? str(spec.hint, 3000, true) : (idx >= 0 ? out[idx].hint : ''),
         ...(resolvedPreset ? { agentPreset: resolvedPreset } : {}),

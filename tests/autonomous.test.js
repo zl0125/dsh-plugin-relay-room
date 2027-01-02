@@ -640,6 +640,74 @@ test('member @mention handoff wakes directed targets in chain without waking cas
   assert.equal(r.invites.filter(i => i.status === 'pending' && i.fromMention).length, 1)
 })
 
+test('debate questions route through Markdown, but descriptions, quotations and code do not',()=>{
+  const r=createRoom('w',{name:'辩论',members:[{name:'正方'},{name:'反方狙击手'},{name:'反方'}]})
+  const parse=text=>extractMemberMentions(r,text,r.members[0].id)
+  for(const text of ['我的问题是：@反方狙击手，你是否接受独立审计？','结论。**@反方狙击手**，你怎么看？','### ＠反方狙击手，你能否反驳？','请问 @反方狙击手 是否接受？','**@反方狙击手，你怎么看？**\n@反方狙击手 请回答']){
+    assert.deepEqual(parse(text),[r.members[1].id],text)
+  }
+  for(const text of ['@反方狙击手 的观点值得记录','@反方狙击手 认为需要证据','我看到 @反方狙击手 回复了','他说：“@反方狙击手 请回答。”','引用：@反方狙击手 请回答','> @反方狙击手 请回答','`@反方狙击手 请回答`','```js\n@反方狙击手 请回答','~~~\n@反方狙击手 请回答\n~~~','    @反方狙击手 请回答','\\@反方狙击手 请回答','等审核通过后再请 @反方狙击手 回答','@正方 请继续','@all 请回答'])assert.deepEqual(parse(text),[],text)
+})
+
+test('explicit question survives a concurrent watch and wakes the named member only once',async t=>{
+  const question='我的问题是：**@B**，你是否接受独立审计？'
+  const {r,req,drain,runs}=await setup(t,o=>{
+    const data=JSON.parse(o.prompt.split('\n').at(-1))
+    if(data.you==='A')return question
+    if(!data.wakeSource){o.onTool('watch',{kind:'member',target:'A',once:true});return '[SILENT]'}
+    return '接受，但需要可验证的证据。'
+  })
+  await req('send',{text:'@B 关注 A'});await drain()
+  await req('send',{text:'@A 现在追问'});assert.equal(await drain(),'done')
+  assert.equal(runs.length,3);assert.equal(r.run.autoUsed,1)
+  const last=JSON.parse(runs[2].prompt.split('\n').at(-1))
+  assert.equal(last.you,'B');assert.equal(last.wakeSource.kind,'member_mention');assert.equal(last.wakeSource.text,question)
+  assert.deepEqual(last.triggers.map(x=>x.kind),['watch','member_mention'])
+  assert.equal(r.messages.at(-1).name,'B')
+})
+
+test('a busy recipient responds after its current turn, without running twice in parallel',async t=>{
+  let finish;const gate=new Promise(resolve=>finish=resolve)
+  const {r,req,runs,drain}=await setup(t,async o=>{
+    const data=JSON.parse(o.prompt.split('\n').at(-1))
+    if(data.you==='A')return '结论。@B，你怎么看？'
+    if(!data.wakeSource){await gate;return '[SILENT]'}
+    return '这是我的回应。'
+  })
+  try{
+    await req('send',{text:'@A @B 并行讨论'});await new Promise(ok=>setImmediate(ok));await req('get')
+    assert.equal(runs.length,2);assert.equal(r.run.status,'running');assert.equal(r.inboxes[r.members[1].id][0].kind,'member_mention')
+  }finally{finish()}
+  assert.equal(await drain(),'done');assert.equal(runs.length,3);assert.equal(r.messages.at(-1).name,'B')
+})
+
+test('mentions distinguish Chinese narration and negative instructions from immediate requests',()=>{
+  const r=createRoom('w',initial),[a,b]=r.members
+  for(const s of ['@B 别回复','@B，不用回复','@B 不要处理','@B 说到这个问题','@B 建议先看数据','我需要@B的意见吗？'])assert.deepEqual(extractMemberMentions(r,s,a.id),[],s)
+  for(const s of ['我需要@B帮忙','我想让@B解释一下'])assert.deepEqual(extractMemberMentions(r,s,a.id),[b.id],s)
+})
+test('manual and confirm mentions cannot be preempted by a matching watch',async t=>{
+  for(const auto of ['manual','confirm']){
+    const {req,r,drain,runs}=await setup(t,(o,i)=>{
+      if(i===1){o.onTool('watch',{kind:'member',target:'A',repeat:true});return '[SILENT]'}
+      return i===2?'@B 请回应':'收到'
+    })
+    await req('send',{text:'@B 关注 A'});await drain();await req('settings',{patch:{auto}})
+    await req('send',{text:'@A 问题'});assert.equal(await drain(),auto==='manual'?'done':'paused');assert.equal(runs.length,2)
+    if(auto==='confirm'){
+      await req('invite',{id:r.invites.at(-1).id,accept:true});await drain();assert.equal(runs.length,3)
+    }
+  }
+})
+test('file notification wakes a waiting member; cancelling collection exits that input mode',async t=>{
+  const {req,r,drain,runs}=await setup(t,(o,i)=>{
+    if(i===1){o.onTool('watch',{kind:'file',once:true});o.onTool('wait',{target:'B',label:'结果'});return '[SILENT]'}
+    return '已收到文件'
+  },{references:()=>[{id:'fixture',name:'a.md',kind:'reference',path:'a.md'}]})
+  await req('setSendMode',{mode:'collect'});await req('collect',{text:'资料'});await req('cancelCollect');assert.equal(r.sendMode,'')
+  await req('send',{text:'@A 等待'});assert.equal(await drain(),'waiting');await req('shareReference',{path:'a.md'});await drain()
+  assert.equal(runs.length,2);assert.equal(r.messages.at(-1).text,'已收到文件')
+})
 test('concurrent watch catches sibling reply published before silent watcher finishes registering', async t => {
   let releaseA
   const gateA = new Promise(ok => { releaseA = ok })

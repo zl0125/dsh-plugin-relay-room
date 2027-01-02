@@ -129,7 +129,7 @@ export function activeJobWatches(r) {
 
 export function createJobWatchRecord({ room, member, run, cwd, args = {}, kind = 'watch_job', now = Date.now() }) {
   ensureJobWatches(room)
-  check(member.canWatch !== false, '当前成员未开启事件关注与后台监听权限')
+  check(room.settings?.allowWatch!==false && member.canWatch !== false, '群或当前成员未开启事件关注与后台监听权限')
   check(activeJobWatches(room).length < MAX_ACTIVE_JOB_WATCHES, `单群最多同时保留 ${MAX_ACTIVE_JOB_WATCHES} 个活跃后台监听`)
 
   let wakeTarget = member

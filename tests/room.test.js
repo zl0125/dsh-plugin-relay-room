@@ -69,6 +69,8 @@ test('recent, deep and adaptive history obey visibility, reserve and native repl
   recordSync(m,deep,1);settings(r,{syncMode:'delta'});assert.deepEqual(build().delivered,[4])
   assert.equal(build('v2').stats.recovering,true);assert.deepEqual(build('v2').delivered,[3,4])
   const low=build('v2',31000);assert.equal(low.stats.limit,0);assert.match(low.prompt,/current/)
+  recordSync(m,build('v2'),2);settings(r,{recent:30})
+  assert.ok(build('v2').delivered.includes(2),'上代已读范围不能吞掉本代尚未补齐的历史')
   settings(r,{adaptive:false});assert.equal(build().stats.limit,100000)
 })
 test('lookup filters before pagination, follows renamed authors, and counts only complete text',()=>{
@@ -267,6 +269,29 @@ test('manual pause immediately cancels all live turns, drops late output and res
   await req('control',{command:'resume'});assert.equal(await end(),'done');assert.equal(runs.length,4)
   assert.equal(r.messages.filter(m=>m.text==='已继续').length,2)
 })
+test('paused handoffs bind current request, quote and display to each recipient',async t=>{
+  let release;const gate=new Promise(ok=>release=ok)
+  const {req,r,end,runs}=await setup(t,(o,i)=>{o.prepared=o.prepareContext({});return i===1?gate:'ok'})
+  await req('opinion',{text:'First'});await req('opinion',{text:'Second'})
+  await req('send',{text:'@A work'});await end();await req('control',{command:'pause'});release('late');await end()
+  await req('send',{text:'@B ReviewSecond',replyTo:2});await req('send',{text:'@A ReviewFirst',replyTo:1})
+  await req('control',{command:'resume'});assert.equal(await end(),'done');assert.equal(runs.length,3)
+  for(const o of runs.slice(1)){
+    const d=JSON.parse(o.prepared.split('\n').at(-1)),label=d.you==='B'?'Second':'First'
+    assert.equal(d.currentRequest.text,'Review'+label);assert.equal(d.quote.text,label);assert.equal(o.display.text,d.currentRequest.text)
+  }
+})
+test('muting live member suppresses late publication; expired goal refuses followup before accepting it',async t=>{
+  let release;const gate=new Promise(ok=>release=ok)
+  const {req,r,end,runs}=await setup(t,()=>gate)
+  try{
+    await req('goalSave',{revision:0,objective:'测试过期',strategy:'auto',turns:3,minutes:1});await req('goalStart',{revision:1,confirmed:true});await end()
+    await req('member',{id:r.members[0].id,patch:{muted:true}});assert.ok(runs[0].signal.aborted)
+    const now=Date.now;try{const expired=r.run.deadline+10;Date.now=()=>expired;await assert.rejects(req('send',{text:'@B LATE'}),/已到期/)}finally{Date.now=now}
+    assert.ok(!r.messages.some(x=>x.text==='LATE'))
+  }finally{release('finish');await end()}
+  assert.ok(!r.messages.some(x=>x.author===r.members[0].id));assert.equal(r.messages.at(-1).name,'B')
+})
 test('live policy reductions fence native and Relay operations, including writers queued before revocation',async t=>{
   for(const mode of ['chat','inspect','instruction','queued']){
     let release,releaseB,writes=0
@@ -350,6 +375,22 @@ test('same workspace writer queue resumes automatically and skips stopped rooms'
     await call(rooms[1],'control',{command:'stop'})
   }finally{release()}
   await new Promise(ok=>setImmediate(ok));assert.equal(calls.length,2);assert.equal(calls[1].sessionId,rooms[2].members[0].sessionId)
+})
+test('handoff accepts a quoted message plus recipients without treating quoted mentions as recipients',async t=>{
+  const {r,req,end,runs}=await setup(t,()=> '收到')
+  await req('opinion',{text:'原消息提到了 @A，请判断是否合理？'})
+  await req('send',{text:'@B ',replyTo:1,fileIds:[],attachments:[]})
+  assert.equal(await end(),'done');assert.equal(runs.length,1)
+  assert.equal(runs[0].sessionId,r.members[1].sessionId)
+  assert.equal(r.messages[1].replyTo,1);assert.match(r.messages[1].text,/回应.*#1/)
+  assert.equal(JSON.parse(runs[0].prompt.split('\n').at(-1)).quote.text,r.messages[0].text)
+  assert.equal(route(r,{text:'@B 请复查',replyTo:1}).text,'请复查')
+  assert.deepEqual(route(r,{text:'＠A、＠B ',replyTo:1}).ids,r.members.map(m=>m.id))
+  assert.throws(()=>route(r,{text:'@B'}),/空消息/)
+  assert.throws(()=>route(r,{text:'',replyTo:1}),/空消息/)
+  await req('add',{member:{name:'C'}})
+  await assert.rejects(req('send',{text:'@C ',replyTo:1}),/无权查看引用/)
+  assert.equal(runs.length,1)
 })
 test('route @ anywhere in human message, remove duplicates, ignore code/quotes/emails/escaped @, and honor ACL',()=>{
   const r=createRoom('w',initial)
@@ -679,8 +720,16 @@ test('workspace move repairs split anchors, resumes interrupted moves and preser
   headers.set('side',{id:'side',cwd:ws[0].path,parentSession:room.members[0].sessionId,origin:'side'})
   await assert.rejects(call('movePreview'),/不支持移动/)
   assert.deepEqual((await call('movePreview',{restore:true})).pendingIds,[room.anchorId]);headers.delete('side')
-  const p=await call('movePreview');assert.equal(p.pendingIds.length,2)
-  const req={ids:p.ids,confirmed:true},plan=await call('moveStart',req)
+  const back=await call('movePreview',{restore:true})
+  const restore={restore:true,ids:back.ids,confirmed:true}
+  const reverting=await call('moveStart',restore)
+  await assert.rejects(call('moveFinish',{...restore,...reverting}),/未到达/)
+  locate(room.anchorId,ws[0]);const restored=await call('moveFinish',{...restore,...reverting})
+  assert.equal(restored.workspaceMove,undefined);assert.equal(restored.workspaceId,'old')
+  assert.deepEqual(restored.files.map(f=>store.getFile('old',room.id,f).toString()),['source','b'])
+  const p=await call('movePreview',{rev:restored.rev});assert.equal(p.pendingIds.length,3)
+  const req={ids:p.ids,confirmed:true},plan=await call('moveStart',{...req,rev:restored.rev})
+  locate(room.anchorId,ws[1])
   locate(plan.pendingIds[0],ws[1]);await assert.rejects(call('moveFinish',{...req,...plan}),/未到达/)
   await assert.rejects(call('dissolvePreview'),/迁移/)
   assert.equal(store.load('old',room.id).workspaceMove.target,'new')
@@ -958,14 +1007,14 @@ test('member management selects the live native model and effort without cancell
   const [a,b]=room.members;ws.sessionIds.push(room.anchorId,a.sessionId,b.sessionId)
   const call=(action,data={})=>api.rpc({action,workspaceId:'w',roomId:room.id,rev:room.rev,opId:crypto.randomUUID(),...data})
   await call('send',{text:'@A hello'});await new Promise(ok=>setImmediate(ok))
-  const select=data=>call('selectMemberModel',{id:a.id,sessionId:a.sessionId,generation:a.generation,provider:'b',model:'two',...data})
+  const select=data=>call('selectMemberModel',{id:a.id,sessionId:a.sessionId,generation:a.generation,provider:'b',model:'two',modelEpoch:0,...data})
   await assert.rejects(select({sessionId:b.sessionId}),/会话已变化/)
   await assert.rejects(select({generation:99}),/会话已变化/)
   await assert.rejects(select({effort:'bad'}),/推理强度不可用/)
   blocked=true;await assert.rejects(select({}),/模型未授权/);blocked=false
   assert.equal(selections.length,0)
   const switched=await select({opId:'pick'});assert.equal(switched.run.status,'running')
-  await select({opId:'pick'});await select({effort:'high'})
+  await select({opId:'pick'});await assert.rejects(select({effort:'high'}),/模型已被更改/);await select({effort:'high',modelEpoch:1})
   assert.deepEqual(selections,[{provider:'b',model:'two'},{provider:'b',model:'two',reasoningEffort:'high'}])
   release();await new Promise(ok=>setImmediate(ok));const final=await call('get')
   assert.equal(final.messages.at(-1).text,'原请求正常结束');assert.equal(final.members[0].model,'two');assert.equal(final.members[0].effort,'high');assert.equal(final.members[1].model,'one')
@@ -1196,6 +1245,18 @@ test('one open avatar and group turns refresh the same directory without waking 
   await native.dispose()
 })
 
+test('template replacement preserves restrictions and live reuse prefers actual model and effort',async t=>{
+  let room,turn=0
+  const store={list:()=>[{id:'w',enabled:true,rooms:room?[room]:[]}],save(_,r){room=r;r.rev++},cwd:()=>'/test',dispose(){},templates:()=>[{id:'mixed',members:[{name:'Audit',toolPolicy:'chat',canInvite:false,canEditInfo:false},{name:'Writer',toolPolicy:'inspect'}]}]}
+  const api=createEngine(store,{models:async()=>[{provider:'p',model:'one',default:true,efforts:['high']},{provider:'q',model:'two',efforts:[]}],memberRoute:()=>({provider:'p',model:'one',reasoningEffort:'high'}),dispose(){}},async r=>'relay-room-nav-'+r.id)
+  t.after(()=>api.dispose());const call=(input,text='创建群聊')=>api.launch({sessionId:'root',workspaceId:'w',input,text,turn:++turn,validate(){}})
+  const base={action:'create',templateId:'mixed',name:'fixture'}
+  assert.deepEqual((await call(base)).members.map(m=>m.model),['one','two'])
+  const plan=await call({...base,members:[{replace:'Audit',provider:'q',model:'two'}]});await call({action:'confirm'},plan.phrase)
+  const a=room.members[0];assert.equal(a.toolPolicy,'chat');assert.equal(a.canInvite,false);assert.equal(a.canEditInfo,false)
+  a.fresh=false;const clone=await call({action:'create',reuseRoomId:room.id,name:'clone'})
+  assert.equal(clone.members[0].model,'one');assert.equal(clone.members[0].effort,'high')
+})
 test('ordinary structured plans require a separate human confirmation bound to session and workspace',async t=>{
   let room
   const api=createEngine({list:()=>[{id:'w',enabled:true,rooms:room?[{id:room.id,name:room.name}]:[]}],save(ws,r){room=r;r.rev++},cwd:()=>'/test',dispose(){}},{models:async()=>[{provider:'p',model:'m'}],async run(){return {text:'[PASS]'}},dispose(){}},async r=>'relay-room-nav-'+r.id)
@@ -1339,6 +1400,75 @@ test('ordinary Session launcher follows active agent preset projection and live 
   hostEvents.get('session/event')(live.session,{type:'agent-preset/selected',data:{agentPreset:'relay-room'}})
   assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_create'),false)
   assert.equal(toolsById.get(live.id).some(x=>x.name==='relay_room_send'),false)
+})
+test('member Relay tools survive filtered roots, PTC, preset selection and same-id resume without leaking to other scopes',async t=>{
+  const rid=crypto.randomUUID(),mid=crypto.randomUUID(),id=`relay-dm-${rid}-${mid}-1-main`,anchor=`relay-room-nav-${rid}`
+  const events=new Map(),route={provider:'p',model:'m'},web={name:'web_search',host:'independent'},ptc={name:'run_code',host:'independent'}
+  let agent,cleanup,mode='chat',allow=false
+  const make=()=>{
+    let overlay,turn=0
+    const defs=new Map(),hooks=new Map(),session={id,header:{agentPreset:'chat',cwd:'w'},readEvents:async()=>[]}
+    const dynamic=[]
+    const root={getAll:()=>mode==='ptc'?[ptc]:mode==='chat'?[web]:mode==='filtered'?dynamic:[web,...defs.values()],get:name=>root.getAll().find(t=>t.name===name)}
+    const tools={register(tool){assert.ok(!defs.has(tool.name));defs.set(tool.name,tool);return ()=>defs.delete(tool.name)},guard:()=>()=>{},restrict:()=>()=>{},
+      getAll:scope=>(overlay||root).getAll(scope),get:(name,scope)=>(overlay||root).get(name,scope),
+      setHosts(view){assert.ok(!overlay);const off=view.include(root);overlay=view;return ()=>{off();overlay=null}}}
+    const a={id,session,status:'idle',inbox:{nextTurn:[],nextStep:[]},model:{current:()=>route},defs,hooks,dynamic,
+      ctx:{tools,effect:fn=>fn(),on(k,f){hooks.set(k,f);return ()=>hooks.delete(k)}},
+      followup(msg){this.msg=msg},async whenIdle(){
+        turn++;const messages=[this.msg],emit=(type,data,seq)=>hooks.get('session/event')(session,{type,data,seq})
+        await hooks.get('agent/pre-step')({turn,messages,modelSelection:route},async()=>({kind:'enter',messages}));emit('user/message',this.msg,1)
+        assert.ok(!defs.has('relay_room_private')&&!defs.has('relay_room_templates'))
+        const tool=mode==='ptc'&&allow?defs.get('relay'):tools.get('relay',a)
+        assert.ok(tool);assert.equal(tools.getAll(a).includes(tool),mode!=='ptc'||!allow)
+        if(mode==='ptc'&&allow){
+          allow=false
+          const step=await hooks.get('agent/pre-step')({turn,messages:[],modelSelection:route},async()=>({kind:'enter',messages:[]}))
+          assert.equal(step.kind,'enter');assert.equal(tools.get('relay',a),tool)
+          assert.ok(tools.getAll(a).includes(tool))
+        }
+        assert.ok(!tool.parameters.properties.action.enum.includes('write'))
+        if(mode==='chat'||mode==='filtered')assert.equal(tools.get('relay',{}),undefined)
+        if(mode!=='ptc'||!allow)assert.deepEqual(JSON.parse(await tool.execute({action:'members',args:{}},{name:'relay',definition:tool,agent:a,signal:new AbortController().signal})),['A','B'])
+        emit('assistant/message',{turn,message:{source:route,content:[{type:'text',text:'ok'}]}},2);emit('turn/end',{turn,reason:{kind:'completed'}},3)
+      }}
+    return a
+  }
+  agent=make()
+  const ctx={agents:{get:()=>agent,list:()=>[agent]},on(k,f){events.set(k,f);return ()=>events.delete(k)},effect(fn){cleanup=fn()},
+    agentPresets:{presetForSession:()=>mode},workspaceRegistry:{get:()=>({path:'w',sessionIds:[id,anchor]}),archivedSessionIds:[]},workingDirectory:{get:()=> 'w',host:()=>null},
+    sessionPersistence:{stat:async()=>({header:agent.session.header})},modelController:{catalog:async()=>({default:route,groups:[{id:'p',models:[{id:'m'}]}]})},attachments:{admitPromptContent:async x=>x}}
+  const api=createNative(ctx);api.bindHost({privateTool:()=>['A','B'],templateTool:()=>({templates:[]})});t.after(()=>{cleanup();return api.dispose()})
+  for(mode of ['chat','standard','minimal','cordis','drama','learning','qa','filtered','ptc','ptc','chat']){
+    events.get('session/event')(agent.session,{type:'agent-preset/selected'})
+    const tools=agent.ctx.tools
+    const names=()=>tools.getAll(agent).map(t=>t.name)
+    if(mode==='ptc'){assert.deepEqual(names(),['run_code']);allow=!agent.ptcSeen;agent.ptcSeen=true}
+    else {allow=mode==='filtered';assert.ok(names().includes('relay_room_private')&&names().includes('relay_room_templates'))}
+    if(mode==='filtered'){
+      for(let i=0;i<2;i++){
+        const item={name:'hot_reload',revision:i};agent.dynamic[0]=item;agent.hooks.get('tools/change')();await Promise.resolve()
+        assert.equal(tools.get(item.name,agent),item);assert.ok(names().includes('relay_room_private'))
+      }
+    }
+    if(mode==='chat')assert.deepEqual(names(),['web_search','relay_room_private','relay_room_templates'])
+    const before=names()
+    const p=agent.defs.get('relay_room_private')
+    assert.deepEqual(JSON.parse(await p.execute({action:'members',args:{}},{name:p.name,agent,definition:p,signal:new AbortController().signal})),['A','B'])
+    await api.run({sessionId:id,ownerId:`${rid}:${mid}`,parentSession:anchor,workspaceId:'w',cwd:'w',prompt:'hello',requestId:crypto.randomUUID(),mode:allow?'project':'chat',nativeTools:()=>allow,onTool:()=>['A','B']})
+    assert.deepEqual(names(),before)
+  }
+  const old=agent;agent=make();events.get('agent/created')({agent});events.get('agent/disposed')({agent:old})
+  assert.equal(old.defs.size,0);assert.equal(agent.defs.size,2)
+  events.get('agent/disposed')({agent});assert.deepEqual(agent.ctx.tools.getAll(agent),[web])
+  const resumed=[];ctx.agents.get=()=>undefined;ctx.agentPresets.mount=async()=>{}
+  ctx.agents.resume=async({resumeSessionId,setup})=>{
+    assert.equal(resumeSessionId,id);agent=make();ctx.agents.get=()=>agent
+    await setup(agent.ctx,agent);events.get('agent/created')({agent});resumed.push(agent)
+    return {agent,dispose(){events.get('agent/disposed')({agent});ctx.agents.get=()=>undefined}}
+  }
+  for(let i=0;i<2;i++)await api.run({sessionId:id,ownerId:`${rid}:${mid}`,parentSession:anchor,workspaceId:'w',cwd:'w',prompt:'hello',requestId:crypto.randomUUID(),mode:'chat',nativeTools:()=>false,onTool:()=>['A','B']})
+  assert.equal(resumed.length,2);assert.notEqual(resumed[0],resumed[1]);assert.ok(resumed.every(a=>!a.defs.size))
 })
 test('native Relay Room member Session exposes a guarded private relay tool for the same Session',async()=>{
   const roomId='11111111-1111-4111-8111-111111111111',memberId='22222222-2222-4222-8222-222222222222'
@@ -1836,17 +1966,17 @@ test('relay_room_templates tool is exposed to ordinary and other non-internal se
   const api=createEngine(store,native,async r=>'relay-room-nav-'+r.id)
   native.setTemplateHandler(api.templateTool)
   t.after(async()=>{await api.dispose();store.dispose();fs.rmSync(dir,{recursive:true,force:true})})
-  // Ordinary, member DM, and subagent/branched sessions all get relay_room_templates; nav anchor does not
+  // Child agents cannot administer the user's persistent templates.
   const ordTool=ordinary._tools.find(x=>x.name==='relay_room_templates')
   const dmTool=dm._tools.find(x=>x.name==='relay_room_templates')
   const subTool=subagent._tools.find(x=>x.name==='relay_room_templates')
-  assert.ok(ordTool);assert.ok(dmTool);assert.ok(subTool)
+  assert.ok(ordTool);assert.ok(dmTool);assert.equal(subTool,undefined)
   assert.equal(nav._tools.some(x=>x.name==='relay_room_templates'),false)
-  // Execute list and save from ordinary and subagent sessions
+  // Execute list and save from ordinary and member sessions.
   const listed=JSON.parse(await ordTool.execute({action:'list'},{agent:ordinary,name:ordTool.name,definition:ordTool,signal:new AbortController().signal}))
   assert.equal(listed.templates.length,5)
   assert.equal(listed.models[0].model,'gpt-6.3-astra')
-  const created=JSON.parse(await subTool.execute({action:'save',template:{name:'AI设计模板',desc:'由对话设计',members:[{name:'架构师',provider:'openai-codex',model:'gpt-6.3-astra',effort:'high',hint:'审架构'},{name:'测试官',hint:'查边界'}]}},{agent:subagent,name:subTool.name,definition:subTool,signal:new AbortController().signal}))
+  const created=JSON.parse(await dmTool.execute({action:'save',template:{name:'AI设计模板',desc:'由对话设计',members:[{name:'架构师',provider:'openai-codex',model:'gpt-6.3-astra',effort:'high',hint:'审架构'},{name:'测试官',hint:'查边界'}]}},{agent:dm,name:dmTool.name,definition:dmTool,signal:new AbortController().signal}))
   assert.equal(created.saved.name,'AI设计模板')
   assert.equal((await api.rpc({action:'templates'})).some(x=>x.name==='AI设计模板'),true)
   // Invalid model is rejected

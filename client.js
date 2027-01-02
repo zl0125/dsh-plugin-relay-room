@@ -263,7 +263,7 @@ window.__ModuleLoader__.load({
       canAddMemory:'允许通过 memory_add 将关键结论、规范或待办写入共享群记忆（需先开启「群管理总开关」才生效）。',
       defaultPolicy:'群内新消息默认允许的工具上限；实际权限取群默认、本条上限与成员个人上限三者中最严格项。',
       auto:'控制成员之间互相 @ 或邀请接力的执行方式：自动放行、每次由你确认，或仅限人类亲自召集。',
-      allowWatch:'群总开关：是否允许成员登记 watch 关注后续发言、文件变更或独立作答结束。',
+      allowWatch:'控制成员事件关注和后台监听。关闭会取消现有关注与监听，不会终止独立后台进程。',
       allowDelegate:'群总开关：是否允许成员之间派发正式任务（delegate）并追踪交付。',
       allowReview:'群总开关：是否允许成员提交具名成果（outcome）并进行复查（review）与返工流转。',
       allowMemberManage:'群管理总开关：开启后，成员权限中勾选的群目标、公告、主题与群记忆能力才会生效。',
@@ -2025,7 +2025,8 @@ window.__ModuleLoader__.load({
           add(models.find(m=>m.default)||models[0]);
           for(const m of models)if(!usedProviders.has(m.provider))add(m);
           for(const m of models)if(!usedKeys.has(keyOf(m)))add(m);
-          while(picked.length<count)picked.push(picked[picked.length%Math.max(1,picked.length)]||models[0]);
+          const distinct=picked.length;
+          while(picked.length<count)picked.push(picked[picked.length%distinct]);
           return picked;
         }
         function templateMember(m,route){
@@ -2113,7 +2114,9 @@ window.__ModuleLoader__.load({
               await Promise.allSettled(activeMembers.filter(m=>!m.fresh&&m.sessionId).map(m=>ctx.sessions.refreshProjections(m.sessionId)));
               const projections=ctx.sessions.list.getSnapshot().projectionsBySession;
               for(const m of activeMembers){
-                const current=!m.fresh&&projections[m.sessionId]?.values?.agentPreset;
+                const values=!m.fresh&&projections[m.sessionId]?.values;
+                const current=values?.agentPreset,route=values?.modelSelection?.next;
+                if(route?.provider&&route.model)Object.assign(m,{provider:route.provider,model:route.model,effort:route.reasoningEffort||''});
                 if(typeof current==='string'&&current)m.agentPreset=current;
               }
               if(!activeMembers.length)throw Error('该群当前没有可复用的有效成员');
@@ -2482,6 +2485,7 @@ window.__ModuleLoader__.load({
             queue(old=>[...old,...added]);box.current?.focus();
           }
           composerApi.current={
+            keyId,
             mention,pickHandle,stage,setPolicy,expand,
             focus:()=>box.current?.focus(),
             closePicker:()=>{if(picking){expand(false);return true}return false},
@@ -2540,6 +2544,7 @@ window.__ModuleLoader__.load({
               if(sent){resetOptions();if(drafts.get(keyId)===prior)change('');onSent(true)}
               return;
             }
+            if(collecting&&reply)return fail('暂存不包含引用，请先开始讨论或取消暂存再交接。');
             sending.current=true;setStaging('准备发送…');setSendError('');
             let value;
             try{
@@ -2595,7 +2600,7 @@ window.__ModuleLoader__.load({
               btn('开始讨论',startCollected,'solid',busy||live),
               btn('取消暂存',()=>act('cancelCollect'),'bare danger',busy)),
             r.archived?btn('解除归档',()=>act('settings',{patch:{archived:false}}),'',busy):div('compose',
-              reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null))),
+              reply&&row(sub('引用 #'+reply),ib('close','取消引用',()=>quote(null)),pub&&!collecting&&!opinionOnly&&leadingHandles.length>0&&!rest.trim()&&!files.length&&!queued.length&&sub('发送后请所选成员阅读并回应这条引用，可补充具体要求。')),
               pub&&div('chips',...files.map(k=>btn((fileById.get(k)?.name||'附件')+' ×',()=>attach(toggle(files,k)),'sel',busy,{key:k}))),
               !picking&&showSuggestions&&div('row suggest',...['all',...members.map(m=>m.handle)].filter(s=>s.toLowerCase().includes(query)).map(s=>btn('@'+s,()=>{change(text.slice(0,-suggestions[1].length-1)+'@'+s+' ');box.current.focus()},'bare accent',false,{key:s})),
                 ...r.files.filter(f=>f.name.toLowerCase().includes(query)).slice(-8).map(f=>btn('文件 · '+f.name,()=>{attach([...new Set([...files,f.id])]);change(text.slice(0,-suggestions[1].length-1));box.current.focus()},'bare',false,{key:f.id}))),
@@ -2694,7 +2699,12 @@ window.__ModuleLoader__.load({
             quote:seq=>{quote(seq);composerApi.current?.focus()},
             pin:seq=>act('pin',{seq}),
             remember:seq=>{rememberFrom(seq);open('memory')},
-            delegate:seq=>{quote(seq);if(opinionOnly)setSendMode('');composerApi.current?.expand('members');composerApi.current?.focus()},
+            delegate:async seq=>{
+              if(r.collecting)return fail('请先开始讨论或取消已有暂存，再交给成员。');
+              if((opinionOnly||collectChecked)&&!await setSendMode(''))return;
+              if(composerApi.current?.keyId!==key)return;
+              quote(seq);composerApi.current?.expand('members');composerApi.current?.focus();
+            },
             sharePublic:async m=>{if(await confirm('公开这条单聊消息？',m.text))act('share',{seq:m.seq},'已发布至群聊')},
             shareImage:async(imgName,base64)=>{if(await confirm('公开保存这张图片？',imgName+' · 群成员可查询和对比该副本。'))await act('shareReference',{image:{name:imgName,base64}},'已保存至群文件')},
             upload,view,
@@ -3058,7 +3068,7 @@ window.__ModuleLoader__.load({
             if(!route||disabled||pending||(route===current&&effort===(person.effort||'')))return;
             setPending(true);
             try{
-              await act('selectMemberModel',{id:person.id,sessionId:person.sessionId,generation:person.generation,provider:route.provider,model:route.model,effort},'已同步到成员会话');
+              await act('selectMemberModel',{id:person.id,sessionId:person.sessionId,generation:person.generation,modelEpoch:person.modelEpoch||0,provider:route.provider,model:route.model,effort},'已同步到成员会话');
             }finally{setPending(false)}
           };
           const efforts=current?.efforts||[];

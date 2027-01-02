@@ -144,7 +144,7 @@
             if(!route||disabled||pending||(route===current&&effort===(person.effort||'')))return;
             setPending(true);
             try{
-              await act('selectMemberModel',{id:person.id,sessionId:person.sessionId,generation:person.generation,provider:route.provider,model:route.model,effort},'已同步到成员会话');
+              await act('selectMemberModel',{id:person.id,sessionId:person.sessionId,generation:person.generation,modelEpoch:person.modelEpoch||0,provider:route.provider,model:route.model,effort},'已同步到成员会话');
             }finally{setPending(false)}
           };
           const efforts=current?.efforts||[];
