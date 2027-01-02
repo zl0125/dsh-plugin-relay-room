@@ -1,5 +1,6 @@
 // New members own normal root Sessions. Existing side Sessions stay readable.
 import {memberFiles} from './member-files.js'
+import path from 'node:path'
 import {manageKeys} from './room.js'
 const managementFields=Object.fromEntries(manageKeys.map(k=>[k,{type:'boolean'}]))
 const sessionGoals=['create_goal','update_goal','get_goal']
@@ -62,12 +63,22 @@ const hasPending = agent => agent.inbox.nextTurn.length > 0 || agent.inbox.nextS
 const contextKinds=new Set(['agent-instructions','runtime-context','ptc-mode','skill-catalog','time-context','tool-registry','agent-preset','working-directory-context','compaction','session-checkpoint'])
 // Only known host-generated context, never arbitrary notices or queued input.
 const contextForms=new Map([
+  ['tool-jobs','notice'],['action-cards','notice'],['timeline-priority','notice'],
   ['model-selection','notice'],['repeat-tool-reminder','notice'],['plan-mode','notice'],
   ['todo-reminder','snapshot'],['latest-reminder','snapshot'],['tmux-context','snapshot'],
   ['cua-held-inputs','notice'],['cua-inputs-released','notice'],['cua-activity','notice'],
 ])
 const contextOnly=({source})=>contextKinds.has(source?.kind)||
+  source?.kind==='user-approval'||source?.kind==='working-directory'||
+  (source?.kind==='compact-checkpoint'&&!!source.compactionId)||
   (contextForms.has(source?.kind)&&contextForms.get(source.kind)===source.form)
+// Passive host notices do not wake an idle Session. Never drain its inbox ourselves.
+const blockingInput=agent=>agent.inbox.nextTurn.length>0||agent.inbox.nextStep.some(m=>!contextOnly(m))
+const stepContext=({source:s})=>isPluginContext({source:s})||
+  (s?.kind==='skill-invocation'&&s.form==='instructions'&&!!s.name)||
+  (s?.form==='recall'&&s.version===1&&((s.kind==='plugin-reference'&&s.packages?.length)||(s.kind==='session-reference'&&s.references?.length)))
+const separateInput=({source:s})=>['schedule','session-auto-resume','goal','tool-goal'].includes(s?.kind)||
+  (s?.kind==='team-message'&&!!s.senderId&&!!s.teamId&&!!s.messageId)
 // DSH Session V4 host plugins (e.g. windows-computer-use working-anchor/recall, dsh-pua)
 // append step-level context messages via agent/pre-step under `plugin:<name>`.
 // They can never commit a delivery, start/jump a turn, or authorize room tools by themselves.
@@ -115,6 +126,8 @@ export function classifyFailure(code, message, meta = {}) {
   } else if (upper === 'STATE_CONFLICT') {
     kind = 'conflict'; title = '会话状态冲突'
     summary = raw || '成员会话出现状态冲突，已停止发布；请核对会话状态后重试或跳过该成员。'
+  } else if (upper==='MODEL_INVALID'||upper==='PRESET_UNAVAILABLE'||upper==='SESSION_ARCHIVED'||upper==='WORKSPACE_CHANGED'||upper==='SESSION_QUEUED') {
+    kind='unavailable'; title=({MODEL_INVALID:'模型配置不可用',PRESET_UNAVAILABLE:'会话模式不可用',SESSION_ARCHIVED:'成员会话已归档',WORKSPACE_CHANGED:'工作区绑定已变化',SESSION_QUEUED:'成员会话有待处理输入'})[upper];summary=raw
   } else if (/正忙|已被占用|待处理输入/u.test(raw)) {
     kind = 'busy'; title = '成员私聊正忙'
     summary = '该成员私聊会话正忙或存在待发送输入，请等待空闲或处理完私聊输入后点击重试。'
@@ -464,6 +477,45 @@ async function checkHistory(session, ownerId, requestId) {
   }
 }
 
+// DSH appends workspace/changes before registering its in-memory summary.
+// Copy only public workspace metadata after idle, before releasing the handle.
+function changePath(root, value) {
+  if(typeof value!=='string'||!value||value.length>2048||/[\x00-\x1f]/.test(value))return
+  const rel=path.relative(root,path.resolve(root,value)).replaceAll('\\','/')
+  if(!rel||path.isAbsolute(rel)||rel.includes(':')||rel.split('/').some(p=>/^(?:\.\.|\.git|\.dsh|\.relay-room|\.ssh|\.aws|\.gnupg|\.env(?:\..*)?|\.credentials.*|\.npmrc|\.hg|\.svn|.*\.asar|.*\.(?:pem|key|pfx|p12)|id_rsa|id_ed25519)$/i.test(p)))return
+  return rel
+}
+async function captureChanges(ctx, options, state, output) {
+  const {sessionId,cwd,signal}=options
+  const service=ctx.get?.('workspaceChanges')
+  const source=service?.summary(sessionId,output.changeSeq)
+  if(!source || source.turn!==state.changeTurn || source.cwd!==cwd || !Array.isArray(source.files))return
+  const files=[], details={}
+  const summary={turn:source.turn,files,total:0,added:0,deleted:0,partial:source.total>source.files.length}
+  let remaining=32768, attempts=0
+  const timeout=AbortSignal.timeout(750), readSignal=AbortSignal.any([signal,timeout])
+  for(const [index,f] of source.files.entries()){
+    const rel=changePath(cwd,f.path)
+    if(!rel||files.length>=100||!Number.isSafeInteger(f.added)||!Number.isSafeInteger(f.deleted)){summary.partial=true;continue}
+    const file={path:rel,display:rel,index,added:f.added,deleted:f.deleted,binary:!!f.binary,oversized:!!f.oversized}
+    files.push(file);summary.total++;summary.added+=f.added;summary.deleted+=f.deleted
+    // Never archive arbitrary concurrent workspace edits or binary payloads.
+    if(file.binary||file.oversized||!state.edited?.has(rel)||!service.diff||readSignal.aborted||attempts>=6||remaining<256||f.added+f.deleted>300)continue
+    attempts++
+    try{
+      const diff=await service.diff(sessionId,output.changeSeq,index,readSignal)
+      if(diff?.kind!=='text'||diff.path!==f.path||!Array.isArray(diff.hunks))continue
+      const hunks=diff.hunks.map(({oldStart,oldLines,newStart,newLines,lines})=>({oldStart,oldLines,newStart,newLines,lines}))
+      const saved={kind:'text',path:rel,before:!!diff.before,after:!!diff.after,coarse:!!diff.coarse,hunks}
+      const json=JSON.stringify(saved),size=Buffer.byteLength(json)
+      if(size>remaining||/(?:PRIVATE KEY|password|api[_-]?key|access[_-]?token|authorization:|secret\s*[:=])/i.test(json))continue
+      details[index]=saved;remaining-=size
+    }catch{/* Missing or expired comparisons never invalidate the summary. */}
+  }
+  output.changeSummary=summary
+  if(remaining<32768)output.changeDetails=details
+}
+
 function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   const { mode, channel='public', onTool, onDelta, signal } = options
   const scoped = agent.ctx
@@ -497,7 +549,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     return Boolean(entry && entry.callId === exec.callId && entry.step === exec.toolStep)
   }
   const relayDenyReason = exec => {
-    if (!state.started || state.reason || signal.aborted) return '群工具授权已失效（当前成员发言轮次已结束或已取消）[RELAY_DELIVERY_ENDED]'
+    if (!state.started || state.detached || state.reason || signal.aborted) return '群工具授权已失效（当前成员发言轮次已结束或已取消）[RELAY_DELIVERY_ENDED]'
     if (!state.committed) return '群工具授权已失效（当前轮次投递尚未提交）[RELAY_INPUT_NOT_COMMITTED]'
     if (state.invalid) return `群工具授权已失效（${state.invalidReason || '当前会话收到未知外部输入或状态冲突'}）[RELAY_EXTERNAL_INPUT_CONFLICT]`
     const bindErr = bindingIssue()
@@ -560,6 +612,10 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   })
   // Allow trusted run_code / PTC / agy_tool parent calls and release dispatched tokens after execution.
   on('tools/execute', async (exec, next) => {
+    if (!state.independentTurn && exec.agent===agent && exec.name!=='relay' &&
+        !(canAsk && exec.name===ask) && (!nativeAllowed() || signal.aborted || state.invalid || !valid())) {
+      throw Error('工具执行前群聊权限已变化或本轮已取消')
+    }
     if (exec.agent === agent && !exec.parent && (exec.name === 'run_code' || exec.name === 'agy_tool') &&
         typeof exec.token === 'symbol' && exec.toolStep?.declares?.(exec.definition)) {
       programs.set(exec.token, { root: exec.rootCallId, step: exec.toolStep })
@@ -573,10 +629,11 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
   // A persistent native preset can already own the root. Never replace it.
   // Keep the preset's registry intact on ordinary turns. Relay's call-id
   // checks apply only to relay, never to DSH's own tools or nested calls.
-  const nativeAllowed=()=>options.nativeTools?.()===true
+  const nativeAllowed=()=>!state.detached&&options.nativeTools?.()===true
   const ask='ask_user_question'
   const canAsk=channel==='public' && scoped.tools.getAll(agent).some(t=>t?.name===ask)
   if(options.acquireTools||options.checkOperation)on('tools/pre-execute',async(exec,next)=>{
+    if(state.independentTurn)return next()
     if(canAsk && exec.name===ask && exec.agent===agent)return next()
     if(exec.agent!==agent||exec.name==='relay'||['read','glob','grep','read_image'].includes(exec.name))return next()
     const allowed=()=>state.committed&&!state.reason&&!state.invalid&&valid()&&nativeAllowed()&&!signal.aborted&&!exec.signal.aborted
@@ -588,9 +645,10 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     return next()
   })
   keep(scoped.tools.guard(exec => {
+    if(state.independentTurn && exec.name!=='relay')return
     if(sessionGoals.includes(exec.name))return '这是群聊投递，不是本人直接操作。查看群目标用 relay goal，创建或更新用 relay goal_set；无权时用 relay request_human。'
     if(exec.name==='relay')return relayDenyReason(exec) || undefined
-    if(canAsk && exec.name===ask && exec.agent===agent && state.committed && !state.invalid && !state.reason && valid() && !signal.aborted && options.canAsk?.()!==false)return
+    if(canAsk && exec.name===ask && exec.agent===agent && state.committed && !state.detached && !state.invalid && !state.reason && valid() && !signal.aborted && options.canAsk?.()!==false)return
     if(exec.name==='relay_room_private'||exec.agent!==agent||!state.committed||state.invalid||state.reason||signal.aborted||!valid()||!nativeAllowed()){
       if(exec.agent===agent&&exec.name&&exec.name!=='relay_room_private'&&channel==='public'&&mode&&mode!=='project'&&state.committed&&!state.reason&&!state.invalid&&valid()&&!nativeAllowed()){
         const key=`${exec.name} · 已按工具上限拦截`
@@ -599,9 +657,12 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
       return '当前轮次已结束、暂停或限制了原生工具'
     }
   }))
-  keep(scoped.tools.register(tool))
+  const releaseTools=[]
+  const releaseGroupTools=()=>{while(releaseTools.length)releaseTools.pop()()}
+  keep(releaseGroupTools)
+  releaseTools.push(scoped.tools.register(tool))
   // relay is registered locally, not inherited. The mask applies to inherited tools only.
-  keep(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:canAsk?[ask]:[]}))
+  releaseTools.push(scoped.tools.restrict(nativeAllowed()?{deny:sessionGoals}:{allow:canAsk?[ask]:[]}))
   function checkTools() {
     const entries = scoped.tools.getAll(agent)
     const activePreset = ctx.agentPresets?.composedPreset?.(agent.ctx) ?? ctx.agentPresets.presetForSession(agent.session)
@@ -612,16 +673,97 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     msg.source.requestId === options.requestId && state.sent.has(msg.id)
   const isRoster = msg => msg.source?.kind === 'relay-room-roster' && state.rosterIds.has(msg.id)
   const isHumanInput = msg => msg?.source?.kind === 'user'
-  const allowedMessage = msg => ours(msg) || contextOnly(msg) || isPluginContext(msg) || isRoster(msg) || isHumanInput(msg)
+  const questions = new Set()
+  const answer = ({source:s}) => s?.kind==='user-question-reply' && s.outcome==='answered' && questions.has(s.callId)
+  const independent = msg => isHumanInput(msg) || separateInput(msg) ||
+    (msg.source?.kind==='user-question-reply' && !answer(msg) && !!msg.source.callId && msg.source.outcome==='answered')
+  // Once the host consumes unrelated input, freeze the last complete group turn.
+  // Do not capture its successor's streams, files, tools, or assistant messages.
+  const detach = turn => {
+    if (state.detached) return
+    state.detached = true
+    if(state.committed && state.reason?.kind==='completed' && turn===state.turn+1){
+      state.independentTurn=true
+      releaseGroupTools()
+    }
+    state.partial = ''; state.attempt = null
+    onDelta?.(''); options.onActivity?.([])
+  }
+  // A member may run its own DSH subagents. Their messages and settlement
+  // notices are user-role messages in this native Session, but they are not
+  // human input or arbitrary cross-session traffic. Verify the sender is a
+  // descendant of this member before accepting either kind.
+  const subagentSource = msg => {
+    const source = msg?.source
+    return (source?.kind === 'agent-message' && source.form === 'relay') ||
+      (source?.kind === 'subagent-settled' && source.form === 'notice')
+  }
+  const verifiedSubagents = new Set()
+  const deliveryChildren = new Set()
+  on('subagent/start', ({id,parentSessionId}) => {
+    if (state.committed && !state.detached && !state.reason && id && id!==agent.id && (parentSessionId===agent.id||deliveryChildren.has(parentSessionId))) {
+      verifiedSubagents.add(id); deliveryChildren.add(id)
+    }
+  })
+  const subagentChecks = new Map()
+  const subagentHeader = async id => {
+    try {
+      const live = ctx.agents?.get?.(id)
+      if (live?.session?.header && (live.session.id === id || live.id === id)) return live.session.header
+    } catch {}
+    for(let attempt=0;attempt<2&&!signal.aborted;attempt++)try {
+      const h=(await ctx.sessionPersistence?.stat?.(id,{signal}))?.header
+      if(h && (!h.id||h.id===id))return h
+    } catch { /* A just-released child may still be flushing. */ }
+    return null
+  }
+  const verifySubagentSender = async senderId => {
+    if (typeof senderId !== 'string' || !senderId || senderId === agent.id) return false
+    if (verifiedSubagents.has(senderId)) return true
+    const existing = subagentChecks.get(senderId)
+    if (existing) return existing
+    const check = (async () => {
+      let id = senderId
+      const seen = new Set()
+      while (seen.size < 256 && !signal.aborted) {
+        if (verifiedSubagents.has(id)) return true
+        if (seen.has(id)) return false
+        seen.add(id)
+        const header = await subagentHeader(id)
+        if (!header || header.origin !== 'subagent') return false
+        if (header.parentSession === agent.id) return true
+        if (typeof header.parentSession !== 'string' || !header.parentSession) return false
+        id = header.parentSession
+      }
+      return false
+    })().then(ok => { if (ok) verifiedSubagents.add(senderId); return ok })
+    subagentChecks.set(senderId, check)
+    try { return await check } finally { subagentChecks.delete(senderId) }
+  }
+  const verifySubagentMessages = async messages => {
+    for (const msg of messages || []) {
+      if (!subagentSource(msg)) continue
+      const senderId = msg.source.senderSessionId
+      if (!verifiedSubagents.has(senderId)) await verifySubagentSender(senderId)
+    }
+  }
+  const isOwnSubagentMessage = msg => subagentSource(msg) && verifiedSubagents.has(msg.source.senderSessionId)
+  const allowedMessage = msg => ours(msg) || contextOnly(msg) || stepContext(msg) || isRoster(msg) || independent(msg) || answer(msg) || isOwnSubagentMessage(msg)
   on('agent/inbox/inserted', ({ message }) => {
-    if (isHumanInput(message)) { state.humanInterjected = true; return }
+    if (state.detached || independent(message) || answer(message)) return
+    // Own-subagent traffic is verified asynchronously at the step boundary.
+    // Unknown senders still fail closed there instead of being admitted here.
+    if (subagentSource(message)) return
     if (!ours(message) && !contextOnly(message) && !isRoster(message)) {
       markInvalid(`检测到未知外部输入${sourceTag(message)}`)
     }
   })
+  const historicalChild=msg=>isOwnSubagentMessage(msg)&&!deliveryChildren.has(msg.source.senderSessionId)
+  const pendingNotes=new Map()
   let lastRoster=options.roster,lastSupplement=0
   on('agent/pre-step', async (event, next) => {
     const { messages, turn, modelSelection } = event
+    if (state.detached) return next()
     if (!state.started || state.invalid) {
       markInvalid('群聊投递尚未开始或已失效')
       return { kind: 'reject' }
@@ -631,19 +773,24 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
       markInvalid(bindErr)
       return { kind: 'reject' }
     }
+    await verifySubagentMessages(messages)
+    if (signal.aborted || state.invalid) return {kind:'reject'}
     const badInput = messages.find(m => !allowedMessage(m))
     if (badInput) {
       markInvalid(`当前步骤包含未知外部输入${sourceTag(badInput)}`)
       return { kind: 'reject' }
     }
     if (state.turn == null) {
-      if (!messages.some(m => m.id === state.id)) {
+      if (!messages.some(m => m.id === state.id && ours(m))) {
         markInvalid('首轮投递未命中本次群聊消息')
         return { kind: 'reject' }
       }
-    } else if (state.turn !== turn) {
-      const humanContinuation = state.committed && state.reason?.kind === 'completed' && turn > state.turn && messages.some(isHumanInput)
-      if (humanContinuation) {
+    }
+    if (messages.some(independent) || messages.some(historicalChild) || (state.turn!=null && turn>state.turn && messages.some(m=>m.source?.kind==='tool-jobs') && !messages.some(isOwnSubagentMessage))) {
+      detach(turn)
+    } else if (state.turn != null && state.turn !== turn) {
+      const continuation = state.committed && state.reason?.kind === 'completed' && turn === state.turn+1 && messages.some(m=>isOwnSubagentMessage(m)||answer(m))
+      if (continuation) {
         if (state.final && !state.final.content.some(b => b.type === 'tool-call')) {
           const prevRaw = textOf(state.final)
           const prevText = (channel === 'public' ? publicText(prevRaw) : prevRaw).trim()
@@ -652,12 +799,12 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
         state.turn = turn
         state.reason = null
         state.final = null
-        state.humanInterjected = true
       } else {
         markInvalid(`会话轮次发生非预期跳转（预期 #${state.turn}，实际 #${turn}）`)
         return { kind: 'reject' }
       }
     }
+    if (state.detached) return next()
     if (!modelSelection?.provider || !modelSelection?.model) {
       markInvalid('成员当前模型配置为空或无效（缺少 provider/model）')
       return { kind: 'reject' }
@@ -681,23 +828,27 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
         markInvalid(afterBindErr)
         return { kind: 'reject' }
       }
+      await verifySubagentMessages(decision.messages)
+      if (signal.aborted || state.invalid) return {kind:'reject'}
       const badDecisionMsg = decision.messages.find(m => !allowedMessage(m))
       if (badDecisionMsg) {
         markInvalid(`步骤前置钩子注入了未知外部消息${sourceTag(badDecisionMsg)}`)
         return { kind: 'reject' }
       }
-      if (!messages.every(m => decision.messages.some(x => x.id === m.id))) {
+      if (!messages.every(m => contextOnly(m)||stepContext(m)||decision.messages.some(x => x.id === m.id && (!ours(m)||ours(x))))) {
         markInvalid('步骤前置钩子移除了本轮已提交的输入消息')
         return { kind: 'reject' }
       }
+      if (decision.messages.some(independent)||decision.messages.some(historicalChild)) detach(turn)
     }
-    if(decision.kind==='enter'&&options.currentRoster){
+    if(!state.detached&&decision.kind==='enter'&&options.currentRoster){
       const roster=options.currentRoster()
       const notes=options.supplements?.(lastSupplement)||[]
       if(roster!==lastRoster||notes.length){
         const updated=withRoster(decision,[roster!==lastRoster?roster:'',...notes.map(n=>n.text)].filter(Boolean).join('\n'))
         if(notes.length)lastSupplement=notes.at(-1).seq
         state.rosterIds.add(updated.messages.at(-1).id)
+        if(notes.length)pendingNotes.set(updated.messages.at(-1).id,notes.filter(n=>n.supplement).map(n=>n.seq))
         lastRoster=roster
         return updated
       }
@@ -705,10 +856,15 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     return decision
   })
   on('session/event', (session, { type, data, seq }) => {
-    if (session !== agent.session || !state.started || state.invalid) return
+    if (session !== agent.session || !state.started || state.invalid || state.detached) return
     if (type === 'user/message') {
-      if (contextOnly(data) || isPluginContext(data) || isRoster(data)) return
-      if (isHumanInput(data)) { state.humanInterjected = true; return }
+      if(isRoster(data)){
+        if(pendingNotes.has(data.id))options.onSupplementsCommitted?.(pendingNotes.get(data.id))
+        pendingNotes.delete(data.id);return
+      }
+      if (contextOnly(data) || stepContext(data) || answer(data)) return
+      if (independent(data)||historicalChild(data)) { detach(); return }
+      if (isOwnSubagentMessage(data)) return
       if (!ours(data)) markInvalid(`会话日志写入了未知外部消息${sourceTag(data)}`)
       else if (data.id === state.id) {state.committed = true;state.inputSeq=seq}
       return
@@ -724,7 +880,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     // DSH announces accepted deliverables and the change summary separately.
     // Keep event coordinates, not model-supplied tool arguments or file bytes.
     if(channel==='public'&&Number.isSafeInteger(seq)&&seq>=0){
-      if(type==='workspace/changes')state.changeSeq=seq
+      if(type==='workspace/changes'){state.changeSeq=seq;state.changeTurn=data.turn}
       if(type==='deliverables/presented'&&Array.isArray(data.files)){
         data.files.forEach((file,index)=>{
           if(typeof file?.path!=='string'||!file.path.trim()||file.path.length>4096)return
@@ -747,6 +903,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
       else if (isBridgeCallName(data.name)) recordBridgedCall(data.callId, data.arguments)
     }
     if(type==='tool/call'&&!isRelayCallName(data.name)){
+      if(data.name===ask&&data.callId)questions.add(data.callId)
       state.nativeToolCalls++
       if(!readonlyNativeTools.has(data.name))state.mutatedTools.add(data.name)
       const files=[]
@@ -772,7 +929,11 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
       if(name){
         state.nativeCalls.delete(id)
         options.onActivity?.([...state.nativeCalls.values()].map(x=>x.name))
-        if(!data.error&&!data.message.isError)for(const file of files)if(file)options.onFile?.(file)
+        if(!data.error&&!data.message.isError)for(const file of files)if(file){
+          options.onFile?.(file)
+          const rel=changePath(options.cwd,file)
+          if(rel)(state.edited??=new Set()).add(rel)
+        }
         // Never forward arguments, stdout or private tool payloads to the room.
         const key=`${name} · ${data.error||data.message.isError?'工具报错':'已返回'}`
         state.evidence.set(key,(state.evidence.get(key)||0)+1)
@@ -780,7 +941,7 @@ function scopeDelivery(ctx, agent, options, state, route, bindingIssue) {
     }
   })
   on('agent/assistant-stream', ({ agent:owner, frame }) => {
-    if (owner!==agent || !state.committed || state.invalid || signal.aborted || state.reason) return
+    if (owner!==agent || !state.committed || state.invalid || state.detached || signal.aborted || state.reason) return
     if (frame.type === 'start' && frame.turn === state.turn && frame.attemptId!=null) {
       if(state.partial)onDelta?.('')
       state.attempt = frame.attemptId
@@ -847,7 +1008,7 @@ export function createNative(ctx) {
     return rows.filter(p=>p.id!==PRESET&&!p.broken).map(({id,name,description})=>({id,name:name||id,description:description||'',isDefault:id===ctx.agentPresets.defaultId}))
   }
   async function verifyPreset(id){
-    if(!id||id===PRESET||ctx.agentPresets.list&&!(await presets()).some(p=>p.id===id))throw Error('成员会话模式不可用，请重新选择 DSH 预设')
+    if(!id||id===PRESET||(ctx.agentPresets.list||ctx.agentPresets.remoteExportList)&&!(await presets()).some(p=>p.id===id))throw Error(`成员会话模式不可用：${id||'未配置'}，请重新选择 DSH 预设`)
     return id
   }
 
@@ -1502,7 +1663,7 @@ export function createNative(ctx) {
       return id
     }
     async function setup(scope, agent) {
-      if (hasPending(agent)) throw new Error('原生会话有待处理输入，已暂停')
+      if (blockingInput(agent)) throw new Error('原生会话有待处理输入，已暂停')
       preset=effective(agent.session)
       await ctx.agentPresets.mount(scope, preset)
     }
@@ -1512,12 +1673,12 @@ export function createNative(ctx) {
     const agent=live||handle.agent
     let restorePrivateTool,restoreTemplateTool
     let activeProvider=options.provider||'',activeModel=options.model||'',activeEffort=options.effort||''
-    const stop = () => {if(state.started&&!state.reason&&!state.invalid&&state.turn!=null&&ctx.agents.get(sessionId)===agent&&agent.status==='running')agent.cancel({ kind: 'user' }, { keepInbox: true })}
+    const stop = () => {if(state.started&&!state.detached&&!state.reason&&!state.invalid&&ctx.agents.get(sessionId)===agent&&agent.status==='running')agent.cancel({ kind: 'user' }, { keepInbox: true })}
     try {
       preset??=effective(agent.session)
       await checkHistory(agent.session,ownerId,requestId)
       signal.throwIfAborted()
-      if(agent.status!=='idle'||hasPending(agent))throw Error('原生会话已被占用：请等待私聊回答或待处理输入结束后重试')
+      if(agent.status!=='idle'||blockingInput(agent))throw Error('原生会话已被占用：请等待私聊回答或待处理输入结束后重试')
       if(!bound(agent)||state.invalid)throw Error('成员会话绑定或模式已变化，请等待切换完成后重试')
       restorePrivateTool=privateTools.get(agent.id)?.suspend?.()
       restoreTemplateTool=templateTools.get(agent.id)?.suspend?.()
@@ -1534,7 +1695,7 @@ export function createNative(ctx) {
         {type:'text',text:options.prepareContext?.(capacityHint(agent.session,route))??prompt},
         ...images.map(({name,mediaType,base64})=>({type:'image',mediaType,data:base64,...(name?{name}:{})})),
       ])
-      if(!bound(agent)||agent.status!=='idle'||hasPending(agent))throw Error('准备上下文时原生会话已被占用')
+      if(!bound(agent)||agent.status!=='idle'||blockingInput(agent))throw Error('准备上下文时原生会话已被占用')
       const checkTools=scopeDelivery(ctx,agent,options,state,route,()=>bindingIssue(agent))
       checkTools()
       signal.addEventListener('abort', stop, { once: true })
@@ -1542,7 +1703,7 @@ export function createNative(ctx) {
       state.started = true
       agent.followup(input(state.id, content))
       onReady?.({ steer(text) {
-        if (!state.started || state.reason || state.invalid || agent.status !== 'running' || !bound(agent) || !text?.trim()) return false
+        if (!state.started || state.detached || state.reason || state.invalid || agent.status !== 'running' || !bound(agent) || !text?.trim()) return false
         agent.steer(input(crypto.randomUUID(), [{ type: 'text', text }]))
         return true
       } })
@@ -1568,9 +1729,22 @@ export function createNative(ctx) {
       // The owned handle closes and flushes only this Session in finally.
       const conflictReason = state.invalidReason
         || bindingIssue(agent)
-        || (hasPending(agent) ? `原生会话仍有未处理的排队输入（下轮 ${agent.inbox.nextTurn.length} 条，下步 ${agent.inbox.nextStep.length} 条）` : '')
+        || (blockingInput(agent) && !state.detached && state.reason?.kind!=='completed' ? '原生会话仍有未处理的排队输入' : '')
         || (state.invalid ? '会话内部状态不一致' : '')
-      if (conflictReason) throw failWith('STATE_CONFLICT', `群聊会话状态冲突（${conflictReason}），已停止发布`)
+      if (conflictReason) {
+        const code = conflictReason.startsWith('成员当前模型')?'MODEL_INVALID':conflictReason.startsWith('成员会话模式')?'PRESET_UNAVAILABLE':
+          conflictReason==='成员会话已被归档'?'SESSION_ARCHIVED':conflictReason.includes('排队输入')?'SESSION_QUEUED':
+          /工作区|目录/.test(conflictReason)?'WORKSPACE_CHANGED':'STATE_CONFLICT'
+        throw failWith(code,code==='STATE_CONFLICT'?`群聊会话状态冲突（${conflictReason}），已停止发布`:conflictReason)
+      }
+      if (state.detached && state.reason?.kind!=='completed') {
+        return { detached:true, silent:true, text:'', turn:state.turn, usage:state.usage }
+      }
+      if(output?.changeSeq!=null && state.committed && (options.channel??'public')==='public'){
+        output.changeTurn=state.changeTurn
+        try{await captureChanges(ctx,options,state,output)}catch{/* Optional host service; keep the event for legacy review. */}
+        signal.throwIfAborted()
+      }
       if (state.reason?.kind !== 'completed') {
         const errInfo=state.reason?.error||state.lastRetry
         const code=state.reason?.kind==='max-tokens'?'MAX_TOKENS':errInfo?.code
@@ -1607,6 +1781,11 @@ export function createNative(ctx) {
       state.started = false
       state.invalid = true
       signal.removeEventListener('abort', stop)
+      // The driver can return uncommitted claims on cancellation. Remove only our exact inputs.
+      if(signal.aborted && state.usage)options.onInterruptedUsage?.(state.usage)
+      if(signal.aborted && ctx.agents.get(sessionId)===agent)for(const id of state.sent) {
+        try{agent.inbox.remove?.(id)}catch{/* Keep unrelated pending work untouched. */}
+      }
        try{for(const release of state.cleanup.reverse())release()}finally{
          try{await handle?.dispose()}finally{if(!handle){restorePrivateTool?.();restoreTemplateTool?.()}}
        }
@@ -1639,13 +1818,22 @@ export function createNative(ctx) {
     const ids=[],children=new Map()
     function verify(id,h){
       if(move){
-        const owner=ctx.workspaceRegistry.resolveBySession?.(id)?.id
-        const atTarget=h.cwd===move.cwd&&(!owner||owner===move.id)
-        const atSource=h.cwd===cwd&&(!owner||owner===r.workspaceId)
-        if(!atTarget&&!atSource)throw Error(`会话 ${id} 不在本次迁移的两个工作区内，已停止`)
-        if(move.restore?!atSource:!atTarget){
+        const registry=ctx.workspaceRegistry
+        const currentMember=r.members.find(m=>!m.removed&&m.sessionId===id)
+        if(!move.restore && registry.archivedSessionIds?.includes(id) && (currentMember||id===anchor))throw Error(`${currentMember?.name||'群入口'} 的会话已归档，请先恢复后再迁移`)
+        const owner=registry.resolveBySession?.(id)?.id
+        const memberships=registry.list().filter(w=>registry.get(w.id)?.sessionIds?.includes(id))
+        const pair=[r.workspaceId,move.id]
+        if(![cwd,move.cwd].includes(h.cwd)||memberships.length>1||memberships.some(w=>!pair.includes(w.id))||(owner&&!pair.includes(owner)))throw Error(`会话 ${id} 工作区归属异常，已停止迁移`)
+        const expected=move.restore?r.workspaceId:move.id,root=move.restore?cwd:move.cwd
+        const hiddenChild=h.origin==='side'||h.origin==='subagent'
+        const registered=memberships[0]?.id===expected||(hiddenChild&&!memberships.length)
+        if(h.cwd!==root||!registered||(owner&&owner!==expected)){
           if(h.origin==='side'||h.origin==='subagent')throw Error(`DSH 不支持移动 ${h.origin} 子会话 ${id}，请先处理该会话或恢复原工作区`)
           move.pending.add(id)
+        }else{
+          const live=ctx.agents.get(id)
+          if(live&&(live.session?.header?.cwd!==root||ctx.workingDirectory.get(live.session)!==root||ctx.workingDirectory.host(live.session)))throw Error(`会话 ${id} 的运行目录尚未切换，请关闭该会话后继续迁移或恢复`)
         }
       }else checkSessionOwner(ctx.workspaceRegistry,r.workspaceId,id)
       const a=ctx.agents.get(id)
@@ -1779,7 +1967,7 @@ export function createNative(ctx) {
   }
   function busy(id){
     const agent=ctx.agents.get(id)
-    return active.has(id)||opening.has(id)||!!agent&&(agent.status!=='idle'||hasPending(agent))
+    return active.has(id)||opening.has(id)||!!agent&&(agent.status!=='idle'||blockingInput(agent))
   }
   function idleSignal(id){
     const agent=ctx.agents.get(id)
@@ -1789,10 +1977,18 @@ export function createNative(ctx) {
     const agent=ctx.agents.get(id),route=agent?.model?.current?.()
     return route?{...route,agentPreset:sessionPreset(agent)}:undefined
   }
-  async function selectMemberModel(r,m,config,validate){
+  async function selectMemberModel(r,m,config,validate,liveEdit=false){
     const id=m.sessionId,ws=ctx.workspaceRegistry.get(r.workspaceId)
-    if(!ws?.sessionIds.includes(id)||busy(id))throw Error('成员会话不可用或正忙')
+    const selection={provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})}
+    if(liveEdit){
+      await ctx.get?.('llm')?.resolveCallConfig?.(selection)
+      validate()
+      checkSessionOwner(ctx.workspaceRegistry,r.workspaceId,id)
+      if(!id.startsWith(`relay-dm-${r.id}-${m.id}-`)||r.anchorId!==makeAnchorId(r.id)||!ws?.sessionIds.includes(r.anchorId)||ctx.workspaceRegistry.archivedSessionIds.includes(id))throw Error('成员会话已归档或绑定已变化')
+    }
+    if(!ws?.sessionIds.includes(id)||(!liveEdit&&busy(id)))throw Error('成员会话不可用或正忙')
     const live=ctx.agents.get(id)
+    if(!live&&busy(id))throw Error('成员会话正在切换，请稍后重试')
     const handle=live?null:await ctx.agents.resume({resumeSessionId:id,agentOptions:(await ctx.modelController.catalog()).default,setup:async(scope,agent)=>{
       if(hasPending(agent))throw Error('成员会话正忙')
       await ctx.agentPresets.mount(scope,ctx.agentPresets.presetForSession(agent.session))
@@ -1800,8 +1996,12 @@ export function createNative(ctx) {
     try{
       const agent=live||handle.agent
       validate()
-      if(agent.status!=='idle'||hasPending(agent)||agent.session.id!==id||!ws.sessionIds.includes(id)||agent.session.header.cwd!==directory(ws)||!memberHeader(id,agent.session.header,r.anchorId))throw Error('成员会话已变化')
-      agent.model.select({provider:config.provider,model:config.model,...(config.effort?{reasoningEffort:config.effort}:{})})
+      const current=ctx.workspaceRegistry.get(r.workspaceId)
+      const running=liveEdit&&live&&agent.status==='running'
+      if((!running&&(agent.status!=='idle'||hasPending(agent)))||agent.session.id!==id||!current?.sessionIds.includes(id)||agent.session.header.cwd!==directory(current)||!memberHeader(id,agent.session.header,r.anchorId))throw Error('成员会话已变化')
+      if(liveEdit&&(ctx.agents.get(id)!==agent||!current.sessionIds.includes(r.anchorId)||ctx.workspaceRegistry.archivedSessionIds.includes(id)||ctx.workingDirectory.get(agent.session)!==directory(current)||ctx.workingDirectory.host(agent.session)))throw Error('成员会话或执行目录已变化，请刷新后重试')
+      // Same durable model/selection event as private chat, without changing agentDefaultModel.
+      agent.model.select(selection)
     }finally{await handle?.dispose()}
   }
   function jobsService(){

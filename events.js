@@ -18,7 +18,12 @@ export function enqueue(r, memberId, item) {
   const key = item.key || `${item.kind}:${item.seq ?? ''}:${item.refId ?? ''}:${item.from ?? ''}`
   if (list.some(x => x.key === key)) return false
   list.push({ id: uuid(), at: Date.now(), ...item, key })
-  if (list.length > 64) list.splice(0, list.length - 64)
+  // Only coalescible ambient updates may be evicted, never direct requests,
+  // interrupted work, approvals, outcomes or an outstanding user's instructions.
+  if (list.length > 64) {
+    const i=list.findIndex(x=>x.auto && x.kind==='watch' && x.from!=='user')
+    if(i>=0) list.splice(i,1)
+  }
   return true
 }
 

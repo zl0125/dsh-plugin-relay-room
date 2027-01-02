@@ -294,11 +294,12 @@ window.__ModuleLoader__.load({
     function MemberPresetPicker({presets,value,set,branch}){
       const [open,toggleOpen]=state(false);
       const def=presets.find(p=>p.isDefault);
-      const selectedId=value||(branch?'':def?.id||'');
+      const selectedId=value||'';
       const options=presets.map(p=>({id:p.id,...presetText(p)}));
       if(branch)options.unshift({id:'',name:'继承来源会话',description:'沿用原对话的模式，不修改来源会话。'});
+      else options.unshift({id:'',name:def?`跟随默认（${presetText(def).name}）`:'跟随默认',description:'创建会话时使用 DSH 默认模式；选择具体模式可固定。'});
       const current=options.find(p=>p.id===selectedId);
-      const label=current?.name||(value?'原模式不可用，请重新选择':'请选择会话模式');
+      const label=current?.name||(value?`${value}（不可用，请重新选择）`:'请选择会话模式');
       const items=options.map(({id,name,description})=>({id,label:h('span',{style:{display:'flex',flexDirection:'column',gap:2,maxWidth:'min(280px, 72vw)',textAlign:'start'}},
         h('span',{style:{fontSize:13,lineHeight:'20px',color:'var(--dsw-alias-label-primary)'}},name),
         h('span',{style:{fontSize:12,lineHeight:'16px',whiteSpace:'normal',overflowWrap:'anywhere',color:'var(--dsw-alias-label-caption)'}},description))}));
@@ -518,7 +519,7 @@ window.__ModuleLoader__.load({
               ib('files',lang('打开所在目录','Show in folder'),open(true),'rrOpen',busy),
               btn('↗',open(false),'rrOpen',busy,{title:lang('用默认应用打开','Open with default application'),'aria-label':lang('打开 ','Open ')+name}));
           };
-          return div('rrResults',changeSeq!=null&&h(ChangeCard,{address:changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn}),anchorId}),
+          return div('rrResults',changeSeq!=null&&h(ChangeCard,{address:changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn:output.changeTurn??turn}),anchorId,saved:output.changeSummary,versions:message.versions}),
             files.length>0&&div('rrDocuments',...files.slice(0,expanded?files.length:4).map(documentCard)),
             files.length>4&&btn(expanded?lang('收起','Collapse'):lang(`全部 ${files.length} 个文件`,`All ${files.length} files`),()=>expand(!expanded),'bare'),
             error&&h('small',{role:'status',className:'danger'},error));
@@ -1186,33 +1187,48 @@ window.__ModuleLoader__.load({
             return {workspaceId,roomId,seq:+seq,sessionId,changeSeq:+changeSeq,turn:+turn};
           }catch{return undefined}
         }
-        async function verifiedChange(address,signal){
+        async function verifiedChange(address,signal,review=false,diffIndex){
           const source=changeSource(address);
           if(!source)throw Error('无效的改动地址');
           const {workspaceId,roomId,seq,sessionId,changeSeq,turn}=source;
-          const v=await rpc({action:'verifyOutput',workspaceId,roomId,seq},signal);
+          const v=await rpc({action:'verifyOutput',workspaceId,roomId,seq,review,diffIndex},signal);
           if(v.sessionId!==sessionId||v.changeSeq!==changeSeq||v.turn!==turn)throw Error('成员改动记录不匹配，请刷新群聊并确认插件已重载');
-          return new URLSearchParams({sessionId,seq:String(changeSeq)});
+          return {record:v,query:new URLSearchParams({sessionId,seq:String(changeSeq)})};
         }
         async function readChanges(address,signal,index,file){
-          const query=await verifiedChange(address,signal),summary=index==null;
-          if(!summary)query.set('index',String(index));
+          const summary=index==null,nativeIndex=file?.index??index;
+          const {record,query}=await verifiedChange(address,signal,true,nativeIndex);
+          if(record.mode==='missing')return {missing:true};
+          if(record.mode==='saved'){
+            if(summary)return record.summary;
+            if(record.summary.files[index]?.path!==file.path||record.summary.files[index]?.index!==nativeIndex)throw Error('历史差异与所选文件不匹配');
+            if(file.binary||file.oversized)return {kind:file.binary?'binary':'oversized'};
+            if(record.diff){
+              if(record.diff.path!==file.path)throw Error('已保存差异与所选文件不匹配');
+              return record.diff;
+            }
+            try{await verifiedChange(address,signal)}catch{return {missing:true}}
+          }
+          if(!summary)query.set('index',String(nativeIndex));
           const res=await fetch('api/changes.'+(summary?'summary':'diff')+'?'+query,{signal});
+          if(res.status===404)return {missing:true};
           if(!res.ok)throw Error(`无法读取成员${summary?'改动记录':'历史差异'}（${res.status}），请核对原会话与快照`);
           const data=await res.json();
           if(summary){
             if(data.turn!==changeSource(address).turn||!Array.isArray(data.files)||!data.files.every(f=>typeof f.path==='string'))throw Error('改动轮次或文件列表不匹配');
-          }else if(data.path!==file.path||!['text','binary','oversized'].includes(data.kind)||data.kind==='text'&&!Array.isArray(data.hunks))throw Error('历史差异与所选文件不匹配');
+          }else if(data.path?.replaceAll('\\','/')!==file.path.replaceAll('\\','/')||!['text','binary','oversized'].includes(data.kind)||data.kind==='text'&&!Array.isArray(data.hunks))throw Error('历史差异与所选文件不匹配');
           return data;
         }
-        function useChangeData(address,index,file){
+        function useChangeData(address,index,file,saved){
           const [result,set]=state(null),[attempt,retry]=state(0);
           const key=JSON.stringify([address,index,file?.path,attempt]);
           effect(()=>{
+            if(saved)return;
             const c=new AbortController();
             readChanges(address,c.signal,index,file).then(data=>{if(!c.signal.aborted)set({key,data})},err=>{if(!c.signal.aborted)set({key,error:err.message||'读取失败'})});
             return ()=>c.abort();
-          },[key]);
+          },[key,saved]);
+          if(saved)return [saved];
           if(result?.key!==key)return [null,sub('正在读取改动…')];
           return result.error?[null,row(sub(result.error),btn('重试',()=>retry(n=>n+1),'bare'))]:[result.data];
         }
@@ -1220,9 +1236,10 @@ window.__ModuleLoader__.load({
         function changeList(files,expanded){
           return {rows:expanded?files:files.slice(0,4),foldable:files.length>4};
         }
-        function ChangeCard({address,anchorId}){
-          const [data,status]=useChangeData(address),[expanded,expand]=state(false),[error,fail]=state('');
+        function ChangeCard({address,anchorId,saved,versions}){
+          const [data,status]=useChangeData(address,undefined,undefined,saved),[expanded,expand]=state(false),[error,fail]=state('');
           if(!data)return status;
+          if(data.missing)return versions?.length?h('details',null,h('summary',null,`已记录 ${versions.length} 个文件版本 · 历史差异不可用`),...versions.map(v=>sub(v.path))):sub('历史改动快照不可用，可查看本条执行记录');
           const {files,total}=data,single=total===1&&files[0];
           if(!files.length)return null;
           const {rows,foldable}=changeList(files,expanded);
@@ -1234,7 +1251,7 @@ window.__ModuleLoader__.load({
             }catch(e){fail(e.message||'无法打开改动侧栏')}
           };
           return div('rrChanges',btn(h(Fragment,null,h('span',{className:'rrDocIcon'},FileTypeIcon?h(FileTypeIcon,single?{path:single.path,size:20}:{kind:'code',size:20}):icon('files')),
-            h('span',{className:'rrDocBody'},h('span',{className:'cut'},single?'已编辑 '+single.path.split(/[\\/]/).pop():`已编辑 ${total} 个文件`),changeCounts(single||data))),open(0),'rrPreview',false,{title:single?single.display:'查看本轮改动'}),
+            h('span',{className:'rrDocBody'},h('span',{className:'cut'},data.partial?`已记录 ${files.length} 个文件的改动（部分）`:single?'已编辑 '+single.path.split(/[\\/]/).pop():`已编辑 ${total} 个文件`),changeCounts(single||data))),open(0),'rrPreview',false,{title:single?single.display:'查看本轮改动'}),
             !single&&div('rrChangeList',...rows.map((f,index)=>btn(h(Fragment,null,h('span',{className:'cut'},f.display),changeCounts(f)),open(index),'bare',false,{key:index,title:f.display})),
               foldable&&btn(h(Fragment,null,expanded?'收起':`全部 ${files.length} 个文件`,h(IconChevronDownOutlineRegular,{style:{transform:expanded?'rotate(180deg)':'none'}})),()=>expand(x=>!x),'bare rrToggle',false,{'aria-expanded':expanded})),
             error&&h('small',{role:'alert'},error));
@@ -1255,6 +1272,7 @@ window.__ModuleLoader__.load({
         function ChangeDiff({address,index,file,split,wrap}){
           const [diff,status]=useChangeData(address,index,file);
           if(!diff)return status;
+          if(diff.missing)return sub('已保留改动摘要，详细历史差异不可用。');
           if(diff.kind!=='text')return sub(diff.kind==='binary'?'二进制文件，无法显示文本差异':'文件过大，宿主未生成文本差异');
           if(!diff.hunks.length)return sub(!diff.before?'新增空文件':!diff.after?'已删除文件':'没有文本差异');
           return div('rrDiff'+(split?' split':'')+(wrap?' wrap':''),diff.coarse&&sub('宿主提供的是粗略对比'),...diff.hunks.map((chunk,k)=>h(Fragment,{key:k},
@@ -1264,12 +1282,14 @@ window.__ModuleLoader__.load({
         function ChangeReview({address,initial}){
           const [data,status]=useChangeData(address),[index,choose]=state(initial),[split,toggle]=state(true),[wrap,reflow]=state(false),[error,fail]=state('');
           if(!data)return status;
+          if(data.missing)return sub('历史改动快照不可用，请查看原消息的执行记录。');
           const file=data.files[index];
           if(!file)return sub('本轮没有对应文件，请重新选择改动');
           const launch=async reveal=>{
             try{
-              fail('');const q=await verifiedChange(address);q.set('index',String(index));if(reveal)q.set('action','reveal');
+              fail('');const {query:q}=await verifiedChange(address);q.set('index',String(file.index??index));if(reveal)q.set('action','reveal');
               const res=await fetch('api/changes.open?'+q,{method:'POST'});
+              if(res.status===404)throw Error('原生快照已不可用，请在工作区核对原文件位置');
               if(!res.ok)throw Error(`当前文件无法打开（${res.status}），可能已移动或删除`);
             }catch(e){fail(e.message||'打开失败')}
           };
@@ -1638,6 +1658,10 @@ window.__ModuleLoader__.load({
               const after=seq.current;
               if(['enable','create','settings','link'].includes(action))await refresh();
               if(after!==seq.current)return;
+              if(action==='selectMemberModel'){
+                try{await ctx.sessions.refreshProjections(params.sessionId)}
+                catch{if(after===seq.current)notify('模型已切换，原生会话显示待刷新');return value}
+              }
               if((action==='create'&&params.members?.some(m=>m.sourceSessionId))||(action==='add'&&params.sourceSessionId)||(action==='recoverMember'&&params.mode==='reset'))await ctx.sessions.refresh();
               if(after!==seq.current)return;
               if(['create','link'].includes(action)&&value.anchorId)await enter(value);
@@ -1864,7 +1888,7 @@ window.__ModuleLoader__.load({
           const intro=()=>!catalog?title('正在连接工作区…')
             :importingRoom?h(ImportToRoom,{key:importingRoom,presets:common.presets,workspaces:all,sourceWsId:workspaceId,source,sourceSessionId:importingRoom,fail,notify,navigate,onDone:async(wsId,res)=>{await refresh();navigate(wsId,res?.room?.id);if(res?.room?.anchorId)await enter(res.room).catch(()=>{})}})
             :!ws?stack(title('选择工作区'),sub('从侧栏选择一个已登记的 DSH 工作区。'),...all.map(w=>btn(w.title||w.path,()=>choose(w.id),'nav',false,{key:w.id})))
-            :templating&&ws.enabled?h(QuickTemplates,{ws,workspaces:all,models,busy,fail,notify,confirm,navigate,onApply:p=>navigate(ws.id,null,true,'',false,p)})
+            :templating&&ws.enabled?h(QuickTemplates,{ws,workspaces:all,models,presets:common.presets,busy,fail,notify,confirm,navigate,onApply:p=>navigate(ws.id,null,true,'',false,p)})
             :creating&&ws.enabled?h(Create,{...common,preset,key:ws.id+':'+(common.source?.importBranch||'')+':'+(preset?.key||'')})
             :roomId&&ws.enabled?stack(title('正在打开群聊…'),btn('返回工作区',()=>choose(workspaceId)))
             :stack(div('big',icon('group',31)),div('tag','RELAY ROOM  /  工作区'),h('h2',null,ws.title),sub(ws.path),
@@ -2004,7 +2028,12 @@ window.__ModuleLoader__.load({
           while(picked.length<count)picked.push(picked[picked.length%Math.max(1,picked.length)]||models[0]);
           return picked;
         }
-        function QuickTemplates({ws,workspaces,models,busy,fail,notify,confirm,navigate,onApply}){
+        function templateMember(m,route){
+          return {...pickMember(m),provider:route?.provider||'',model:route?.model||'',effort:route?.efforts?.includes(m.effort)?m.effort:''};
+        }
+        function QuickTemplates({ws,workspaces,models,presets=[],busy,fail,notify,confirm,navigate,onApply}){
+          const unavailable=m=>m.agentPreset&&!presets.some(p=>p.id===m.agentPreset);
+          const modeLabel=m=>!m.agentPreset?'跟随默认':unavailable(m)?`${m.agentPreset}（不可用）`:presetText(presets.find(p=>p.id===m.agentPreset)).name;
           const [query,setQuery]=state(''),[loading,setLoading]=state('');
           const [templates,setTemplates]=state(null),[saving,setSaving]=state(false),[draft,setDraft]=state(null),[reloadTpl,refreshTpl]=state(0);
           effect(()=>{
@@ -2019,11 +2048,11 @@ window.__ModuleLoader__.load({
             const members=tpl.members.map(m=>{
               if(m.provider&&m.model){
                 const valid=models.find(x=>keyOf(x)===keyOf(m));
-                if(valid)return {name:m.name,provider:valid.provider,model:valid.model,effort:valid.efforts?.includes(m.effort)?m.effort:'',hint:m.hint||''};
+                if(valid)return templateMember(m,valid);
                 fallbackCount++;
               }
               const picked=autoModels[autoIdx++]||models.find(x=>x.default)||models[0];
-              return {...makeMember(models,m.name,picked),hint:m.hint||''};
+              return templateMember(m,picked);
             });
             return {members,fallbackCount};
           };
@@ -2033,14 +2062,14 @@ window.__ModuleLoader__.load({
             onApply({key:`tpl:${tpl.id}:${Date.now()}`,name:tpl.name,members,note});
           };
           const openNewTemplate=()=>setDraft({id:'',name:'',desc:'',members:[{name:'A',provider:'',model:'',effort:'',hint:''},{name:'B',provider:'',model:'',effort:'',hint:''}]});
-          const openEditTemplate=tpl=>setDraft({id:tpl.id,name:tpl.name,desc:tpl.desc||'',members:(tpl.members||[]).map(m=>({name:m.name||'',provider:m.provider||'',model:m.model||'',effort:m.effort||'',hint:m.hint||''}))});
+          const openEditTemplate=(tpl,copy=false)=>setDraft({id:copy?'':tpl.id,name:copy?`${tpl.name} · 副本`.slice(0,80):tpl.name,desc:tpl.desc||'',members:tpl.members.map(pickMember)});
           async function saveDraft(){
             if(!draft||saving)return;
             setSaving(true);fail('');notify('');
             try{
               const next=await rpc({action:'saveTemplate',template:draft});
               setTemplates(next);setDraft(null);
-              notify(draft.id?'已保存模板修改':'已添加新模板');
+              notify(draft.members.some(unavailable)?'已保留不可用模式，使用前请启用预设或重新选择。':draft.id?'已保存模板修改':'已添加新模板');
             }catch(e){fail(e?.message||'保存模板失败')}
             finally{setSaving(false)}
           }
@@ -2081,11 +2110,17 @@ window.__ModuleLoader__.load({
             try{
               const detail=await rpc({action:'get',workspaceId:item.ws.id,roomId:item.room.id});
               const activeMembers=(detail?.members||[]).filter(m=>!m.removed);
+              await Promise.allSettled(activeMembers.filter(m=>!m.fresh&&m.sessionId).map(m=>ctx.sessions.refreshProjections(m.sessionId)));
+              const projections=ctx.sessions.list.getSnapshot().projectionsBySession;
+              for(const m of activeMembers){
+                const current=!m.fresh&&projections[m.sessionId]?.values?.agentPreset;
+                if(typeof current==='string'&&current)m.agentPreset=current;
+              }
               if(!activeMembers.length)throw Error('该群当前没有可复用的有效成员');
               if(asTemplate){
                 const members=activeMembers.map(m=>{
                   const valid=models.find(x=>keyOf(x)===keyOf(m));
-                  return {name:m.name,provider:valid?valid.provider:'',model:valid?valid.model:'',effort:valid&&valid.efforts?.includes(m.effort)?m.effort:'',hint:m.hint||''};
+                  return templateMember(m,valid);
                 });
                 setDraft({id:'',name:`${item.room.name}模板`.slice(0,80),desc:`复用自「${item.room.name}」的成员配置`,members});
                 return;
@@ -2093,9 +2128,9 @@ window.__ModuleLoader__.load({
               let fallbackCount=0;
               const members=activeMembers.map(m=>{
                 const valid=models.find(x=>keyOf(x)===keyOf(m));
-                if(valid)return {name:m.name,provider:valid.provider,model:valid.model,effort:valid.efforts?.includes(m.effort)?m.effort:'',hint:m.hint||''};
+                if(valid)return templateMember(m,valid);
                 fallbackCount++;
-                return {...makeMember(models,m.name),hint:m.hint||''};
+                return templateMember(m,models.find(x=>x.default)||models[0]);
               });
               const note=`已复用「${item.room.name}」的 ${members.length} 位成员配置（不复制历史记录）${fallbackCount?`，其中 ${fallbackCount} 个原模型当前不可用已自动替换为默认模型`:''}。`;
               onApply({key:`clone:${item.room.id}:${Date.now()}`,name:`${item.room.name} · 副本`.slice(0,80),members,note});
@@ -2117,6 +2152,7 @@ window.__ModuleLoader__.load({
                 return h('div',{key:i,className:'slab'},
                   row(avatar(m.name),title(`成员 ${i+1}`),grow(),draft.members.length>1&&ib('close','删除此成员',()=>delDraftMember(i))),
                   field('成员名',input(m.name,name=>setMember(i,{name}),'例如 主审',{maxLength:32})),
+                  presetField(presets,m.agentPreset,agentPreset=>setMember(i,{agentPreset}),false),
                   field('初始模型',select(modelVal,modelChoices,val=>{
                     if(!val)return setMember(i,{provider:'',model:'',effort:''});
                     const found=models.find(x=>keyOf(x)===val);
@@ -2147,9 +2183,10 @@ window.__ModuleLoader__.load({
                 return h('div',{key:tpl.id,className:'slab'},
                   row(h('strong',{className:'grow'},tpl.name),h('span',{className:'badge'},`${tpl.members.length} 位成员`),
                     btn('编辑',()=>openEditTemplate(tpl),'bare',busy||saving),
+                    btn('复制',()=>openEditTemplate(tpl,true),'bare',busy||saving),
                     btn('删除',()=>removeTemplate(tpl),'bare danger',busy||saving)),
                   tpl.desc&&sub(tpl.desc),
-                  sub(`角色：${tpl.members.map(r=>r.name).join('、')} · 模型：${modelSummary.join(' / ')}`),
+                  sub(`成员：${tpl.members.map(m=>`${m.name}（${modeLabel(m)}）`).join('、')} · 模型：${modelSummary.join(' / ')}`),
                   row(grow(),btn('使用此模板',()=>applyTemplate(tpl),'soft',busy||saving||!models.length)));
               })),
             div('slab',
@@ -2242,7 +2279,7 @@ window.__ModuleLoader__.load({
           const jump=action=>enter(r,action).catch(fail);
           const side={...props,tab,open,view:(t,m)=>{choose(m?.id);open(t)},person:by(who),members,by,name:id=>by(id)?.name||'已退出',live:active(r),
             talk:(channel,id)=>jump({channel,id}),find:seq=>jump({seq}),pub:true,list:r.messages.filter(x=>x.channel==='public'),files:[],attach:ids=>jump({files:ids}),
-            pending:(r.invites||[]).filter(i=>i.status==='pending'),ctl:(command,data)=>props.act('control',{command,runId:r.run?.id,...data})};
+            pending:(r.invites||[]).filter(i=>i.status==='pending'),ctl:(command,data)=>props.act('control',{command,runId:r.run?.id,controlEpoch:r.run?.controlEpoch||0,...data})};
           return h(Fragment,null,div('bar',ib('back','返回',()=>tab==='members'?navigate(ws.id):open('members')),title(tab==='members'?`${r.name} (${members.length})`:tabs[tab]),grow(),!r.archived&&mount.getSnapshot()!==r.anchorId&&btn('打开群聊',()=>jump(),'solid')),
             div('scroll',h(Side,{key:tab+who,...side})));
         }
@@ -2637,7 +2674,7 @@ window.__ModuleLoader__.load({
           React.useLayoutEffect(()=>{if(bottom.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight},[!!tab,limit]);
           effect(()=>{if(!scroll.current)return;if(bottom.current){scroll.current.scrollTop=scroll.current.scrollHeight;more(false)}else more(true)},[list.length,previews,key]);
           effect(()=>{if(pub)seen.set(r.id,list.at(-1)?.seq||0)},[r.id,pub,list.length]);
-          const ctl=useCallback((command,data)=>act('control',{command,runId:run?.id,...data}),[act,run?.id]);
+          const ctl=useCallback((command,data)=>act('control',{command,runId:run?.id,controlEpoch:run?.controlEpoch||0,...data}),[act,run?.id,run?.controlEpoch]);
           const upload=useCallback(()=>open('files'),[]);
           const onSent=useCallback((keepAttachments=false)=>{
             bottom.current=true;
@@ -2724,10 +2761,10 @@ window.__ModuleLoader__.load({
                   ib('close','关闭本轮结束提示',()=>dismiss(run.id))),
                 pub&&!r.archived&&(runningMemberJobs.length>0||activeJobs.length>0)&&h(MemberJobsDock,{room:r,runningJobs:runningMemberJobs,activeWatches:activeJobs,act,busy,open,confirm,fail}),
                 pub&&['blocked','ready','paused'].includes(r.goal?.status)&&btn(h(Fragment,null,icon('goal'),h('span',{className:'grow cut'},r.goal.objective),h('small',null,goalLabel(r)+' ›')),()=>open('goal'),'settingRow accent'),
-                run&&(live||run.status==='failed')&&!(run.status==='waiting'&&activeJobs.length>0&&!streams.length)&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
+                run&&(live||run.status==='failed')&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[run.manualPause&&streams.length?'正在中断':states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
                   live&&run.status==='paused'&&run.failures?.length>0&&btn('处理异常',()=>find(run.failures[0].seq),'bare accent',busy),
                   live&&run.status==='paused'&&run.limitPaused&&btn('提高上限 +20',()=>ctl('adjustAutoLimit',{autoLimit:Math.min(1000,(run.autoLimit||50)+20)}),'bare accent',busy),
-                  live&&['running','paused'].includes(run.status)&&btn(run.status==='paused'?(run.failures?.length?'重试继续':run.limitPaused?'继续交流':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新唤醒，之后可继续'}),
+                  live&&['running','paused','waiting'].includes(run.status)&&btn(run.status==='paused'?(streams.length?'正在中断…':run.failures?.length?'重试继续':run.limitPaused?'继续交流':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy||Boolean(run.status==='paused'&&streams.length),{title:run.status==='paused'?'确认已有操作后继续未完成的讨论':'立即中断当前回答，保留待发言队列；不终止独立后台进程'}),
                   live&&btn('停止',()=>ctl('stop'),'bare danger',busy||run.status==='stopping',{title:'结束本次讨论并中断当前回答'})),
                 h(ChatComposer,{ws,room:r,channel,id,pub,keyId:key,members,memberById,fileById,live,run,busy,locked,cannot,isolated,opinionOnly,collecting,collectChecked,awaitingHumanIsolated,isolatedRunning,reply,quote,files,attach,act,confirm,fail,setSendMode,talk,onSent,composerApi})))),
             tab&&h('aside',{className:'side stack','aria-label':tabs[tab]},div('row rrPanelTitle',tab!=='members'&&ib('back','群聊信息',()=>open('members')),title(tabs[tab]),grow(),ib('close','关闭侧栏',()=>open(''))),h(Side,{key:tab+person,...sideProps,tab})));
@@ -3012,6 +3049,25 @@ window.__ModuleLoader__.load({
               rows&&!list.length&&!error&&sub('暂无可打开的历史会话。'),
               btn('刷新列表',refresh,'bare')));
         }
+        function MemberModel({person,models,disabled,act,running}){
+          const [pending,setPending]=state(false);
+          const current=models.find(x=>x.provider===person.provider&&x.model===person.model);
+          const choices=models.map((x,i)=>[String(i),`${x.model} · ${x.provider}`]);
+          if(!current)choices.unshift(['',`${modelLabel(person)}（不可用）`]);
+          const change=async(route,effort)=>{
+            if(!route||disabled||pending||(route===current&&effort===(person.effort||'')))return;
+            setPending(true);
+            try{
+              await act('selectMemberModel',{id:person.id,sessionId:person.sessionId,generation:person.generation,provider:route.provider,model:route.model,effort},'已同步到成员会话');
+            }finally{setPending(false)}
+          };
+          const efforts=current?.efforts||[];
+          return div('slab',title('会话模型'),
+            h('fieldset',{disabled:disabled||pending||!models.length,style:{border:0,padding:0,margin:0,minWidth:0}},
+              select(current?String(models.indexOf(current)):'',choices,i=>i!==''&&change(models[+i],''),'成员会话模型'),
+              efforts.length>0&&field('推理强度',select(person.effort||'',[['','默认强度'],...efforts.map(e=>[e,e])],e=>change(current,e),'成员推理强度'))),
+            sub(pending?'正在同步到成员会话…':!models.length?'暂未获取可用模型，请刷新群管理。':running?'选择后立即同步，下一次模型请求生效，不中断当前回答。':'选择后立即同步到私聊，无需保存设置。'));
+        }
         function Member(p){
           const {room:r,person,models,busy,act,open,view,live,confirm,talk,source,tab,name}=p;
           const old=tab==='member'?person:null,adding=!old||old.removed;
@@ -3058,7 +3114,7 @@ window.__ModuleLoader__.load({
             if(item.model){next.provider=item.model.provider;next.model=item.model.model;next.effort=item.model.effort||''}
             set(next);
           }
-          const liveEditableKeys=['participate','canWatch','autoReply','canInvite','allowInvites','canDirect','allowDelegation','toolPolicy',...memberRights.map(([k])=>k)];
+          const liveEditableKeys=['name','participate','canWatch','autoReply','canInvite','allowInvites','canDirect','allowDelegation','toolPolicy',...memberRights.map(([k])=>k)];
           async function save(){
             const member=adding?(bound?{...pickRights(m),name:m.name.trim(),hint:m.hint||'',participate:m.participate,canWatch:m.canWatch,autoReply:m.autoReply,canInvite:m.canInvite,allowInvites:m.allowInvites,canDirect:m.canDirect,allowDelegation:m.allowDelegation,toolPolicy:m.toolPolicy}:pickMember(m)):
               Object.fromEntries(Object.entries(pickMember(m)).filter(([k])=>k in edits&&(!bound||k==='name'||k==='hint'||liveEditableKeys.includes(k))));
@@ -3091,7 +3147,7 @@ window.__ModuleLoader__.load({
             adding&&r.goal&&check('共享当前目标正文（后续新版全群共享）',shareGoal,share),
             adding&&shareGoal&&r.goalHistory?.length>0&&check('允许查询历史范围内的旧版目标',shareGoalHistory,shareHistory),
             adding&&old&&!old.sessionReleased&&check('恢复原有会话',reuse,keep),reuse&&div('hint','原会话可能保留旧记忆。更改历史范围无法撤回已经接收的内容。'),
-            bound&&div('slab',title('会话模型'),sub(modelLabel(old))),
+            bound&&(adding?div('slab',title('会话模型'),sub(modelLabel(old))):h(MemberModel,{key:old.sessionId,person:old,models,disabled,act,running:r.live?.some(x=>x.id===old.id)})),
             !old&&!importing&&source?.model&&sub('已填入来源会话的模型配置，不继承历史。'),editor(models,m,set,bound,p.presets,importing),sub('昵称仅限文字、数字、短横线和下划线，最多 32 字。'),
             h('details',{className:'groupBlock'},h('summary',null,'参与与协作权限'),stack(
               field('成员工具权限上限',select(m.toolPolicy||'project',Object.entries(levels),toolPolicy=>set({...m,toolPolicy}),'成员工具权限上限',controlHints.toolPolicy),controlHints.toolPolicy),

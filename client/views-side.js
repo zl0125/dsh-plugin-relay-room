@@ -135,6 +135,25 @@
               rows&&!list.length&&!error&&sub('暂无可打开的历史会话。'),
               btn('刷新列表',refresh,'bare')));
         }
+        function MemberModel({person,models,disabled,act,running}){
+          const [pending,setPending]=state(false);
+          const current=models.find(x=>x.provider===person.provider&&x.model===person.model);
+          const choices=models.map((x,i)=>[String(i),`${x.model} · ${x.provider}`]);
+          if(!current)choices.unshift(['',`${modelLabel(person)}（不可用）`]);
+          const change=async(route,effort)=>{
+            if(!route||disabled||pending||(route===current&&effort===(person.effort||'')))return;
+            setPending(true);
+            try{
+              await act('selectMemberModel',{id:person.id,sessionId:person.sessionId,generation:person.generation,provider:route.provider,model:route.model,effort},'已同步到成员会话');
+            }finally{setPending(false)}
+          };
+          const efforts=current?.efforts||[];
+          return div('slab',title('会话模型'),
+            h('fieldset',{disabled:disabled||pending||!models.length,style:{border:0,padding:0,margin:0,minWidth:0}},
+              select(current?String(models.indexOf(current)):'',choices,i=>i!==''&&change(models[+i],''),'成员会话模型'),
+              efforts.length>0&&field('推理强度',select(person.effort||'',[['','默认强度'],...efforts.map(e=>[e,e])],e=>change(current,e),'成员推理强度'))),
+            sub(pending?'正在同步到成员会话…':!models.length?'暂未获取可用模型，请刷新群管理。':running?'选择后立即同步，下一次模型请求生效，不中断当前回答。':'选择后立即同步到私聊，无需保存设置。'));
+        }
         function Member(p){
           const {room:r,person,models,busy,act,open,view,live,confirm,talk,source,tab,name}=p;
           const old=tab==='member'?person:null,adding=!old||old.removed;
@@ -181,7 +200,7 @@
             if(item.model){next.provider=item.model.provider;next.model=item.model.model;next.effort=item.model.effort||''}
             set(next);
           }
-          const liveEditableKeys=['participate','canWatch','autoReply','canInvite','allowInvites','canDirect','allowDelegation','toolPolicy',...memberRights.map(([k])=>k)];
+          const liveEditableKeys=['name','participate','canWatch','autoReply','canInvite','allowInvites','canDirect','allowDelegation','toolPolicy',...memberRights.map(([k])=>k)];
           async function save(){
             const member=adding?(bound?{...pickRights(m),name:m.name.trim(),hint:m.hint||'',participate:m.participate,canWatch:m.canWatch,autoReply:m.autoReply,canInvite:m.canInvite,allowInvites:m.allowInvites,canDirect:m.canDirect,allowDelegation:m.allowDelegation,toolPolicy:m.toolPolicy}:pickMember(m)):
               Object.fromEntries(Object.entries(pickMember(m)).filter(([k])=>k in edits&&(!bound||k==='name'||k==='hint'||liveEditableKeys.includes(k))));
@@ -214,7 +233,7 @@
             adding&&r.goal&&check('共享当前目标正文（后续新版全群共享）',shareGoal,share),
             adding&&shareGoal&&r.goalHistory?.length>0&&check('允许查询历史范围内的旧版目标',shareGoalHistory,shareHistory),
             adding&&old&&!old.sessionReleased&&check('恢复原有会话',reuse,keep),reuse&&div('hint','原会话可能保留旧记忆。更改历史范围无法撤回已经接收的内容。'),
-            bound&&div('slab',title('会话模型'),sub(modelLabel(old))),
+            bound&&(adding?div('slab',title('会话模型'),sub(modelLabel(old))):h(MemberModel,{key:old.sessionId,person:old,models,disabled,act,running:r.live?.some(x=>x.id===old.id)})),
             !old&&!importing&&source?.model&&sub('已填入来源会话的模型配置，不继承历史。'),editor(models,m,set,bound,p.presets,importing),sub('昵称仅限文字、数字、短横线和下划线，最多 32 字。'),
             h('details',{className:'groupBlock'},h('summary',null,'参与与协作权限'),stack(
               field('成员工具权限上限',select(m.toolPolicy||'project',Object.entries(levels),toolPolicy=>set({...m,toolPolicy}),'成员工具权限上限',controlHints.toolPolicy),controlHints.toolPolicy),

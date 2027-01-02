@@ -204,7 +204,7 @@ function textBytes(text, max) {
 function memberPolicy(m) {
   const policy = { toolPolicy: m.toolPolicy === undefined ? 'project' : m.toolPolicy }
   check(['chat', 'inspect', 'project'].includes(policy.toolPolicy), '无效的成员工具范围')
-  for (const key of ['participate', 'canWatch', 'autoReply', 'canInvite', 'allowInvites', 'canDirect', 'allowDelegation']) {
+  for (const key of ['participate', 'canWatch', 'autoReply', 'canInvite', 'allowInvites', 'canDirect', 'allowDelegation','canCreateGoal','canUpdateGoal','canPublishNotice','canEditInfo','canAddMemory']) {
     check(m[key] === undefined || typeof m[key] === 'boolean', `${key} 需要开关值`)
     policy[key] = m[key] ?? true
   }
@@ -737,7 +737,10 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       const hint = typeof m.hint === 'string' ? m.hint.trim() : ''
       check(provider.length <= 256 && model.length <= 256 && effort.length <= 256 && hint.length <= 3000, '成员配置超出长度限制')
       check(Boolean(provider) === Boolean(model), '提供方和模型须同时选择或同时留空')
-      return { name: mname, provider, model, effort: model ? effort : '', hint, ...memberPolicy(m) }
+      check(m.agentPreset === undefined || typeof m.agentPreset === 'string', '成员会话模式必须为字符串')
+      const agentPreset = m.agentPreset?.trim() || ''
+      check(agentPreset.length <= 256, '成员会话模式超出长度限制')
+      return { name: mname, provider, model, effort: model ? effort : '', hint, ...(agentPreset ? {agentPreset} : {}), ...memberPolicy(m) }
     })
     return { id, name, desc, members }
   }
@@ -767,6 +770,14 @@ export function createStore(ctx, privateRoot = path.join(dshHome, 'data', 'relay
       const item = normalizeTemplate(op.template)
       const idx = list.findIndex(x => x.id === item.id)
       if (idx >= 0) {
+        // Older editors omit the preset. An explicit empty string means follow default.
+        const prior = new Map(list[idx].members.map(m=>[m.name.toLowerCase(),m]))
+        item.members.forEach((m,i)=>{
+          const old=prior.get(m.name.toLowerCase()),input=op.template.members[i]
+          if(!old)return
+          if(input.agentPreset===undefined && old.agentPreset)m.agentPreset=old.agentPreset
+          for(const key of Object.keys(memberPolicy(old)))if(input[key]===undefined)m[key]=old[key]
+        })
         next = list.map((x, i) => i === idx ? item : x)
       } else {
         check(list.length < 50, '最多保存 50 个模板')

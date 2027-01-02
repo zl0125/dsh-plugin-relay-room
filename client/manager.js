@@ -149,6 +149,10 @@
               const after=seq.current;
               if(['enable','create','settings','link'].includes(action))await refresh();
               if(after!==seq.current)return;
+              if(action==='selectMemberModel'){
+                try{await ctx.sessions.refreshProjections(params.sessionId)}
+                catch{if(after===seq.current)notify('模型已切换，原生会话显示待刷新');return value}
+              }
               if((action==='create'&&params.members?.some(m=>m.sourceSessionId))||(action==='add'&&params.sourceSessionId)||(action==='recoverMember'&&params.mode==='reset'))await ctx.sessions.refresh();
               if(after!==seq.current)return;
               if(['create','link'].includes(action)&&value.anchorId)await enter(value);
@@ -375,7 +379,7 @@
           const intro=()=>!catalog?title('正在连接工作区…')
             :importingRoom?h(ImportToRoom,{key:importingRoom,presets:common.presets,workspaces:all,sourceWsId:workspaceId,source,sourceSessionId:importingRoom,fail,notify,navigate,onDone:async(wsId,res)=>{await refresh();navigate(wsId,res?.room?.id);if(res?.room?.anchorId)await enter(res.room).catch(()=>{})}})
             :!ws?stack(title('选择工作区'),sub('从侧栏选择一个已登记的 DSH 工作区。'),...all.map(w=>btn(w.title||w.path,()=>choose(w.id),'nav',false,{key:w.id})))
-            :templating&&ws.enabled?h(QuickTemplates,{ws,workspaces:all,models,busy,fail,notify,confirm,navigate,onApply:p=>navigate(ws.id,null,true,'',false,p)})
+            :templating&&ws.enabled?h(QuickTemplates,{ws,workspaces:all,models,presets:common.presets,busy,fail,notify,confirm,navigate,onApply:p=>navigate(ws.id,null,true,'',false,p)})
             :creating&&ws.enabled?h(Create,{...common,preset,key:ws.id+':'+(common.source?.importBranch||'')+':'+(preset?.key||'')})
             :roomId&&ws.enabled?stack(title('正在打开群聊…'),btn('返回工作区',()=>choose(workspaceId)))
             :stack(div('big',icon('group',31)),div('tag','RELAY ROOM  /  工作区'),h('h2',null,ws.title),sub(ws.path),

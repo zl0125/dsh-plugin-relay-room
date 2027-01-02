@@ -102,11 +102,12 @@
     function MemberPresetPicker({presets,value,set,branch}){
       const [open,toggleOpen]=state(false);
       const def=presets.find(p=>p.isDefault);
-      const selectedId=value||(branch?'':def?.id||'');
+      const selectedId=value||'';
       const options=presets.map(p=>({id:p.id,...presetText(p)}));
       if(branch)options.unshift({id:'',name:'继承来源会话',description:'沿用原对话的模式，不修改来源会话。'});
+      else options.unshift({id:'',name:def?`跟随默认（${presetText(def).name}）`:'跟随默认',description:'创建会话时使用 DSH 默认模式；选择具体模式可固定。'});
       const current=options.find(p=>p.id===selectedId);
-      const label=current?.name||(value?'原模式不可用，请重新选择':'请选择会话模式');
+      const label=current?.name||(value?`${value}（不可用，请重新选择）`:'请选择会话模式');
       const items=options.map(({id,name,description})=>({id,label:h('span',{style:{display:'flex',flexDirection:'column',gap:2,maxWidth:'min(280px, 72vw)',textAlign:'start'}},
         h('span',{style:{fontSize:13,lineHeight:'20px',color:'var(--dsw-alias-label-primary)'}},name),
         h('span',{style:{fontSize:12,lineHeight:'16px',whiteSpace:'normal',overflowWrap:'anywhere',color:'var(--dsw-alias-label-caption)'}},description))}));

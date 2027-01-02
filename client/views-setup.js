@@ -117,7 +117,12 @@
           while(picked.length<count)picked.push(picked[picked.length%Math.max(1,picked.length)]||models[0]);
           return picked;
         }
-        function QuickTemplates({ws,workspaces,models,busy,fail,notify,confirm,navigate,onApply}){
+        function templateMember(m,route){
+          return {...pickMember(m),provider:route?.provider||'',model:route?.model||'',effort:route?.efforts?.includes(m.effort)?m.effort:''};
+        }
+        function QuickTemplates({ws,workspaces,models,presets=[],busy,fail,notify,confirm,navigate,onApply}){
+          const unavailable=m=>m.agentPreset&&!presets.some(p=>p.id===m.agentPreset);
+          const modeLabel=m=>!m.agentPreset?'跟随默认':unavailable(m)?`${m.agentPreset}（不可用）`:presetText(presets.find(p=>p.id===m.agentPreset)).name;
           const [query,setQuery]=state(''),[loading,setLoading]=state('');
           const [templates,setTemplates]=state(null),[saving,setSaving]=state(false),[draft,setDraft]=state(null),[reloadTpl,refreshTpl]=state(0);
           effect(()=>{
@@ -132,11 +137,11 @@
             const members=tpl.members.map(m=>{
               if(m.provider&&m.model){
                 const valid=models.find(x=>keyOf(x)===keyOf(m));
-                if(valid)return {name:m.name,provider:valid.provider,model:valid.model,effort:valid.efforts?.includes(m.effort)?m.effort:'',hint:m.hint||''};
+                if(valid)return templateMember(m,valid);
                 fallbackCount++;
               }
               const picked=autoModels[autoIdx++]||models.find(x=>x.default)||models[0];
-              return {...makeMember(models,m.name,picked),hint:m.hint||''};
+              return templateMember(m,picked);
             });
             return {members,fallbackCount};
           };
@@ -146,14 +151,14 @@
             onApply({key:`tpl:${tpl.id}:${Date.now()}`,name:tpl.name,members,note});
           };
           const openNewTemplate=()=>setDraft({id:'',name:'',desc:'',members:[{name:'A',provider:'',model:'',effort:'',hint:''},{name:'B',provider:'',model:'',effort:'',hint:''}]});
-          const openEditTemplate=tpl=>setDraft({id:tpl.id,name:tpl.name,desc:tpl.desc||'',members:(tpl.members||[]).map(m=>({name:m.name||'',provider:m.provider||'',model:m.model||'',effort:m.effort||'',hint:m.hint||''}))});
+          const openEditTemplate=(tpl,copy=false)=>setDraft({id:copy?'':tpl.id,name:copy?`${tpl.name} · 副本`.slice(0,80):tpl.name,desc:tpl.desc||'',members:tpl.members.map(pickMember)});
           async function saveDraft(){
             if(!draft||saving)return;
             setSaving(true);fail('');notify('');
             try{
               const next=await rpc({action:'saveTemplate',template:draft});
               setTemplates(next);setDraft(null);
-              notify(draft.id?'已保存模板修改':'已添加新模板');
+              notify(draft.members.some(unavailable)?'已保留不可用模式，使用前请启用预设或重新选择。':draft.id?'已保存模板修改':'已添加新模板');
             }catch(e){fail(e?.message||'保存模板失败')}
             finally{setSaving(false)}
           }
@@ -194,11 +199,17 @@
             try{
               const detail=await rpc({action:'get',workspaceId:item.ws.id,roomId:item.room.id});
               const activeMembers=(detail?.members||[]).filter(m=>!m.removed);
+              await Promise.allSettled(activeMembers.filter(m=>!m.fresh&&m.sessionId).map(m=>ctx.sessions.refreshProjections(m.sessionId)));
+              const projections=ctx.sessions.list.getSnapshot().projectionsBySession;
+              for(const m of activeMembers){
+                const current=!m.fresh&&projections[m.sessionId]?.values?.agentPreset;
+                if(typeof current==='string'&&current)m.agentPreset=current;
+              }
               if(!activeMembers.length)throw Error('该群当前没有可复用的有效成员');
               if(asTemplate){
                 const members=activeMembers.map(m=>{
                   const valid=models.find(x=>keyOf(x)===keyOf(m));
-                  return {name:m.name,provider:valid?valid.provider:'',model:valid?valid.model:'',effort:valid&&valid.efforts?.includes(m.effort)?m.effort:'',hint:m.hint||''};
+                  return templateMember(m,valid);
                 });
                 setDraft({id:'',name:`${item.room.name}模板`.slice(0,80),desc:`复用自「${item.room.name}」的成员配置`,members});
                 return;
@@ -206,9 +217,9 @@
               let fallbackCount=0;
               const members=activeMembers.map(m=>{
                 const valid=models.find(x=>keyOf(x)===keyOf(m));
-                if(valid)return {name:m.name,provider:valid.provider,model:valid.model,effort:valid.efforts?.includes(m.effort)?m.effort:'',hint:m.hint||''};
+                if(valid)return templateMember(m,valid);
                 fallbackCount++;
-                return {...makeMember(models,m.name),hint:m.hint||''};
+                return templateMember(m,models.find(x=>x.default)||models[0]);
               });
               const note=`已复用「${item.room.name}」的 ${members.length} 位成员配置（不复制历史记录）${fallbackCount?`，其中 ${fallbackCount} 个原模型当前不可用已自动替换为默认模型`:''}。`;
               onApply({key:`clone:${item.room.id}:${Date.now()}`,name:`${item.room.name} · 副本`.slice(0,80),members,note});
@@ -230,6 +241,7 @@
                 return h('div',{key:i,className:'slab'},
                   row(avatar(m.name),title(`成员 ${i+1}`),grow(),draft.members.length>1&&ib('close','删除此成员',()=>delDraftMember(i))),
                   field('成员名',input(m.name,name=>setMember(i,{name}),'例如 主审',{maxLength:32})),
+                  presetField(presets,m.agentPreset,agentPreset=>setMember(i,{agentPreset}),false),
                   field('初始模型',select(modelVal,modelChoices,val=>{
                     if(!val)return setMember(i,{provider:'',model:'',effort:''});
                     const found=models.find(x=>keyOf(x)===val);
@@ -260,9 +272,10 @@
                 return h('div',{key:tpl.id,className:'slab'},
                   row(h('strong',{className:'grow'},tpl.name),h('span',{className:'badge'},`${tpl.members.length} 位成员`),
                     btn('编辑',()=>openEditTemplate(tpl),'bare',busy||saving),
+                    btn('复制',()=>openEditTemplate(tpl,true),'bare',busy||saving),
                     btn('删除',()=>removeTemplate(tpl),'bare danger',busy||saving)),
                   tpl.desc&&sub(tpl.desc),
-                  sub(`角色：${tpl.members.map(r=>r.name).join('、')} · 模型：${modelSummary.join(' / ')}`),
+                  sub(`成员：${tpl.members.map(m=>`${m.name}（${modeLabel(m)}）`).join('、')} · 模型：${modelSummary.join(' / ')}`),
                   row(grow(),btn('使用此模板',()=>applyTemplate(tpl),'soft',busy||saving||!models.length)));
               })),
             div('slab',

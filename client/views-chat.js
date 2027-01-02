@@ -32,7 +32,7 @@
           const jump=action=>enter(r,action).catch(fail);
           const side={...props,tab,open,view:(t,m)=>{choose(m?.id);open(t)},person:by(who),members,by,name:id=>by(id)?.name||'已退出',live:active(r),
             talk:(channel,id)=>jump({channel,id}),find:seq=>jump({seq}),pub:true,list:r.messages.filter(x=>x.channel==='public'),files:[],attach:ids=>jump({files:ids}),
-            pending:(r.invites||[]).filter(i=>i.status==='pending'),ctl:(command,data)=>props.act('control',{command,runId:r.run?.id,...data})};
+            pending:(r.invites||[]).filter(i=>i.status==='pending'),ctl:(command,data)=>props.act('control',{command,runId:r.run?.id,controlEpoch:r.run?.controlEpoch||0,...data})};
           return h(Fragment,null,div('bar',ib('back','返回',()=>tab==='members'?navigate(ws.id):open('members')),title(tab==='members'?`${r.name} (${members.length})`:tabs[tab]),grow(),!r.archived&&mount.getSnapshot()!==r.anchorId&&btn('打开群聊',()=>jump(),'solid')),
             div('scroll',h(Side,{key:tab+who,...side})));
         }
@@ -427,7 +427,7 @@
           React.useLayoutEffect(()=>{if(bottom.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight},[!!tab,limit]);
           effect(()=>{if(!scroll.current)return;if(bottom.current){scroll.current.scrollTop=scroll.current.scrollHeight;more(false)}else more(true)},[list.length,previews,key]);
           effect(()=>{if(pub)seen.set(r.id,list.at(-1)?.seq||0)},[r.id,pub,list.length]);
-          const ctl=useCallback((command,data)=>act('control',{command,runId:run?.id,...data}),[act,run?.id]);
+          const ctl=useCallback((command,data)=>act('control',{command,runId:run?.id,controlEpoch:run?.controlEpoch||0,...data}),[act,run?.id,run?.controlEpoch]);
           const upload=useCallback(()=>open('files'),[]);
           const onSent=useCallback((keepAttachments=false)=>{
             bottom.current=true;
@@ -514,10 +514,10 @@
                   ib('close','关闭本轮结束提示',()=>dismiss(run.id))),
                 pub&&!r.archived&&(runningMemberJobs.length>0||activeJobs.length>0)&&h(MemberJobsDock,{room:r,runningJobs:runningMemberJobs,activeWatches:activeJobs,act,busy,open,confirm,fail}),
                 pub&&['blocked','ready','paused'].includes(r.goal?.status)&&btn(h(Fragment,null,icon('goal'),h('span',{className:'grow cut'},r.goal.objective),h('small',null,goalLabel(r)+' ›')),()=>open('goal'),'settingRow accent'),
-                run&&(live||run.status==='failed')&&!(run.status==='waiting'&&activeJobs.length>0&&!streams.length)&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
+                run&&(live||run.status==='failed')&&div('row rrProgress',btn(h(Fragment,null,icon('run'),h('span',{className:'cut'},[run.manualPause&&streams.length?'正在中断':states[run.status],run.isolated?'独立作答':'',...streams.map(x=>name(x.id)+' · '+(x.activity||'思考中')),pendingInboxIds.length?`待唤醒 ${pendingInboxIds.map(name).join('、')}`:'',run.autoUsed>0?`自动 ${run.autoUsed}/${run.autoLimit}`:'',run.reason].filter(Boolean).join(' · ')),'›'),()=>open('run'),'grow bare accent',false,{title:describe(run)+' · 查看协作详情'}),
                   live&&run.status==='paused'&&run.failures?.length>0&&btn('处理异常',()=>find(run.failures[0].seq),'bare accent',busy),
                   live&&run.status==='paused'&&run.limitPaused&&btn('提高上限 +20',()=>ctl('adjustAutoLimit',{autoLimit:Math.min(1000,(run.autoLimit||50)+20)}),'bare accent',busy),
-                  live&&['running','paused'].includes(run.status)&&btn(run.status==='paused'?(run.failures?.length?'重试继续':run.limitPaused?'继续交流':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy,{title:run.status==='paused'?'恢复已暂停的讨论':'暂不安排新唤醒，之后可继续'}),
+                  live&&['running','paused','waiting'].includes(run.status)&&btn(run.status==='paused'?(streams.length?'正在中断…':run.failures?.length?'重试继续':run.limitPaused?'继续交流':'继续'):'暂停',()=>ctl(run.status==='paused'?'resume':'pause'),'bare',busy||Boolean(run.status==='paused'&&streams.length),{title:run.status==='paused'?'确认已有操作后继续未完成的讨论':'立即中断当前回答，保留待发言队列；不终止独立后台进程'}),
                   live&&btn('停止',()=>ctl('stop'),'bare danger',busy||run.status==='stopping',{title:'结束本次讨论并中断当前回答'})),
                 h(ChatComposer,{ws,room:r,channel,id,pub,keyId:key,members,memberById,fileById,live,run,busy,locked,cannot,isolated,opinionOnly,collecting,collectChecked,awaitingHumanIsolated,isolatedRunning,reply,quote,files,attach,act,confirm,fail,setSendMode,talk,onSent,composerApi})))),
             tab&&h('aside',{className:'side stack','aria-label':tabs[tab]},div('row rrPanelTitle',tab!=='members'&&ib('back','群聊信息',()=>open('members')),title(tabs[tab]),grow(),ib('close','关闭侧栏',()=>open(''))),h(Side,{key:tab+person,...sideProps,tab})));

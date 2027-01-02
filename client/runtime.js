@@ -180,7 +180,7 @@
               ib('files',lang('打开所在目录','Show in folder'),open(true),'rrOpen',busy),
               btn('↗',open(false),'rrOpen',busy,{title:lang('用默认应用打开','Open with default application'),'aria-label':lang('打开 ','Open ')+name}));
           };
-          return div('rrResults',changeSeq!=null&&h(ChangeCard,{address:changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn}),anchorId}),
+          return div('rrResults',changeSeq!=null&&h(ChangeCard,{address:changeAddress({workspaceId,roomId,seq,sessionId,changeSeq,turn:output.changeTurn??turn}),anchorId,saved:output.changeSummary,versions:message.versions}),
             files.length>0&&div('rrDocuments',...files.slice(0,expanded?files.length:4).map(documentCard)),
             files.length>4&&btn(expanded?lang('收起','Collapse'):lang(`全部 ${files.length} 个文件`,`All ${files.length} files`),()=>expand(!expanded),'bare'),
             error&&h('small',{role:'status',className:'danger'},error));

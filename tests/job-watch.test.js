@@ -203,8 +203,15 @@ test('watch_job persists immediately, suppresses premature returnWork, holds wai
   assert.equal(env.room.jobWatches.filter(w => w.status === 'active').length, 1)
 
   // Produce target file and trigger immediate check via RPC
+  await env.req('control',{command:'pause',runId:env.room.run.id})
   fs.mkdirSync(path.join(env.dir, 'out'), { recursive: true })
   fs.writeFileSync(path.join(env.dir, 'out/render.ok'), 'rendered')
+  await env.req('jobWatchCheck')
+  assert.equal(await env.drain(),'paused')
+  assert.equal(execTurns,1)
+  assert.equal(env.room.jobWatches[0].status,'active')
+  await env.req('control',{command:'resume',runId:env.room.run.id})
+  await env.drain()
   await env.req('jobWatchCheck')
   const finalStatus = await env.drain()
   assert.equal(finalStatus, 'done')
@@ -217,6 +224,26 @@ test('watch_job persists immediately, suppresses premature returnWork, holds wai
   assert.equal(wakeCall.native, false)
 })
 
+test('muting the sole pending job owner cancels its watch and releases the waiting room',async t=>{
+  const env=await setupEngine(t,o=>{
+    o.onTool('wake_after',{label:'检查后台进度',minutes:1})
+    return '已登记'
+  })
+  await env.req('send',{text:'@总导演 开始'});assert.equal(await env.drain(),'waiting')
+  await env.req('member',{id:env.room.members[0].id,patch:{muted:true}})
+  assert.equal(env.room.run.status,'done');assert.equal(env.room.jobWatches[0].status,'cancelled')
+})
+test('pending cross-member watch cannot wake after invitation permission is revoked',async t=>{
+  const env=await setupEngine(t,o=>{
+    o.onTool('watch_job',{label:'授权复核',wakeTarget:'制作执行',condition:{type:'file_exists',path:'done.flag',stableSeconds:0}})
+    return '已登记'
+  })
+  await env.req('send',{text:'@总导演 开始'});assert.equal(await env.drain(),'waiting')
+  await env.req('member',{id:env.room.members[0].id,patch:{canInvite:false}})
+  fs.writeFileSync(path.join(env.dir,'done.flag'),'ok')
+  await env.req('jobWatchCheck');assert.equal(await env.drain(),'done')
+  assert.equal(env.room.jobWatches[0].status,'cancelled');assert.equal(env.runs.length,1)
+})
 test('persisted active jobWatch automatically recovers after host restart via sweepJobWatches without opening UI', async t => {
   const { base, dir, priv } = makeTempEnv('rr-jw-restart-')
   const makeStore = () => createStore({

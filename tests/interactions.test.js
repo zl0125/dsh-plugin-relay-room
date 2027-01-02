@@ -114,6 +114,14 @@ test('room reviews resolve public message to member event and keep original file
   await assert.rejects(api.readChanges(address,undefined,5,files[0]),/不匹配/)
   await assert.rejects(api.readChanges(api.changeAddress({...source,sessionId:'relay-room-nav-'+id})),/不匹配/)
   assert.equal(calls.length,3)
+  let saved
+  const legacy=new Function('ctx','panel','register','rpc','fetch',changes+'\nreturn readChanges')(
+    {effect(){}},'test',()=>{},async()=>saved||origin,async()=>({ok:false,status:404}))
+  assert.deepEqual(await legacy(address),{missing:true})
+  assert.deepEqual(await legacy(address,undefined,0,files[0]),{missing:true})
+  saved={...origin,mode:'saved',summary:{turn:4,files:[{index:3,path:'a.js'}]},diff:{kind:'text',path:'a.js',hunks:[]}}
+  assert.deepEqual(await legacy(address),saved.summary)
+  assert.deepEqual(await legacy(address,undefined,0,saved.summary.files[0]),saved.diff)
   const chunk={oldStart:10,newStart:11,lines:[' 一','-二','+三','+四',' 五']}
   assert.deepEqual(api.changeRows(chunk,true).map(pair=>pair.map(cell=>cell?.n)),[[10,11],[11,12],[undefined,13],[12,14]])
   assert.equal(api.changeRows(chunk,false).length,5)
